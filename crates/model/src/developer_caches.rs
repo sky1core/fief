@@ -4,7 +4,7 @@ use fief_external::developer_caches::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io,
     num::NonZeroU32,
@@ -112,15 +112,21 @@ impl CacheScan {
     pub fn scan(&self, now: SystemTime, mut progress: impl FnMut(CacheKind)) -> Vec<Candidate> {
         let cutoff = self.settings.cutoff(now);
         let mut candidates = Vec::new();
-        let roots = self
+        let home = self.tools.home();
+        let mut seen_roots = HashSet::new();
+        let extra_roots = self
             .recent_folders
             .iter()
             .chain(&self.settings.search_folders)
-            .cloned()
+            .map(PathBuf::as_path);
+        let roots = std::iter::once(home)
+            .chain(extra_roots)
+            .filter(|&root| seen_roots.insert(root))
+            .map(Path::to_path_buf)
             .collect::<Vec<_>>();
 
         progress(CacheKind::Rust);
-        rust_caches(self.tools.home(), &roots, RUST_SEARCH_DEPTH, |path| {
+        rust_caches(home, &roots, RUST_SEARCH_DEPTH, |path| {
             candidates.extend(Self::directory_candidate(DirectoryKind::Rust, path, cutoff));
         });
 
@@ -517,6 +523,59 @@ mod tests {
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(time).set_accessed(time))
             .unwrap();
+    }
+
+    #[test]
+    fn rust_scan_finds_home_cache_once_with_or_without_an_explicit_home_root() {
+        let temp = TempDirectory::new();
+        let now = SystemTime::now();
+        let target = old_target(&temp.0.join("proj"), now - DAY * 8);
+        let mut scan = CacheScan::new(
+            CacheTools::new(temp.0.clone(), vec![]),
+            CacheSettings::default(),
+            vec![],
+        );
+
+        let assert_only_home_cache = |scan: &CacheScan| {
+            let candidates = scan.scan(now, |_| {});
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].kind, CacheKind::Rust);
+            assert_eq!(candidates[0].location, target.display().to_string());
+        };
+        assert_only_home_cache(&scan);
+        scan.recent_folders.push(temp.0.clone());
+        assert_only_home_cache(&scan);
+        scan.settings.search_folders.push(temp.0.clone());
+        assert_only_home_cache(&scan);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rust_scan_finds_cache_in_protected_home_folder_when_project_is_recent() {
+        let temp = TempDirectory::new();
+        let now = SystemTime::now();
+        let home_target = old_target(&temp.0.join("proj"), now - DAY * 8);
+        let project = temp.0.join("Documents/x");
+        let protected_target = old_target(&project, now - DAY * 8);
+        let mut scan = CacheScan::new(
+            CacheTools::new(temp.0.clone(), vec![]),
+            CacheSettings::default(),
+            vec![],
+        );
+
+        let locations = |scan: &CacheScan| {
+            scan.scan(now, |_| {})
+                .into_iter()
+                .map(|candidate| candidate.location)
+                .collect::<Vec<_>>()
+        };
+        let home_location = home_target.display().to_string();
+        assert_eq!(locations(&scan), std::slice::from_ref(&home_location));
+        scan.recent_folders.push(project);
+        assert_eq!(
+            locations(&scan),
+            [protected_target.display().to_string(), home_location]
+        );
     }
 
     #[test]

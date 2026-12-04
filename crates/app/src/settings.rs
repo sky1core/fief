@@ -287,7 +287,9 @@ impl SettingsView {
                 div()
                     .text_size(px(12.))
                     .text_color(hsla(theme.text_muted))
-                    .child("Fief searches recent folders and additional folders for Rust caches."),
+                    .child(
+                        "Fief searches your home folder, recent folders and additional folders for Rust caches.",
+                    ),
             )
             .children(
                 settings
