@@ -3,6 +3,7 @@ use fief_core::protocol::{GridSize, Resume};
 #[cfg(target_os = "macos")]
 use fief_external::macos_process::watch_exec;
 use fief_external::{
+    process_terminal::{self, InputMode},
     shell_integration::{ShellHooks, ShellIntegration},
     terminal,
 };
@@ -12,7 +13,7 @@ use std::{
     mem::MaybeUninit,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{net::UnixStream, process::CommandExt},
+        unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -30,6 +31,8 @@ pub(crate) struct Pty {
     pub(crate) child: Child,
     pub(crate) exec_watch: Option<OwnedFd>,
     pub(crate) shell_hooks: Option<ShellHooks>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) shell_executable: Option<PathBuf>,
 }
 
 pub(crate) fn spawn(
@@ -59,6 +62,9 @@ pub(crate) fn spawn(
         }
         None => None,
     };
+    let shell_executable = shell_hooks
+        .as_ref()
+        .and_then(|_| shell_executable(shell, &cwd));
     command.args(&shell.args);
     let setup = || {
         unsafe {
@@ -111,6 +117,22 @@ pub(crate) fn spawn(
         child,
         exec_watch,
         shell_hooks,
+        cwd,
+        shell_executable,
+    })
+}
+
+fn shell_executable(shell: &Shell, cwd: &Path) -> Option<PathBuf> {
+    if shell.program.is_absolute() || shell.program.components().count() > 1 {
+        return fs::canonicalize(cwd.join(&shell.program)).ok();
+    }
+    let (_, path) = shell.env.iter().find(|(key, _)| key == "PATH")?;
+    std::env::split_paths(path).find_map(|directory| {
+        let path = cwd.join(directory).join(&shell.program);
+        let metadata = fs::metadata(&path).ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+            .then(|| fs::canonicalize(path).ok())
+            .flatten()
     })
 }
 
@@ -300,23 +322,6 @@ pub(crate) fn process_exists(pid: i32) -> bool {
     signaled || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-pub(crate) struct InputMode {
-    pub(crate) canonical: bool,
-    pub(crate) cr_to_nl: bool,
-    pub(crate) nl_to_cr: bool,
-}
-
 pub(crate) fn input_mode(master: &File) -> Option<InputMode> {
-    let mut termios = MaybeUninit::<libc::termios>::uninit();
-    let termios = unsafe {
-        if libc::tcgetattr(master.as_raw_fd(), termios.as_mut_ptr()) != 0 {
-            return None;
-        }
-        termios.assume_init()
-    };
-    Some(InputMode {
-        canonical: termios.c_lflag & libc::ICANON != 0,
-        cr_to_nl: termios.c_iflag & libc::ICRNL != 0,
-        nl_to_cr: termios.c_iflag & libc::INLCR != 0,
-    })
+    process_terminal::input_mode(master).ok()
 }

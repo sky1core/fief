@@ -1,12 +1,12 @@
-use std::ffi::{OsStr, OsString};
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStringExt,
+};
 #[cfg(target_os = "macos")]
 use std::{
     fs::{self, File},
     io::Read,
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::PermissionsExt,
-    },
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -53,7 +53,6 @@ pub(crate) fn path_lookup(path: &OsStr, name: &OsStr) -> Option<PathBuf> {
         })
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn typed_words<'a>(words: impl Iterator<Item = &'a OsString>) -> Option<Vec<String>> {
     words.map(|word| typed_word(word)).collect()
 }
@@ -74,7 +73,6 @@ pub(crate) fn env_prefix(
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn typed_word(word: &OsStr) -> Option<String> {
     let word = String::from_utf8(word.to_owned().into_vec()).ok()?;
     if word.chars().any(char::is_control) {

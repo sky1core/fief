@@ -2,12 +2,18 @@ use super::Session;
 use crate::{lock, pty};
 use fief_core::protocol::Resume;
 use fief_external::{
-    shell_integration::{CommandReport, RunningCommand},
+    process_terminal::InputMode,
+    shell_integration::{CommandReport, MultilineRestore, RunningCommand},
     terminal::{self, submits_a_line},
 };
-use std::{fs::File, sync::atomic::Ordering, time::Duration};
+use std::{
+    fs::File,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 pub(super) const TYPEAHEAD_POLL: Duration = Duration::from_millis(50);
+pub(super) const STARTUP_RESTORE_TARGET_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Restoring {
     resume: Resume,
@@ -16,6 +22,7 @@ pub(super) struct Restoring {
 
 enum RestorePhase {
     Untyped,
+    ShellPrefill,
     AutoSubmitted { started: bool },
     Retype,
     Kept,
@@ -28,11 +35,12 @@ impl RestorePhase {
 }
 
 impl Restoring {
-    pub(super) fn new(resume: Resume, typeahead: bool) -> Self {
-        let phase = if typeahead {
-            RestorePhase::Untyped
-        } else {
-            RestorePhase::Kept
+    pub(super) fn new(resume: Resume, multiline_restore: Option<MultilineRestore>) -> Self {
+        let phase = match multiline_restore {
+            _ if !resume.line.contains(['\n', '\t']) => RestorePhase::Untyped,
+            Some(MultilineRestore::Shell) => RestorePhase::ShellPrefill,
+            Some(MultilineRestore::Paste) => RestorePhase::Untyped,
+            None => RestorePhase::Kept,
         };
         Self { resume, phase }
     }
@@ -76,7 +84,9 @@ impl Session {
             return live_resume;
         };
         match restore.phase {
-            RestorePhase::Kept if command_running && self.typed.load(Ordering::Acquire) => {
+            RestorePhase::ShellPrefill | RestorePhase::Kept
+                if command_running && self.typed.load(Ordering::Acquire) =>
+            {
                 *restoring = None;
                 live_resume
             }
@@ -84,9 +94,10 @@ impl Session {
                 Some(restore.resume.clone())
             }
             RestorePhase::AutoSubmitted { .. } => live_resume,
-            RestorePhase::Untyped | RestorePhase::Retype | RestorePhase::Kept => {
-                Some(restore.resume.clone())
-            }
+            RestorePhase::Untyped
+            | RestorePhase::ShellPrefill
+            | RestorePhase::Retype
+            | RestorePhase::Kept => Some(restore.resume.clone()),
         }
     }
 
@@ -159,7 +170,25 @@ impl Session {
         }
     }
 
-    pub(super) fn type_restored_line(&self, master: &File) -> Typeahead {
+    pub(super) fn prepare_startup_replacement_restore(&self) -> bool {
+        let mut restoring = lock(&self.restoring);
+        let Some(restore) = restoring.as_mut() else {
+            return false;
+        };
+        if matches!(restore.phase, RestorePhase::ShellPrefill)
+            && !self.typed.load(Ordering::Acquire)
+        {
+            restore.phase = RestorePhase::Untyped;
+        }
+        restore.phase.needs_typeahead()
+    }
+
+    pub(super) fn type_restored_line(
+        &self,
+        master: &File,
+        startup_target_deadline: Option<Instant>,
+        now: Instant,
+    ) -> Typeahead {
         let mut emulator = lock(&self.emulator);
         let mut restoring = lock(&self.restoring);
         let Some(restore) = restoring.as_mut() else {
@@ -173,10 +202,30 @@ impl Session {
         };
         let bracketed = emulator.bracketed_paste_enabled();
         let multiline = resume.line.contains(['\n', '\t']);
-        if multiline && !bracketed {
+        let waiting_for_paste = multiline && !bracketed;
+        let startup_ready = if let Some(deadline) = startup_target_deadline {
+            let target = self.startup_foreground_target(master, pty::foreground_group(master));
+            match target.startup_restore_ready(master, waiting_for_paste) {
+                Ok(Some(ready)) => Some(ready),
+                Ok(None) if now < deadline => return Typeahead::Waiting,
+                Ok(None) | Err(_) => {
+                    *restoring = None;
+                    return Typeahead::Ended;
+                }
+            }
+        } else {
+            None
+        };
+        if waiting_for_paste {
             return Typeahead::AwaitingPaste;
         }
-        if !self.shell_line_editor(master) {
+        let ready = match startup_ready {
+            Some(ready) => ready,
+            None => {
+                shell_line_editor(master, self.pid) && !emulator.startup_shell_replaced(self.pid)
+            }
+        };
+        if !ready {
             return Typeahead::Waiting;
         }
         let mut bytes = Vec::new();
@@ -196,13 +245,13 @@ impl Session {
         }
         Typeahead::Ended
     }
-
-    fn shell_line_editor(&self, master: &File) -> bool {
-        pty::foreground_group(master) == Some(self.pid)
-            && pty::input_mode(master).is_some_and(|mode| line_editor_mode(&mode))
-    }
 }
 
-pub(super) fn line_editor_mode(mode: &pty::InputMode) -> bool {
+pub(super) fn shell_line_editor(master: &File, pid: i32) -> bool {
+    pty::foreground_group(master) == Some(pid)
+        && pty::input_mode(master).is_some_and(|mode| line_editor_mode(&mode))
+}
+
+pub(super) fn line_editor_mode(mode: &InputMode) -> bool {
     !mode.canonical && (!mode.cr_to_nl || mode.nl_to_cr)
 }

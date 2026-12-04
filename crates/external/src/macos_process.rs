@@ -1,3 +1,4 @@
+use crate::process_terminal::ProcessTerminal;
 use std::{
     ffi::{CStr, OsStr, OsString},
     io,
@@ -89,21 +90,67 @@ const KINFO_PROC_COMM: std::ops::Range<usize> = 243..260;
 const KINFO_PROC_EUID: usize = 420;
 const KINFO_PROC_PPID: usize = 560;
 const KINFO_PROC_PGID: usize = 564;
+const KINFO_PROC_TDEV: usize = 572;
+const KINFO_PROC_TPGID: usize = 576;
+const P_CONTROLT: u32 = 0x00000002;
 const P_EXEC: u32 = 0x00004000;
 const ZOMBIE: u8 = 5;
 
 pub(crate) fn group_processes(group: i32) -> Option<Vec<Process>> {
-    kernel_processes(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PGRP, group])
+    kernel_processes(&[libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PGRP, group])
 }
 
 pub(crate) fn processes() -> Option<Vec<Process>> {
-    kernel_processes(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL])
+    kernel_processes(&[libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL])
 }
 
 fn process(pid: i32) -> Option<Process> {
-    kernel_processes(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid])?
+    kernel_processes(&[libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid])?
         .into_iter()
         .next()
+}
+
+pub fn process_executable(pid: i32) -> Option<PathBuf> {
+    let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let size = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    (size > 0).then_some(())?;
+    let path = CStr::from_bytes_until_nul(&path).ok()?;
+    Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+}
+
+pub fn child_terminals(parent: i32) -> Option<Vec<ProcessTerminal>> {
+    const PROC_PPID_ONLY: u32 = 6;
+    Some(
+        listed_pids(PROC_PPID_ONLY, parent as u32)?
+            .into_iter()
+            .filter_map(|pid| child_terminal(parent, pid))
+            .collect(),
+    )
+}
+
+pub fn child_terminal(parent: i32, pid: i32) -> Option<ProcessTerminal> {
+    let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let terminal = kernel_entries(&mib, |entry| {
+        let bytes = |at: usize| -> [u8; 4] { entry[at..at + 4].try_into().unwrap() };
+        let flags = u32::from_ne_bytes(bytes(KINFO_PROC_FLAGS));
+        let device = u32::from_ne_bytes(bytes(KINFO_PROC_TDEV));
+        if entry[KINFO_PROC_STAT] == ZOMBIE
+            || i32::from_ne_bytes(bytes(KINFO_PROC_PPID)) != parent
+            || flags & P_CONTROLT == 0
+            || device == u32::MAX
+        {
+            return None;
+        }
+        let foreground_group = i32::from_ne_bytes(bytes(KINFO_PROC_TPGID));
+        Some(ProcessTerminal {
+            pid,
+            device: u64::from(device),
+            foreground_group: (foreground_group > 0).then_some(foreground_group),
+        })
+    })?
+    .into_iter()
+    .next()?;
+    (session_id(pid) == Some(pid)).then_some(terminal)
 }
 
 pub(crate) struct UserProcess {
@@ -122,7 +169,16 @@ const PROC_UID_ONLY: u32 = 4;
 const PROC_FLAG_CONTROLT: u32 = 0x80;
 
 pub(crate) fn user_processes(euid: u32, command: &str) -> Option<Vec<UserProcess>> {
-    let list = |buffer, size| unsafe { libc::proc_listpids(PROC_UID_ONLY, euid, buffer, size) };
+    let pids = listed_pids(PROC_UID_ONLY, euid)?;
+    (!pids.is_empty()).then(|| {
+        pids.into_iter()
+            .filter_map(|pid| user_process(pid, euid, Some(command)))
+            .collect()
+    })
+}
+
+fn listed_pids(kind: u32, argument: u32) -> Option<Vec<i32>> {
+    let list = |buffer, size| unsafe { libc::proc_listpids(kind, argument, buffer, size) };
     let bytes = list(ptr::null_mut(), 0);
     if bytes <= 0 {
         return None;
@@ -133,16 +189,12 @@ pub(crate) fn user_processes(euid: u32, command: &str) -> Option<Vec<UserProcess
         let mut pids = vec![0; capacity as usize];
         let size = capacity.checked_mul(pid_size)?;
         let written = list(pids.as_mut_ptr().cast(), size);
-        if written <= 0 || written > size {
+        if written < 0 || written > size || written % pid_size != 0 {
             return None;
         }
         if written < size {
             pids.truncate((written / pid_size) as usize);
-            return Some(
-                pids.into_iter()
-                    .filter_map(|pid| user_process(pid, euid, Some(command)))
-                    .collect(),
-            );
+            return Some(pids);
         }
         capacity = capacity.checked_mul(2)?;
     }
@@ -261,7 +313,14 @@ fn regular_file_path_open_for_writing(pid: i32, fd: i32) -> Option<PathBuf> {
     vnode_path(&info.vnode)
 }
 
-fn kernel_processes(mib: &mut [libc::c_int]) -> Option<Vec<Process>> {
+fn kernel_processes(mib: &[libc::c_int]) -> Option<Vec<Process>> {
+    kernel_entries(mib, kernel_process)
+}
+
+fn kernel_entries<T>(
+    mib: &[libc::c_int],
+    mut parse: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<Vec<T>> {
     let mut size: libc::size_t = 0;
     let sysctl = |buffer: *mut libc::c_void, size: &mut libc::size_t| unsafe {
         libc::sysctl(
@@ -281,12 +340,7 @@ fn kernel_processes(mib: &mut [libc::c_int]) -> Option<Vec<Process>> {
         return None;
     }
     let (entries, _) = buffer[..size].as_chunks::<KINFO_PROC_SIZE>();
-    Some(
-        entries
-            .iter()
-            .filter_map(|entry| kernel_process(entry))
-            .collect(),
-    )
+    Some(entries.iter().filter_map(|entry| parse(entry)).collect())
 }
 
 fn kernel_process(entry: &[u8]) -> Option<Process> {

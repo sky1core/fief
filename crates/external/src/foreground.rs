@@ -1,9 +1,9 @@
-use crate::{claude, codex, conversation::ConversationFile};
+use crate::{claude, codex, conversation::ConversationFile, unix_command::typed_words};
 #[cfg(target_os = "macos")]
 use crate::{
     conversation::ParsedFile,
     macos_process::{self, Invocation},
-    unix_command::{path_lookup, program_name, shebang_interpreter, typed_words},
+    unix_command::{path_lookup, program_name, shebang_interpreter},
 };
 use fief_core::protocol::{AgentProgram, Resume};
 #[cfg(target_os = "macos")]
@@ -114,15 +114,27 @@ pub fn surviving_group_name(group: i32, probed_name: Option<&str>) -> Option<Str
 pub fn probe(
     group: i32,
     shell_pid: i32,
-    shell_name: &str,
+    shell_name: Option<&str>,
     _shell_group_command: Option<ShellGroupCommand>,
-    _restore: Option<(&Path, bool)>,
+    restore: Option<(&Path, bool)>,
 ) -> Option<Foreground> {
-    let name = crate::linux_process::process_name(group)
-        .filter(|name| group != shell_pid || name != shell_name)?;
+    use crate::linux_process::{process_arguments, process_name};
+    use std::os::unix::ffi::OsStrExt;
+    let (name, resume) = if let Some((cwd, _)) = restore {
+        let arguments = process_arguments(group)?;
+        let name = crate::unix_command::program_name(arguments.first()?.as_bytes())?;
+        let resume =
+            typed_words(arguments.iter()).map(|words| RestoreLine::arguments(words.join(" "), cwd));
+        (name, resume)
+    } else {
+        (process_name(group)?, None)
+    };
+    if group == shell_pid && shell_name == Some(name.as_str()) {
+        return None;
+    }
     Some(Foreground {
         name,
-        resume: None,
+        resume,
         started_by_shell: false,
         conversation: None,
     })
@@ -172,7 +184,6 @@ fn foreground_agent_program_uses_the_conversation_or_the_probed_name() {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl RestoreLine {
     pub(crate) fn arguments(line: String, cwd: &Path) -> Self {
         Self::Arguments(Resume {
@@ -183,6 +194,7 @@ impl RestoreLine {
         })
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn continuation(line: String, submit: bool, cwd: &Path) -> Self {
         Self::Continuation(Resume {
             line,
@@ -239,7 +251,7 @@ fn shell_group_foreground(
 pub fn probe<'a>(
     group: i32,
     shell_pid: i32,
-    shell_name: &str,
+    shell_name: Option<&str>,
     shell_group_command: Option<ShellGroupCommand>,
     restore: Option<(&Path, bool)>,
     confirmed_lookup: Option<impl FnOnce() -> Result<Option<&'a mut ConversationLookup>, ()>>,
@@ -267,14 +279,16 @@ pub fn probe<'a>(
         });
     let (Some(process), Some((invocation, argv, name))) = (process, typed) else {
         let process = process.or(members.first())?;
-        return (!probing_shell || process.command != shell_name).then(|| Foreground {
-            name: process.command.clone(),
-            resume: None,
-            started_by_shell,
-            conversation: None,
+        return (!probing_shell || shell_name != Some(process.command.as_str())).then(|| {
+            Foreground {
+                name: process.command.clone(),
+                resume: None,
+                started_by_shell,
+                conversation: None,
+            }
         });
     };
-    if probing_shell && name == shell_name {
+    if probing_shell && shell_name == Some(name.as_str()) {
         return None;
     }
     let lookup_claude = confirmed_lookup.is_some() && claude::is_program(&name);
@@ -294,7 +308,7 @@ pub fn probe<'a>(
     });
     let rollout = rollout_probe.and_then(select_codex);
     let resume = restore
-        .filter(|_| shell_children <= 1 && name != shell_name)
+        .filter(|_| shell_children <= 1 && shell_name != Some(name.as_str()))
         .and_then(|(cwd, raw_input)| {
             if raw_input {
                 if let Some(conversation) = claude.as_ref() {
@@ -531,7 +545,7 @@ mod tests {
         let foreground = probe(
             child.id() as i32,
             std::process::id() as i32,
-            "zsh",
+            Some("zsh"),
             None,
             None,
             Some(|| {

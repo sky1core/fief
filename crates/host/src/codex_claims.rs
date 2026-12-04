@@ -96,6 +96,7 @@ impl Registry {
 
 struct TerminalInput {
     session: SessionId,
+    inner_pid: Option<i32>,
     times: Vec<SystemTime>,
     expired_through: Option<SystemTime>,
 }
@@ -103,7 +104,21 @@ struct TerminalInput {
 #[derive(Default)]
 struct TerminalInputs {
     by_pid: HashMap<i32, TerminalInput>,
+    inner_to_outer: HashMap<i32, i32>,
     recent: HashSet<i32>,
+}
+
+impl TerminalInputs {
+    fn input(&self, pid: i32) -> Option<&TerminalInput> {
+        let outer = self.inner_to_outer.get(&pid);
+        self.by_pid.get(&pid).or_else(|| self.by_pid.get(outer?))
+    }
+
+    fn remove_inner(&mut self, outer: i32, inner: i32) {
+        if self.inner_to_outer.get(&inner) == Some(&outer) {
+            self.inner_to_outer.remove(&inner);
+        }
+    }
 }
 
 impl TerminalInput {
@@ -144,6 +159,7 @@ impl CodexClaims {
             pid,
             TerminalInput {
                 session: session.clone(),
+                inner_pid: None,
                 times: Vec::new(),
                 expired_through: None,
             },
@@ -152,13 +168,36 @@ impl CodexClaims {
 
     pub(crate) fn unregister(&self, pid: i32, session: &SessionId) {
         let mut terminals = lock(&self.terminals);
-        if terminals
+        if let Some(input) = terminals
             .by_pid
             .get(&pid)
-            .is_some_and(|input| &input.session == session)
+            .filter(|input| &input.session == session)
         {
+            if let Some(inner_pid) = input.inner_pid {
+                terminals.remove_inner(pid, inner_pid);
+            }
             terminals.by_pid.remove(&pid);
             terminals.recent.remove(&pid);
+        }
+    }
+
+    pub(crate) fn set_inner_terminal(&self, pid: i32, session: &SessionId, inner_pid: Option<i32>) {
+        let mut terminals = lock(&self.terminals);
+        let Some(input) = terminals
+            .by_pid
+            .get_mut(&pid)
+            .filter(|input| &input.session == session)
+        else {
+            return;
+        };
+        if input.inner_pid == inner_pid {
+            return;
+        }
+        if let Some(previous) = std::mem::replace(&mut input.inner_pid, inner_pid) {
+            terminals.remove_inner(pid, previous);
+        }
+        if let Some(inner_pid) = inner_pid {
+            terminals.inner_to_outer.insert(inner_pid, pid);
         }
     }
 
@@ -247,8 +286,8 @@ impl CodexClaims {
     ) -> Option<Rollout> {
         let (discovered, current) = {
             let mut terminals = lock(&self.terminals);
-            let selected = select(rollouts, session, registry, &terminals.by_pid);
-            let TerminalInputs { by_pid, recent } = &mut *terminals;
+            let selected = select(rollouts, session, registry, |pid| terminals.input(pid));
+            let TerminalInputs { by_pid, recent, .. } = &mut *terminals;
             recent.retain(|pid| {
                 let input = by_pid.get_mut(pid).unwrap();
                 input.expire(observation_started_at);
@@ -299,11 +338,11 @@ impl CodexClaims {
     }
 }
 
-fn select(
+fn select<'a>(
     rollouts: &RolloutSnapshot,
     session: &SessionId,
     registry: &Registry,
-    inputs: &HashMap<i32, TerminalInput>,
+    input_for_pid: impl Fn(i32) -> Option<&'a TerminalInput>,
 ) -> (Vec<(PathBuf, Owner)>, Option<Rollout>) {
     let claims = &registry.owners;
     if rollouts.direct_count > 1 {
@@ -341,7 +380,7 @@ fn select(
         if claim != Some(&owner) {
             let attributed = || {
                 let input = |terminal: &Terminal| {
-                    let input = inputs.get(&terminal.session_pid?)?;
+                    let input = input_for_pid(terminal.session_pid?)?;
                     Some((&input.session, input.received_at(activity_at)?))
                 };
                 same_folder.is_empty()
@@ -421,6 +460,15 @@ fn can_claim_shared(
 mod tests {
     use super::*;
 
+    fn select(
+        rollouts: &RolloutSnapshot,
+        session: &SessionId,
+        registry: &Registry,
+        inputs: &HashMap<i32, TerminalInput>,
+    ) -> (Vec<(PathBuf, Owner)>, Option<Rollout>) {
+        super::select(rollouts, session, registry, |pid| inputs.get(&pid))
+    }
+
     const FIRST_ID: &str = "019abcde-f012-7abc-8def-0123456789ab";
     const SECOND_ID: &str = "019abcde-f012-7abc-8def-0123456789ac";
     fn now() -> SystemTime {
@@ -455,6 +503,7 @@ mod tests {
     fn input(session: &SessionId, times: Vec<SystemTime>) -> TerminalInput {
         TerminalInput {
             session: session.clone(),
+            inner_pid: None,
             times,
             expired_through: None,
         }
@@ -537,6 +586,35 @@ mod tests {
         let (claims, current) = select(&snapshot, &first, &registry, &inputs);
         assert_eq!(claims.len(), 1);
         assert_eq!(current.unwrap().path, snapshot.candidates[0].rollout.path);
+    }
+
+    #[test]
+    fn shared_folder_input_is_attributed_to_the_inner_terminal() {
+        let first = SessionId("first".into());
+        let second = SessionId("second".into());
+        let snapshot = RolloutSnapshot {
+            target: terminal(1),
+            peers: vec![terminal(2)],
+            candidates: vec![candidate(FIRST_ID, now())],
+            direct_count: 0,
+        };
+        let (wake, _receiver) = std::sync::mpsc::sync_channel(1);
+        let claims = CodexClaims::new(wake);
+        claims.register(3, &first);
+        claims.register(2, &second);
+        claims.record_input(3, &first, now() - INPUT_WINDOW);
+        let current = || {
+            let terminals = lock(&claims.terminals);
+            super::select(&snapshot, &first, &Registry::default(), |pid| {
+                terminals.input(pid)
+            })
+            .1
+        };
+        assert!(current().is_none());
+        claims.set_inner_terminal(3, &first, Some(1));
+        assert_eq!(current().unwrap().path, snapshot.candidates[0].rollout.path);
+        claims.unregister(3, &first);
+        assert!(current().is_none());
     }
 
     #[test]

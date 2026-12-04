@@ -1,4 +1,5 @@
 use super::{Emulator, Output, Session, status};
+use crate::session::metadata::{StartupShell, process_is_shell};
 use crate::{lock, pty};
 use fief_core::protocol::{ExitInfo, ProgramState, ProgramStatus, Resume};
 use fief_external::{
@@ -101,6 +102,9 @@ impl Emulator {
                         .as_deref()
                         .and_then(|nonce| command.decode(nonce))
                     {
+                        if matches!(self.startup_shell, Some(StartupShell::Waiting(_))) {
+                            self.startup_shell = None;
+                        }
                         let cwd = match &report {
                             CommandReport::WorkingDirectory(cwd)
                             | CommandReport::HistoryExcluded(cwd)
@@ -229,7 +233,9 @@ impl Emulator {
 
     pub(in crate::session) fn reported_command(&self) -> Option<&RunningCommand> {
         let started = self.running_command.as_ref()?;
-        self.active_shell_reference_at()?;
+        if self.has_shell_integration() {
+            self.active_shell_reference_at()?;
+        }
         Some(&started.command)
     }
 
@@ -262,14 +268,33 @@ impl Emulator {
             .is_some_and(pty::read_pending)
     }
 
-    pub(in crate::session) fn shell_replaced(&mut self) {
+    pub(in crate::session) fn startup_shell_replaced(&self, pid: i32) -> bool {
+        match &self.startup_shell {
+            Some(StartupShell::Replaced) => true,
+            Some(StartupShell::Waiting(executable)) => {
+                self.shell_exec_pending() && StartupShell::is_replaced(pid, executable)
+            }
+            None => false,
+        }
+    }
+
+    pub(in crate::session) fn shell_replaced(&mut self, pid: i32) -> bool {
         self.set_link_cwd(None);
         self.history_excluded_shell_exec = self.running_history_excluded_command();
+        let startup_replaced = self.startup_shell_replaced(pid);
+        self.startup_shell = startup_replaced.then_some(StartupShell::Replaced);
+        if startup_replaced
+            || self.history_excluded_shell_exec
+            || self.running_command.is_none()
+            || process_is_shell(pid) == Some(true)
+        {
+            self.running_command = None;
+        }
         self.shell_report_key = None;
         self.shell_exec_watch = None;
         self.shell_reference_at = None;
         self.restored_line_and_name = None;
-        self.running_command = None;
+        startup_replaced
     }
 }
 
@@ -364,11 +389,28 @@ mod tests {
         assert_eq!(before.cwd.as_deref(), Some(std::path::Path::new("/old")));
         assert_eq!(before.cwd_change_line, 0);
 
-        terminal.shell_replaced();
+        terminal.shell_replaced(std::process::id() as i32);
         process(&mut terminal, b"after.rs\x1b[?2026l");
         let after = terminal.frames(&session, &mut sent).remove(0);
         assert_eq!(after.cwd, None);
         assert_eq!(after.cwd_change_line, 2);
+    }
+
+    #[test]
+    fn shell_replacement_keeps_the_command_when_the_executable_cannot_be_identified() {
+        let mut terminal = emulator();
+        terminal.shell_report_key = Some("test".into());
+        process(
+            &mut terminal,
+            b"\x1b]7502;event=start:nonce=test:cwd=2f:cmd=736c656570203330:name=736c656570\x07",
+        );
+
+        terminal.shell_replaced(-1);
+
+        assert!(matches!(
+            terminal.reported_command(),
+            Some(RunningCommand::Recorded(resume)) if resume.line == "sleep 30"
+        ));
     }
 
     #[test]

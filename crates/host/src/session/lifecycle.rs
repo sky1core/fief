@@ -1,6 +1,6 @@
 use super::{
     Session, SessionEvent, SessionEventHandler, ShutdownForeground, SpawnOptions,
-    metadata::PRIVATE_PROGRAM_LABEL,
+    metadata::{PRIVATE_PROGRAM_LABEL, StartupShell},
     pty_io::PtyInputQueue,
     restore::Restoring,
     terminal::{Emulator, Output, clamp},
@@ -57,6 +57,8 @@ impl Session {
             child,
             exec_watch,
             shell_hooks,
+            cwd,
+            shell_executable,
         } = pty::spawn(
             shell,
             cwd,
@@ -71,15 +73,18 @@ impl Session {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_millis() as u64);
         let mut emulator = Emulator::new(size, scrollback_lines, appearance);
-        let cwd = process_cwd(pid);
+        let (cwd, startup_shell) = match shell_executable {
+            Some(executable) => (Some(cwd), Some(StartupShell::sample(pid, executable))),
+            None => (process_cwd(pid), None),
+        };
         let exec_watch = exec_watch.map(Arc::new);
+        emulator.startup_shell = startup_shell;
         if let Some((watch, hooks)) = exec_watch.as_ref().zip(shell_hooks.as_ref()) {
             emulator.set_shell_integration(hooks.report_key.clone(), watch.clone());
         }
         let multiline_restore = shell_restore_line
             .and(shell_hooks.as_ref())
             .map(|hooks| hooks.restore);
-        let multiline = shell_restore_line.is_some();
         if let Some(resume) = &resume {
             if matches!(multiline_restore, Some(MultilineRestore::Shell)) {
                 emulator.expect_restored_name(resume);
@@ -90,10 +95,9 @@ impl Session {
             ));
             emulator.process(notice.as_bytes(), None, &mut Output::default(), |_| {});
         }
-        let typeahead = !multiline || matches!(multiline_restore, Some(MultilineRestore::Paste));
         let restoring = resume
             .clone()
-            .map(|resume| Restoring::new(resume, typeahead));
+            .map(|resume| Restoring::new(resume, multiline_restore));
         let info = SessionInfo {
             id: id.clone(),
             cwd,

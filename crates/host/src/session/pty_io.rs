@@ -1,6 +1,7 @@
 use super::{
     FOREGROUND_POLL_INTERVAL, Session, SessionEvent, SessionEventHandler,
-    restore::{TYPEAHEAD_POLL, Typeahead},
+    metadata::StartupShell,
+    restore::{STARTUP_RESTORE_TARGET_TIMEOUT, TYPEAHEAD_POLL, Typeahead},
     terminal::Emulator,
 };
 use crate::{
@@ -233,20 +234,22 @@ impl Session {
                 break;
             }
             if exec_pending {
-                lock(&self.emulator).shell_replaced();
-                self.cancel_restore_on_shell_exec(typeahead_pending);
-                typeahead_pending = false;
+                if !lock(&self.emulator).shell_replaced(self.pid) {
+                    self.cancel_restore_on_shell_exec(typeahead_pending);
+                    typeahead_pending = false;
+                }
             } else if lock(&self.emulator).shell_exec_pending() {
                 continue;
             }
-            group = sampled.filter(|&group| {
+            let target = self.foreground_target(&master, sampled);
+            group = target.running_group().filter(|&group| {
                 group != self.pid || lock(&self.emulator).active_shell_reference_at().is_none()
             });
             if self
                 .probe(
                     events,
                     &master,
-                    sampled,
+                    target,
                     mode,
                     || {
                         self.drain_readable_output(
@@ -266,7 +269,10 @@ impl Session {
             }
         }
         let mut info = self.info();
-        if let Some(cwd) = self.current_cwd() {
+        if let Some(cwd) = self
+            .foreground_target(&master, pty::foreground_group(&master))
+            .cwd()
+        {
             info.cwd = Some(cwd);
         }
         info.process = None;
@@ -289,10 +295,19 @@ impl Session {
     ) {
         let mut buffer = vec![0; READ_BUFFER_BYTES];
         let mut last_probe = Instant::now();
-        let mut probe_due = None;
+        let (mut probe_due, mut replaced_before_watch) = {
+            let emulator = lock(&self.emulator);
+            (
+                emulator
+                    .startup_shell_replaced(self.pid)
+                    .then_some(last_probe),
+                matches!(emulator.startup_shell, Some(StartupShell::Replaced)),
+            )
+        };
         let mut output_since_probe = false;
         let mut typeahead_pending = self.restore_needs_typeahead();
         let mut typeahead_due = typeahead_pending.then(Instant::now);
+        let mut startup_target_deadline = None;
         loop {
             let Some(master) = lock(&self.master).clone() else {
                 return;
@@ -301,12 +316,19 @@ impl Session {
             let due = [sync_due, probe_due, typeahead_due];
             let mut shell_replaced = false;
             let mut read_output = false;
-            let ready = pty::wait(
-                &master,
-                stopped,
-                exec_watch.as_deref(),
-                due.into_iter().flatten().min(),
-            );
+            let ready = if std::mem::take(&mut replaced_before_watch) {
+                Ok(Ready::ShellExec)
+            } else {
+                match pty::wait(
+                    &master,
+                    stopped,
+                    exec_watch.as_deref(),
+                    due.into_iter().flatten().min(),
+                ) {
+                    Ok(Ready::ShellExec) if pty::read_pending(&*master) => Ok(Ready::Output),
+                    ready => ready,
+                }
+            };
             let finalizing = lock(&self.finalizing_pty);
             if *finalizing {
                 return;
@@ -327,10 +349,20 @@ impl Session {
                     }
                 }
                 Ok(Ready::ShellExec) => {
-                    lock(&self.emulator).shell_replaced();
+                    let startup_replaced = lock(&self.emulator).shell_replaced(self.pid);
                     exec_watch = None;
                     shell_hooks.take();
                     shell_replaced = true;
+                    if startup_replaced {
+                        let now = Instant::now();
+                        startup_target_deadline = Some(now + STARTUP_RESTORE_TARGET_TIMEOUT);
+                        typeahead_pending = self.prepare_startup_replacement_restore();
+                        typeahead_due = typeahead_pending.then_some(now);
+                    } else {
+                        self.cancel_restore_on_shell_exec(typeahead_pending);
+                        typeahead_pending = false;
+                        typeahead_due = None;
+                    }
                 }
                 Ok(Ready::Timeout) => {}
                 Ok(Ready::Stopped) | Err(_) => return,
@@ -339,14 +371,12 @@ impl Session {
             if sync_due.is_some_and(|due| due <= now) {
                 self.emulate(events, &master, Emulator::stop_sync_if_due);
             }
-            if shell_replaced {
-                self.cancel_restore_on_shell_exec(typeahead_pending);
-                typeahead_pending = false;
-                typeahead_due = None;
-            } else if typeahead_pending
-                && (read_output || typeahead_due.is_some_and(|due| due <= now))
+            if typeahead_pending
+                && (typeahead_due.is_some_and(|due| due <= now)
+                    || (read_output
+                        && (startup_target_deadline.is_none() || typeahead_due.is_none())))
             {
-                let result = self.type_restored_line(&master);
+                let result = self.type_restored_line(&master, startup_target_deadline, now);
                 typeahead_due = (result == Typeahead::Waiting).then_some(now + TYPEAHEAD_POLL);
                 typeahead_pending = result != Typeahead::Ended;
             }
@@ -363,7 +393,11 @@ impl Session {
                     if output.bytes != 0 {
                         output_since_probe = true;
                         if typeahead_pending {
-                            typeahead_due = Some(now);
+                            if startup_target_deadline.is_none() {
+                                typeahead_due = Some(now);
+                            } else {
+                                typeahead_due.get_or_insert(now);
+                            }
                         }
                     }
                     Ok::<_, io::Error>(output)
@@ -378,7 +412,7 @@ impl Session {
                         self.probe(
                             events,
                             &master,
-                            group,
+                            self.foreground_target(&master, group),
                             mode,
                             || drain().is_ok_and(|output| !output.command_reports),
                             #[cfg(target_os = "macos")]
@@ -626,7 +660,7 @@ mod tests {
         let probed = session.probe(
             &events,
             &master,
-            Some(pid),
+            session.foreground_target(&master, Some(pid)),
             pty::input_mode(&master),
             || true,
             #[cfg(target_os = "macos")]

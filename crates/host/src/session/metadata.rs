@@ -1,21 +1,130 @@
 use super::{
-    Session, SessionEvent, SessionEventHandler, ShutdownForeground, restore::line_editor_mode,
+    Session, SessionEvent, SessionEventHandler, ShutdownForeground,
+    restore::{line_editor_mode, shell_line_editor},
 };
 use crate::{lock, pty};
-use fief_core::protocol::{AgentProgram, Resume, SessionInfo};
+use fief_core::protocol::{AgentProgram, QuitProgram, Resume, SessionInfo};
 #[cfg(target_os = "linux")]
-use fief_external::linux_process::process_cwd;
+use fief_external::linux_process as process;
 #[cfg(target_os = "macos")]
-use fief_external::macos_process::process_cwd;
+use fief_external::macos_process as process;
 use fief_external::{
     conversation::{ConversationFile, FileVersion},
     foreground::{self, Foreground, RestoreLine, ShellGroupCommand},
     git::GitHeads,
+    process_terminal::{InputMode, ProcessTerminal, device_input_mode, pty_device},
     shell_integration::RunningCommand,
 };
-use std::{fs::File, path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub(super) const PRIVATE_PROGRAM_LABEL: &str = "Running command";
+
+pub(super) enum StartupShell {
+    Waiting(PathBuf),
+    Replaced,
+}
+
+impl StartupShell {
+    pub(super) fn sample(pid: i32, executable: PathBuf) -> Self {
+        if Self::is_replaced(pid, &executable) {
+            Self::Replaced
+        } else {
+            Self::Waiting(executable)
+        }
+    }
+
+    pub(super) fn is_replaced(pid: i32, executable: &Path) -> bool {
+        process::process_executable(pid).is_some_and(|current| current != executable)
+    }
+}
+
+pub(super) fn process_is_shell(pid: i32) -> Option<bool> {
+    let executable = process::process_executable(pid)?;
+    let name = executable.file_name()?.to_str()?;
+    Some(matches!(
+        name,
+        "ash"
+            | "bash"
+            | "csh"
+            | "dash"
+            | "elvish"
+            | "fish"
+            | "ksh"
+            | "nu"
+            | "sh"
+            | "tcsh"
+            | "xonsh"
+            | "zsh"
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForegroundSource {
+    Session,
+    StartupProgram,
+    StartupShell,
+    InnerTerminal {
+        terminal: ProcessTerminal,
+        leader_is_shell: Option<bool>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ForegroundTarget {
+    outer_group: Option<i32>,
+    group: Option<i32>,
+    shell_pid: i32,
+    source: ForegroundSource,
+}
+
+impl ForegroundTarget {
+    pub(super) fn running_group(self) -> Option<i32> {
+        self.group.filter(|&group| {
+            if group != self.shell_pid {
+                return true;
+            }
+            match self.source {
+                ForegroundSource::Session | ForegroundSource::StartupProgram => true,
+                ForegroundSource::StartupShell => false,
+                ForegroundSource::InnerTerminal {
+                    leader_is_shell, ..
+                } => leader_is_shell != Some(true),
+            }
+        })
+    }
+
+    pub(super) fn cwd(self) -> Option<PathBuf> {
+        process::process_cwd(self.shell_pid)
+    }
+
+    pub(super) fn startup_restore_ready(
+        self,
+        master: &File,
+        waiting_for_paste: bool,
+    ) -> io::Result<Option<bool>> {
+        match self.source {
+            ForegroundSource::InnerTerminal {
+                terminal: inner,
+                leader_is_shell: Some(true),
+            } => Ok(Some(
+                !waiting_for_paste
+                    && inner.foreground_group == Some(inner.pid)
+                    && line_editor_mode(&device_input_mode(inner.device)?),
+            )),
+            ForegroundSource::StartupShell => Ok(Some(
+                !waiting_for_paste && shell_line_editor(master, self.shell_pid),
+            )),
+            ForegroundSource::InnerTerminal { .. }
+            | ForegroundSource::StartupProgram
+            | ForegroundSource::Session => Ok(None),
+        }
+    }
+}
 
 fn foreground_details(
     foreground: Option<Foreground>,
@@ -100,8 +209,56 @@ fn update_foreground(
 }
 
 impl Session {
-    pub(crate) fn current_cwd(&self) -> Option<PathBuf> {
-        process_cwd(self.pid)
+    pub(super) fn foreground_target(
+        &self,
+        master: &File,
+        outer_group: Option<i32>,
+    ) -> ForegroundTarget {
+        if lock(&self.emulator).startup_shell_replaced(self.pid) {
+            return self.startup_foreground_target(master, outer_group);
+        }
+        ForegroundTarget {
+            outer_group,
+            group: outer_group,
+            shell_pid: self.pid,
+            source: ForegroundSource::Session,
+        }
+    }
+
+    pub(super) fn startup_foreground_target(
+        &self,
+        master: &File,
+        outer_group: Option<i32>,
+    ) -> ForegroundTarget {
+        if let Some(device) = pty_device(master)
+            && let Some(children) = process::child_terminals(self.pid)
+        {
+            let mut terminals = children
+                .into_iter()
+                .filter(|terminal| terminal.device != device);
+            if let (Some(inner), None) = (terminals.next(), terminals.next()) {
+                return ForegroundTarget {
+                    outer_group,
+                    group: inner.foreground_group,
+                    shell_pid: inner.pid,
+                    source: ForegroundSource::InnerTerminal {
+                        terminal: inner,
+                        leader_is_shell: process_is_shell(inner.pid),
+                    },
+                };
+            }
+        }
+        let source = if process_is_shell(self.pid) == Some(true) {
+            ForegroundSource::StartupShell
+        } else {
+            ForegroundSource::StartupProgram
+        };
+        ForegroundTarget {
+            outer_group,
+            group: outer_group,
+            shell_pid: self.pid,
+            source,
+        }
     }
 
     pub(crate) fn refresh_git(&self, heads: &mut GitHeads) -> bool {
@@ -155,17 +312,32 @@ impl Session {
     }
 
     pub(crate) fn has_running_program(&self) -> bool {
-        self.foreground_group().is_some_and(|group| {
-            self.probe_program(group, self.displayed_shell_group_command(group))
-                .is_some()
-        })
+        let Some(master) = lock(&self.master).clone() else {
+            return false;
+        };
+        let target = self.foreground_target(&master, pty::foreground_group(&master));
+        let command = (target.source == ForegroundSource::Session)
+            .then(|| {
+                target
+                    .running_group()
+                    .and_then(|group| self.displayed_shell_group_command(group))
+            })
+            .flatten();
+        self.probe_program(target, command).is_some()
     }
 
-    pub(crate) fn running_program_for_close(&self) -> Option<String> {
+    pub(crate) fn running_program_for_close(&self) -> Option<(String, i32)> {
         let reader = self.finalizing_pty.try_lock();
         let master = lock(&self.master).clone()?;
-        let group = pty::foreground_group(&master)?;
-        let foreground = self.probe_program(group, self.shell_group_command(group))?;
+        let target = self.foreground_target(&master, pty::foreground_group(&master));
+        let group = target.running_group()?;
+        let shell_group_command = (target.source == ForegroundSource::Session)
+            .then(|| self.shell_group_command(group))
+            .flatten();
+        let foreground = self.probe_program(target, shell_group_command)?;
+        if target.source != ForegroundSource::Session {
+            return Some((foreground.name, target.shell_pid));
+        }
         let emulator = lock(&self.emulator);
         let history_excluded = matches!(
             emulator.reported_foreground_command(Some(group), self.pid),
@@ -175,21 +347,31 @@ impl Session {
             || (emulator.has_shell_integration()
                 && (reader.is_err() || pty::read_pending(&*master)))
         {
-            Some(PRIVATE_PROGRAM_LABEL.into())
+            Some((PRIVATE_PROGRAM_LABEL.into(), target.shell_pid))
         } else {
-            foreground_details(Some(foreground), emulator.reported_command()).0
+            foreground_details(Some(foreground), emulator.reported_command())
+                .0
+                .map(|name| (name, target.shell_pid))
         }
+    }
+
+    pub(crate) fn running_program_for_quit(&self) -> Option<QuitProgram> {
+        let (program, shell_pid) = self.running_program_for_close()?;
+        Some(QuitProgram {
+            program,
+            cwd: process::process_cwd(shell_pid),
+        })
     }
 
     fn probe_program(
         &self,
-        group: libc::pid_t,
+        target: ForegroundTarget,
         shell_group_command: Option<ShellGroupCommand>,
     ) -> Option<Foreground> {
         foreground::probe(
-            group,
-            self.pid,
-            &self.shell_name,
+            target.running_group()?,
+            target.shell_pid,
+            (target.source == ForegroundSource::Session).then_some(self.shell_name.as_str()),
             shell_group_command,
             None,
             #[cfg(target_os = "macos")]
@@ -222,14 +404,15 @@ impl Session {
         })
     }
 
-    fn foreground_group(&self) -> Option<libc::pid_t> {
-        lock(&self.master)
-            .as_deref()
-            .and_then(pty::foreground_group)
-    }
-
     pub(crate) fn foreground_for_shutdown(&self) -> Option<ShutdownForeground> {
-        let group = self.foreground_group()?;
+        let master = lock(&self.master).clone()?;
+        let target = self.foreground_target(&master, pty::foreground_group(&master));
+        let group = target.running_group()?;
+        if group == target.shell_pid
+            && matches!(target.source, ForegroundSource::InnerTerminal { .. })
+        {
+            return None;
+        }
         if group != self.pid {
             return Some(ShutdownForeground::Group(group));
         }
@@ -237,9 +420,7 @@ impl Session {
         {
             let command = self.shell_group_command(group)?;
             if !command.start_pending
-                && lock(&self.master)
-                    .as_deref()
-                    .and_then(pty::input_mode)
+                && pty::input_mode(&master)
                     .as_ref()
                     .is_some_and(line_editor_mode)
             {
@@ -258,45 +439,77 @@ impl Session {
         self: &Arc<Self>,
         events: &SessionEventHandler<'_>,
         master: &File,
-        group: Option<libc::pid_t>,
-        mode: Option<pty::InputMode>,
+        target: ForegroundTarget,
+        mode: Option<InputMode>,
         mut command_reports_unchanged: impl FnMut() -> bool,
         #[cfg(target_os = "macos")] poll: Option<(&mut ForegroundProbe, std::time::Instant)>,
     ) -> Option<bool> {
         if lock(&self.info).exit.is_some() {
             return Some(false);
         }
-        if group != pty::foreground_group(master) {
+        if target.outer_group != pty::foreground_group(master) {
             return None;
         }
-        let history_excluded = matches!(
-            lock(&self.emulator).probe_foreground_command(group, self.pid),
-            Some(RunningCommand::HistoryExcluded)
-        );
-        let shell_group = group == Some(self.pid);
-        let reports_may_have_changed = shell_group && lock(&self.emulator).has_shell_integration();
+        let group = target.running_group();
+        let original_shell = target.source == ForegroundSource::Session;
+        let history_excluded = original_shell
+            && matches!(
+                lock(&self.emulator).probe_foreground_command(group, self.pid),
+                Some(RunningCommand::HistoryExcluded)
+            );
+        let shell_group = target.group == Some(target.shell_pid);
+        let reports_may_have_changed =
+            original_shell && shell_group && lock(&self.emulator).has_shell_integration();
         let mut unchanged = true;
         let mut foreground_unchanged = || {
             unchanged = unchanged
                 && (!reports_may_have_changed || command_reports_unchanged())
-                && group == pty::foreground_group(master);
+                && target.outer_group == pty::foreground_group(master)
+                && match target.source {
+                    ForegroundSource::InnerTerminal {
+                        terminal: inner, ..
+                    } => process::child_terminal(self.pid, inner.pid) == Some(inner),
+                    _ => true,
+                };
             unchanged
         };
-        let cwd = self.current_cwd();
+        let cwd = target.cwd();
+        #[cfg(target_os = "macos")]
+        if !original_shell {
+            let inner = match target.source {
+                ForegroundSource::InnerTerminal { terminal, .. } => Some(terminal.pid),
+                _ => None,
+            };
+            self.codex_claims
+                .set_inner_terminal(self.pid, &self.id, inner);
+        }
         #[cfg(target_os = "macos")]
         let (conversations, poll_at) = match poll {
             Some((probe, at)) => (Some(&mut probe.conversations), Some(at)),
             None => (None, None),
         };
         let mut foreground = group.filter(|_| !history_excluded).and_then(|group| {
-            let restore = cwd
-                .as_deref()
-                .map(|cwd| (cwd, mode.as_ref().is_some_and(|mode| !mode.canonical)));
+            let restore = cwd.as_deref().and_then(|cwd| match target.source {
+                ForegroundSource::StartupProgram => None,
+                ForegroundSource::InnerTerminal { terminal, .. } => {
+                    match device_input_mode(terminal.device) {
+                        Ok(mode) => Some((cwd, !mode.canonical)),
+                        Err(_) => None,
+                    }
+                }
+                ForegroundSource::Session | ForegroundSource::StartupShell => {
+                    Some((cwd, mode.as_ref().is_some_and(|mode| !mode.canonical)))
+                }
+            });
+            #[cfg(target_os = "linux")]
+            let restore = restore.filter(|_| target.source != ForegroundSource::Session);
             foreground::probe(
                 group,
-                self.pid,
-                &self.shell_name,
-                self.displayed_shell_group_command(group),
+                target.shell_pid,
+                original_shell.then_some(self.shell_name.as_str()),
+                original_shell
+                    .then(|| self.displayed_shell_group_command(group))
+                    .flatten(),
                 restore,
                 #[cfg(target_os = "macos")]
                 Some(|| foreground_unchanged().then_some(conversations).ok_or(())),
@@ -307,12 +520,20 @@ impl Session {
         if !foreground_unchanged() {
             return None;
         }
-        let at_prompt = shell_group && mode.as_ref().is_some_and(line_editor_mode);
+        let at_prompt = shell_group
+            && match target.source {
+                ForegroundSource::InnerTerminal {
+                    leader_is_shell, ..
+                } => leader_is_shell == Some(true),
+                _ => mode.as_ref().is_some_and(line_editor_mode),
+            };
         let shell_busy = foreground.is_none() && !at_prompt;
         let (changed, info_changed, linked, reported_command_running, tracking_agent) = {
             let emulator = lock(&self.emulator);
-            let command_running = emulator.reported_command().is_some();
-            let reported_command = if history_excluded {
+            let command_running = original_shell && emulator.reported_command().is_some();
+            let reported_command = if !original_shell {
+                None
+            } else if history_excluded {
                 Some(&RunningCommand::HistoryExcluded)
             } else {
                 emulator.reported_foreground_command(group, self.pid)
@@ -329,7 +550,7 @@ impl Session {
             let (process, live_resume) = foreground_details(foreground, reported_command);
             let shell_integration_active =
                 command_running || emulator.active_shell_reference_at().is_some();
-            let resume = if history_excluded {
+            let resume = if history_excluded || target.source == ForegroundSource::StartupProgram {
                 None
             } else {
                 self.resume_for_save(
@@ -360,7 +581,7 @@ impl Session {
                 changed,
                 info_changed,
                 linked,
-                command_running,
+                command_running && emulator.has_shell_integration(),
                 agent_program.is_some(),
             )
         };
@@ -396,6 +617,32 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_inner_shell_is_excluded_from_its_own_foreground_group() {
+        let pid = 42;
+        let terminal = ProcessTerminal {
+            pid,
+            device: 1,
+            foreground_group: Some(pid),
+        };
+        for (leader_is_shell, expected) in [
+            (Some(true), None),
+            (Some(false), Some(pid)),
+            (None, Some(pid)),
+        ] {
+            let target = ForegroundTarget {
+                outer_group: Some(43),
+                group: terminal.foreground_group,
+                shell_pid: pid,
+                source: ForegroundSource::InnerTerminal {
+                    terminal,
+                    leader_is_shell,
+                },
+            };
+            assert_eq!(target.running_group(), expected);
         }
     }
 

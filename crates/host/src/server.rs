@@ -33,7 +33,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FRAME_COALESCE: Duration = Duration::from_millis(4);
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const METADATA_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const CLIPBOARD_PART_BYTES: usize = 1024 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const SHUTDOWN_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -110,35 +111,7 @@ pub fn serve(socket: &Path, shell: impl FnOnce() -> io::Result<Shell>) -> io::Re
     let weak_host = Arc::downgrade(&host);
     let session_metadata_thread = thread::Builder::new()
         .name("session metadata refresh".into())
-        .spawn(move || {
-            loop {
-                #[cfg(target_os = "macos")]
-                let timeout = weak_host
-                    .upgrade()
-                    .and_then(|host| host.codex_claims.time_until_check());
-                #[cfg(not(target_os = "macos"))]
-                let timeout = None;
-                let request = match timeout {
-                    Some(timeout) => requests.recv_timeout(timeout),
-                    None => requests
-                        .recv()
-                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-                };
-                let Some(host) = weak_host.upgrade() else {
-                    break;
-                };
-                match request {
-                    Ok(()) => {
-                        let pending = mem::take(&mut *lock(&host.pending_metadata));
-                        host.refresh_session_metadata(pending);
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-                #[cfg(target_os = "macos")]
-                host.codex_claims.prune_closed_if_due();
-            }
-        })?;
+        .spawn(move || session_metadata_loop(weak_host, requests))?;
     drop(session_metadata_thread);
     let closing_host = host.clone();
     thread::Builder::new()
@@ -165,6 +138,61 @@ pub fn serve(socket: &Path, shell: impl FnOnce() -> io::Result<Shell>) -> io::Re
     Ok(())
 }
 
+fn metadata_refresh_wait(
+    requested: bool,
+    last_started: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    requested.then(|| {
+        last_started.map_or(Duration::ZERO, |started| {
+            (started + METADATA_REFRESH_INTERVAL).saturating_duration_since(now)
+        })
+    })
+}
+
+fn session_metadata_loop(weak_host: Weak<Host>, requests: mpsc::Receiver<()>) {
+    let mut requested = false;
+    let mut last_started = None;
+    loop {
+        let timeout = {
+            let Some(host) = weak_host.upgrade() else {
+                break;
+            };
+            if metadata_refresh_wait(requested, last_started, Instant::now())
+                == Some(Duration::ZERO)
+            {
+                requested = false;
+                let pending = mem::take(&mut *lock(&host.pending_metadata));
+                if !pending.is_empty() {
+                    last_started = Some(Instant::now());
+                    host.refresh_session_metadata(pending);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            host.codex_claims.prune_closed_if_due();
+            [
+                metadata_refresh_wait(requested, last_started, Instant::now()),
+                #[cfg(target_os = "macos")]
+                host.codex_claims.time_until_check(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        };
+        let request = match timeout {
+            Some(timeout) => requests.recv_timeout(timeout),
+            None => requests
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match request {
+            Ok(()) => requested = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 struct Host {
     identity: u64,
     shell: Shell,
@@ -182,6 +210,12 @@ struct Host {
 struct PendingMetadata {
     all: bool,
     agent_status: HashMap<SessionId, Weak<Session>>,
+}
+
+impl PendingMetadata {
+    fn is_empty(&self) -> bool {
+        !self.all && self.agent_status.is_empty()
+    }
 }
 
 const INITIAL_APPEARANCE: Appearance = Appearance::Dark;
@@ -278,6 +312,7 @@ impl Host {
         if pending.all {
             return;
         }
+        let was_empty = pending.is_empty();
         match agent_status {
             Some(session) => {
                 pending
@@ -286,7 +321,9 @@ impl Host {
             }
             None => pending.all = true,
         }
-        let _ = self.session_metadata_refresh_requests.try_send(());
+        if was_empty {
+            let _ = self.session_metadata_refresh_requests.try_send(());
+        }
     }
 
     fn refresh_session_metadata(&self, pending: PendingMetadata) {
@@ -500,7 +537,7 @@ impl Host {
         let mut running = Vec::new();
         for id in sessions {
             if let Some(session) = state.sessions.iter().find(|session| session.id() == &id) {
-                if let Some(program) = session.running_program_for_close() {
+                if let Some((program, _)) = session.running_program_for_close() {
                     running.push(RunningProgram {
                         session: id.clone(),
                         program,
@@ -528,13 +565,7 @@ impl Host {
         let running = state
             .sessions
             .iter()
-            .filter_map(|session| {
-                let program = session.running_program_for_close()?;
-                Some(QuitProgram {
-                    program,
-                    cwd: session.current_cwd(),
-                })
-            })
+            .filter_map(|session| session.running_program_for_quit())
             .collect();
         outbox.send(HostMessage::QuitPrograms(running));
     }
@@ -872,6 +903,7 @@ impl Outbox {
         let mut pending = lock(&self.pending);
         pending.closed = true;
         pending.items.clear();
+        pending.dirty.clear();
         self.ready.notify_one();
     }
 
@@ -887,18 +919,68 @@ impl Outbox {
         self.ready.notify_one();
     }
 
-    fn next(&self) -> Option<(Vec<Outgoing>, HashSet<SessionId>)> {
+    fn next(
+        &self,
+        subscriptions: &HashMap<SessionId, Subscription>,
+    ) -> Option<(Vec<Outgoing>, HashSet<SessionId>)> {
         let mut pending = lock(&self.pending);
-        while pending.items.is_empty() && pending.dirty.is_empty() {
-            if pending.closed || pending.finishing {
+        loop {
+            if pending.closed {
                 return None;
             }
-            pending = self
-                .ready
-                .wait(pending)
-                .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            let ready_at = |id: &SessionId| {
+                subscriptions
+                    .get(id)
+                    .map_or(now, |subscription| subscription.pacing.ready_at(now))
+            };
+            let deadline = pending.dirty.iter().map(ready_at).min();
+            if !pending.items.is_empty() || deadline == Some(now) {
+                let items = mem::take(&mut pending.items);
+                let mut dirty: HashSet<_> =
+                    pending.dirty.extract_if(|id| ready_at(id) == now).collect();
+                for item in &items {
+                    match item {
+                        Outgoing::Message(message) => {
+                            if let Some(id) = frame_before_message(message)
+                                && let Some(id) = pending.dirty.take(id)
+                            {
+                                dirty.insert(id);
+                            }
+                        }
+                        Outgoing::Unsubscribe(id) => {
+                            pending.dirty.remove(id);
+                        }
+                        _ => {}
+                    }
+                }
+                return Some((items, dirty));
+            }
+            if pending.finishing {
+                return None;
+            }
+            pending = match deadline {
+                Some(deadline) => {
+                    self.ready
+                        .wait_timeout(pending, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .ready
+                    .wait(pending)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
         }
-        (!pending.closed).then(|| (mem::take(&mut pending.items), mem::take(&mut pending.dirty)))
+    }
+}
+
+fn frame_before_message(message: &HostMessage) -> Option<&SessionId> {
+    match message {
+        HostMessage::FindResult { session, .. } | HostMessage::ClipboardPart { session, .. } => {
+            Some(session)
+        }
+        _ => None,
     }
 }
 
@@ -960,10 +1042,41 @@ fn run_connection(host: &Arc<Host>, outbox: &Arc<Outbox>, stream: UnixStream) ->
     }
 }
 
+#[derive(Default)]
+struct FramePacing {
+    next_send: Option<Instant>,
+}
+
+impl FramePacing {
+    fn ready_at(&self, now: Instant) -> Instant {
+        self.next_send.map_or(now, |next_send| next_send.max(now))
+    }
+
+    fn record_send(&mut self, now: Instant) {
+        self.next_send = Some(now + FRAME_INTERVAL);
+    }
+}
+
+struct Subscription {
+    session: Arc<Session>,
+    sent: Option<frame::Sent>,
+    pacing: FramePacing,
+}
+
+impl Subscription {
+    fn write_frames(&mut self, writer: &mut BufWriter<UnixStream>) -> io::Result<()> {
+        for frame in self.session.frames(&mut self.sent) {
+            protocol::write_frame(writer, frame)?;
+            self.pacing.record_send(Instant::now());
+        }
+        Ok(())
+    }
+}
+
 fn write_loop(outbox: &Outbox, mut writer: BufWriter<UnixStream>) {
     let mut subscriptions = HashMap::new();
-    while let Some((items, mut dirty)) = outbox.next() {
-        if write_pending(&mut writer, &mut subscriptions, items, &mut dirty).is_err() {
+    while let Some((items, dirty)) = outbox.next(&subscriptions) {
+        if write_pending(&mut writer, &mut subscriptions, items, dirty).is_err() {
             outbox.close();
             let _ = writer.get_ref().shutdown(Shutdown::Both);
             return;
@@ -973,18 +1086,34 @@ fn write_loop(outbox: &Outbox, mut writer: BufWriter<UnixStream>) {
 
 fn write_pending(
     writer: &mut BufWriter<UnixStream>,
-    subscriptions: &mut HashMap<SessionId, (Arc<Session>, Option<frame::Sent>)>,
+    subscriptions: &mut HashMap<SessionId, Subscription>,
     items: Vec<Outgoing>,
-    dirty: &mut HashSet<SessionId>,
+    mut dirty: HashSet<SessionId>,
 ) -> io::Result<()> {
     for item in items {
         match item {
-            Outgoing::Message(message) => write_message(writer, &message)?,
+            Outgoing::Message(message) => {
+                if let Some(id) = frame_before_message(&message)
+                    && dirty.remove(id)
+                    && let Some(subscription) = subscriptions.get_mut(id)
+                {
+                    subscription.write_frames(writer)?;
+                }
+                write_message(writer, &message)?;
+            }
             Outgoing::Subscribe(session) => {
                 dirty.insert(session.id().clone());
-                subscriptions.insert(session.id().clone(), (session, None));
+                subscriptions.insert(
+                    session.id().clone(),
+                    Subscription {
+                        session,
+                        sent: None,
+                        pacing: FramePacing::default(),
+                    },
+                );
             }
             Outgoing::Unsubscribe(id) => {
+                dirty.remove(&id);
                 subscriptions.remove(&id);
             }
             Outgoing::ShutdownFinished(remaining, flushed) => {
@@ -999,17 +1128,10 @@ fn write_pending(
             }
         }
     }
-    let mut sent_frames = false;
-    for id in dirty.iter() {
-        if let Some((session, sent)) = subscriptions.get_mut(id) {
-            for frame in session.frames(sent) {
-                protocol::write_frame(writer, frame)?;
-                sent_frames = true;
-            }
+    for id in dirty {
+        if let Some(subscription) = subscriptions.get_mut(&id) {
+            subscription.write_frames(writer)?;
         }
-    }
-    if sent_frames {
-        thread::sleep(FRAME_COALESCE);
     }
     Ok(())
 }
@@ -1017,6 +1139,71 @@ fn write_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_frame_and_first_change_after_idle_are_ready_immediately() {
+        let start = Instant::now();
+        let mut pacing = FramePacing::default();
+        assert_eq!(pacing.ready_at(start), start);
+
+        pacing.record_send(start);
+        let after_idle = start + Duration::from_secs(1);
+        assert_eq!(pacing.ready_at(after_idle), after_idle);
+    }
+
+    #[test]
+    fn rapid_changes_share_the_deadline_from_the_last_frame_send() {
+        let start = Instant::now();
+        let mut pacing = FramePacing::default();
+        pacing.record_send(start);
+        let deadline = start + Duration::from_millis(33);
+
+        for elapsed in [0, 5, 32, 33] {
+            assert_eq!(
+                pacing.ready_at(start + Duration::from_millis(elapsed)),
+                deadline
+            );
+        }
+
+        pacing.record_send(deadline);
+        assert_eq!(
+            pacing.ready_at(deadline + Duration::from_millis(1)),
+            deadline + Duration::from_millis(33)
+        );
+    }
+
+    #[test]
+    fn a_busy_session_does_not_delay_a_different_session() {
+        let start = Instant::now();
+        let mut busy = FramePacing::default();
+        let mut quiet = FramePacing::default();
+        busy.record_send(start);
+
+        let now = start + Duration::from_millis(10);
+        assert_eq!(quiet.ready_at(now), now);
+        quiet.record_send(now);
+        assert_eq!(busy.ready_at(now), start + Duration::from_millis(33));
+        assert_eq!(quiet.ready_at(now), now + Duration::from_millis(33));
+    }
+
+    #[test]
+    fn metadata_refresh_waits_only_for_a_pending_request_and_uses_the_previous_start() {
+        let start = Instant::now();
+        assert_eq!(metadata_refresh_wait(false, None, start), None);
+        assert_eq!(
+            metadata_refresh_wait(true, None, start),
+            Some(Duration::ZERO)
+        );
+
+        for (elapsed, remaining) in [(0, 250), (100, 150), (249, 1), (250, 0), (400, 0)] {
+            let now = start + Duration::from_millis(elapsed);
+            assert_eq!(metadata_refresh_wait(false, Some(start), now), None);
+            assert_eq!(
+                metadata_refresh_wait(true, Some(start), now),
+                Some(Duration::from_millis(remaining))
+            );
+        }
+    }
 
     #[test]
     fn final_shutdown_message_reports_survivors_and_completes_when_none_remain() {

@@ -36,6 +36,8 @@ const BASELINE_ENV: &str = "FIEF_TEST_BASELINE";
 const ZSH_ENV: &str = "FIEF_TEST_ZSH_ZDOTDIR";
 const ZSH_NO_RCS_ENV: &str = "FIEF_TEST_ZSH_NO_RCS";
 const AGENT_ENV: &str = "FIEF_TEST_AGENT";
+#[cfg(target_os = "macos")]
+const STARTUP_WRAPPER_ENV: &str = "FIEF_TEST_STARTUP_WRAPPER";
 const STARTUP_FILE: &str = "startup.sh";
 const ZSHRC: &str = "export PS1='$ '; PS2='> '; setopt interactive_comments\n";
 const ZSH_READONLY_HISTORY: &str =
@@ -167,6 +169,22 @@ fn agent_process() {
 }
 
 const AGENT_CONVERSATION: &str = "0a1b2c3d-4e5f-4061-8723-456789abcdef";
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "entry point of the delayed startup wrapper started by another test"]
+fn startup_wrapper_process() {
+    use std::os::unix::process::CommandExt;
+
+    if std::env::var_os(STARTUP_WRAPPER_ENV).is_none() {
+        return;
+    }
+    thread::sleep(Duration::from_secs(1));
+    let error = Command::new("/usr/bin/script")
+        .args(["-q", "/dev/null", "/bin/zsh", "-l"])
+        .exec();
+    panic!("could not start the inner terminal: {error}");
+}
 
 #[derive(Clone, Copy)]
 enum SelectedShell {
@@ -5185,6 +5203,329 @@ fn zsh_reads_the_original_startup_files_and_preserves_zdotdir() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn startup_script_leaves_the_inner_prompt_idle_and_allows_close() {
+    let host = startup_script_host("");
+    let (mut client, _) = host.connect();
+    let id = client.create(&host.folder("project"));
+    client.attach(&id);
+    assert!(quit_programs(&mut client).is_empty());
+    client.wait_info(&id, "idle inner shell", |info| info.process.is_none());
+    assert_eq!(listed_resume(&host, &id), None);
+    client.send(ClientMessage::Close {
+        sessions: vec![id.clone()],
+    });
+    client.wait_for("the idle wrapped shell to close", |message| {
+        matches!(message, HostMessage::SessionRemoved(removed) if *removed == id).then_some(())
+    });
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_script_uses_the_inner_cwd_for_display_and_restore() {
+    let mut host = startup_script_host("");
+    let project = host.folder("project");
+    let sub = host.folder("project/sub");
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.attach(&id);
+    client.input(&id, "cd sub\r");
+    client.wait_info(&id, "inner shell cwd", |info| {
+        info.cwd.as_ref() == Some(&sub)
+    });
+    assert_folder_only_at_shutdown(&mut host, &mut client, &id, &sub);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_script_prefills_the_inner_shell_without_submitting() {
+    let host = startup_script_host("stty icanon echo\nzmodload zsh/zselect\nzselect -t 150\n");
+    assert_startup_replacement_prefills(host);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_script_prefills_the_inner_shell_after_a_delayed_wrapper() {
+    let host = startup_script_host_with_wrapper(
+        "",
+        &format!(
+            "env {STARTUP_WRAPPER_ENV}=1 \"$HOME/delayed-wrapper\" startup_wrapper_process --exact --ignored --nocapture --quiet"
+        ),
+    );
+    symlink(
+        std::env::current_exe().unwrap(),
+        host.dir.join("delayed-wrapper"),
+    )
+    .unwrap();
+    assert_startup_replacement_prefills(host);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_exec_of_bash_prefills_without_submitting() {
+    let host = TestHost::start_with(Some(""), &[(".zshrc", "export PS1='$ '; exec /bin/bash\n")]);
+    assert_startup_replacement_prefills(host);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_startup_replacement_prefills(host: TestHost) {
+    const RESTORED_LINE: &str = "echo restored-line";
+    let project = host.folder("project");
+    let (mut client, _) = host.connect();
+    let info = client.create_with(
+        &project,
+        Some(Resume {
+            line: RESTORED_LINE.into(),
+            submit: false,
+            cwd: project.clone(),
+            program_name: None,
+        }),
+    );
+    assert_eq!(info.cwd.as_deref(), Some(project.as_path()));
+    client.attach(&info.id);
+    let prompt = format!("$ {RESTORED_LINE}");
+    client.wait_screen(&info.id, "the prefilled restore line", |screen| {
+        screen.has_line(&prompt)
+    });
+    let notice = format!("Restored from the last session: {RESTORED_LINE}");
+    let lines = &client.screens[&info.id].lines;
+    let occurrences = lines
+        .iter()
+        .filter(|line| **line != notice)
+        .flat_map(|line| line.match_indices(RESTORED_LINE))
+        .count();
+    assert_eq!(occurrences, 1, "{}", lines.join("\n"));
+    client.input(&info.id, "-edited\r");
+    client.wait_screen(&info.id, "the edited command's output", |screen| {
+        screen.has_line("restored-line-edited")
+    });
+    assert!(!client.screens[&info.id].has_line("restored-line"));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_script_reports_and_restores_the_inner_foreground_job() {
+    let mut host = startup_script_host("");
+    let project = host.folder("project");
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.attach(&id);
+    client.input(
+        &id,
+        "/bin/sh -c 'trap \"\" HUP; echo $$ > inner-job; exec /bin/sleep 300'\r",
+    );
+    let resume = Resume {
+        line: "/bin/sleep 300".into(),
+        submit: false,
+        cwd: project.clone(),
+        program_name: None,
+    };
+    client.wait_info(&id, "inner foreground job", |info| {
+        info.process.as_deref() == Some("sleep") && info.resume.as_ref() == Some(&resume)
+    });
+    assert_eq!(
+        quit_programs(&mut client),
+        [QuitProgram {
+            program: "sleep".into(),
+            cwd: Some(project.clone()),
+        }]
+    );
+    client.send(ClientMessage::Close {
+        sessions: vec![id.clone()],
+    });
+    assert_sleep_close_refusal(&mut client, std::slice::from_ref(&id), &id);
+    assert_eq!(listed_resume(&host, &id), Some(resume.clone()));
+    let pid = fs::read_to_string(project.join("inner-job"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    client.send(ClientMessage::Shutdown {
+        only_if_empty: false,
+    });
+    let final_resume = client.wait_for("the final inner foreground job", |message| match message {
+        HostMessage::FinalSessionInfo(info) if info.id == id => Some(info.resume.clone()),
+        _ => None,
+    });
+    assert_eq!(final_resume, Some(resume));
+    client.wait_for("shutdown completed", |message| {
+        matches!(message, HostMessage::ShutdownComplete).then_some(())
+    });
+    assert!(host.wait_exit().success());
+    assert_process_ended(pid);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_script_reports_and_restores_an_exec_in_the_inner_shell_group() {
+    let host = startup_script_host("");
+    let project = host.folder("project");
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.attach(&id);
+    client.input(&id, "exec /bin/sleep 30\r");
+    let resume = Resume {
+        line: "/bin/sleep 30".into(),
+        submit: false,
+        cwd: project.clone(),
+        program_name: None,
+    };
+    client.wait_info(&id, "sleep in the inner shell group", |info| {
+        info.process.as_deref() == Some("sleep") && info.resume.as_ref() == Some(&resume)
+    });
+    assert_eq!(
+        quit_programs(&mut client),
+        [QuitProgram {
+            program: "sleep".into(),
+            cwd: Some(project),
+        }]
+    );
+    client.send(ClientMessage::Close {
+        sessions: vec![id.clone()],
+    });
+    assert_sleep_close_refusal(&mut client, std::slice::from_ref(&id), &id);
+    assert_eq!(listed_resume(&host, &id), Some(resume));
+    client.input(&id, "\x03");
+    client.wait_for("the inner exec session to exit", |message| {
+        matches!(message, HostMessage::SessionRemoved(removed) if *removed == id).then_some(())
+    });
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_script_saves_a_claude_continuation_for_automatic_submission() {
+    let host = startup_script_host("");
+    let project = claude_fixture(&host);
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.attach(&id);
+    let args = "--ignored --nocapture --quiet --skip=fish_ --skip=host_process --skip=startup_wrapper_process";
+    client.input(
+        &id,
+        &format!(
+            "PATH=\"$HOME/bin:$PATH\" {AGENT_ENV}=1 CLAUDE_CONFIG_DIR=\"$HOME/claude config\" claude {args}\r"
+        ),
+    );
+    client.wait_screen(&id, "the running Claude fixture", |screen| {
+        screen.has_line("agent ready")
+    });
+    let resume = Resume {
+        line: format!(
+            "CLAUDE_CONFIG_DIR='{}' claude {args} --resume {AGENT_CONVERSATION}",
+            host.dir.join("claude config").display()
+        ),
+        submit: true,
+        cwd: project,
+        program_name: None,
+    };
+    client.wait_info(&id, "the inner Claude continuation", |info| {
+        info.process.as_deref() == Some("claude")
+            && info.agent_program == Some(protocol::AgentProgram::Claude)
+            && info.resume.as_ref() == Some(&resume)
+    });
+    assert_eq!(listed_resume(&host, &id), Some(resume));
+    client.input(&id, "q");
+    assert_idle_shell(&mut client, &id);
+}
+
+#[cfg(target_os = "macos")]
+fn startup_script_host(inner_startup: &str) -> TestHost {
+    startup_script_host_with_wrapper(inner_startup, "script -q /dev/null /bin/zsh -l")
+}
+
+#[cfg(target_os = "macos")]
+fn startup_script_host_with_wrapper(inner_startup: &str, wrapper: &str) -> TestHost {
+    let rc = format!(
+        "{ZSHRC}if [[ -z $WRAPPED ]]; then export WRAPPED=1; exec {wrapper}; fi\n{inner_startup}"
+    );
+    TestHost::start_with(Some(""), &[(".zshrc", &rc)])
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_program_remains_busy_but_is_not_saved_as_a_resume_line() {
+    let host = TestHost::start_with(
+        Some(""),
+        &[(
+            ".zshrc",
+            "print startup-program; exec -a 'zsh (startup-program)' /bin/sleep 300\n",
+        )],
+    );
+    let project = host.folder("project");
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.wait_info(&id, "the startup program", |info| info.process.is_some());
+    assert_eq!(quit_programs(&mut client).len(), 1);
+    assert_eq!(listed_resume(&host, &id), None);
+    client.send(ClientMessage::Kill {
+        session: id.clone(),
+    });
+    client.wait_for("the startup program to exit", |message| {
+        matches!(message, HostMessage::SessionRemoved(removed) if *removed == id).then_some(())
+    });
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn startup_exec_of_bash_is_idle_at_its_prompt() {
+    let host = TestHost::start_with(Some(""), &[(".zshrc", "export PS1='$ '; exec /bin/bash\n")]);
+    let (mut client, _) = host.connect();
+    let project = host.folder("project");
+    let id = client.create(&project);
+    client.attach(&id);
+    assert!(quit_programs(&mut client).is_empty());
+    client.wait_info(&id, "idle bash", |info| info.process.is_none());
+    assert_eq!(listed_resume(&host, &id), None);
+    client.input(&id, "/bin/sleep 300\r");
+    let resume = Resume {
+        line: "/bin/sleep 300".into(),
+        submit: false,
+        cwd: project,
+        program_name: None,
+    };
+    client.wait_info(&id, "bash foreground job", |info| {
+        info.process.as_deref() == Some("sleep") && info.resume.as_ref() == Some(&resume)
+    });
+    client.input(&id, "\x03");
+    assert_idle_shell(&mut client, &id);
+    client.send(ClientMessage::Close {
+        sessions: vec![id.clone()],
+    });
+    client.wait_for("bash to close", |message| {
+        matches!(message, HostMessage::SessionRemoved(removed) if *removed == id).then_some(())
+    });
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn exec_after_shell_integration_restores_the_typed_command() {
+    let mut host = TestHost::start_with(Some(""), &[(".zshrc", ZSHRC)]);
+    let (mut client, _) = host.connect();
+    let project = host.folder("project");
+    let id = client.create(&project);
+    client.attach(&id);
+    client.input(&id, "exec sleep 300\r");
+    client.wait_info(&id, "exec command in the foreground", |info| {
+        info.process.as_deref() == Some("sleep")
+    });
+    client.send(ClientMessage::Shutdown {
+        only_if_empty: false,
+    });
+    let info = client.wait_for("the final exec command", |message| match message {
+        HostMessage::FinalSessionInfo(info) if info.id == id => Some(info.clone()),
+        _ => None,
+    });
+    let resume = info.resume.as_ref().unwrap();
+    assert_eq!(resume.line, "exec sleep 300");
+    assert!(!resume.submit);
+    assert_eq!(resume.cwd, project);
+    client.wait_for("shutdown completed", |message| {
+        matches!(message, HostMessage::ShutdownComplete).then_some(())
+    });
+    assert!(host.wait_exit().success());
+}
+
+#[test]
 fn replacing_zsh_clears_its_command_report_and_restores_from_foreground_arguments() {
     let host = TestHost::start_with(Some(""), &[(".zshrc", ZSHRC)]);
     let project = host.folder("project");
@@ -5463,16 +5804,19 @@ fn zsh_restores_only_the_folder_for_a_history_excluded_claude_conversation() {
 }
 
 #[cfg(target_os = "macos")]
+fn claude_fixture(host: &TestHost) -> PathBuf {
+    let transcript = format!("claude config/projects/-agents/{AGENT_CONVERSATION}.jsonl");
+    write_startup_files(&host.dir, &[(&transcript, "{\"type\":\"user\"}\n")]);
+    let bin = host.folder("bin");
+    symlink(std::env::current_exe().unwrap(), bin.join("claude")).unwrap();
+    host.folder("agents")
+}
+
+#[cfg(target_os = "macos")]
 fn start_claude_with_long_zsh_command(prefix: &str) -> (TestHost, Client, SessionId, PathBuf) {
     let rc = format!("{ZSHRC}setopt HIST_IGNORE_SPACE\n");
-    let transcript = format!("claude config/projects/-agents/{AGENT_CONVERSATION}.jsonl");
-    let host = TestHost::start_with(
-        Some(""),
-        &[(".zshrc", &rc), (&transcript, "{\"type\":\"user\"}\n")],
-    );
-    let bin = host.folder("bin");
-    let project = host.folder("agents");
-    symlink(std::env::current_exe().unwrap(), bin.join("claude")).unwrap();
+    let host = TestHost::start_with(Some(""), &[(".zshrc", &rc)]);
+    let project = claude_fixture(&host);
     let (mut client, _) = host.connect();
     let id = client.create(&project);
     client.attach(&id);
