@@ -102,6 +102,44 @@ impl ForegroundTarget {
         process::process_cwd(self.shell_pid)
     }
 
+    pub(super) fn inner_terminal(
+        outer_group: Option<i32>,
+        terminal: ProcessTerminal,
+        leader_is_shell: Option<bool>,
+    ) -> Self {
+        Self {
+            outer_group,
+            group: terminal.foreground_group,
+            shell_pid: terminal.pid,
+            source: ForegroundSource::InnerTerminal {
+                terminal,
+                leader_is_shell,
+            },
+        }
+    }
+
+    pub(super) fn inner_shell(self) -> Option<ProcessTerminal> {
+        match self.source {
+            ForegroundSource::InnerTerminal {
+                terminal,
+                leader_is_shell: Some(true),
+            } => Some(terminal),
+            _ => None,
+        }
+    }
+
+    pub(super) fn refresh_inner_shell(
+        parent: i32,
+        previous: ProcessTerminal,
+        outer_group: Option<i32>,
+    ) -> Option<Self> {
+        let terminal = process::child_terminal(parent, previous.pid)?;
+        if terminal.device != previous.device || process_is_shell(terminal.pid) != Some(true) {
+            return None;
+        }
+        Some(Self::inner_terminal(outer_group, terminal, Some(true)))
+    }
+
     pub(super) fn startup_restore_ready(
         self,
         master: &File,
@@ -163,13 +201,14 @@ fn foreground_details(
 
 pub(super) struct ConversationRead {
     file: Arc<ConversationFile>,
+    observed: Option<FileVersion>,
     last_read: Option<FileVersion>,
 }
 
 #[derive(Default)]
 pub(super) struct ForegroundProbe {
     #[cfg(target_os = "macos")]
-    conversations: foreground::ConversationLookup,
+    cache: foreground::ForegroundCache,
 }
 
 fn update_foreground(
@@ -196,6 +235,7 @@ fn update_foreground(
         if linked_changed {
             *conversation = file.map(|file| ConversationRead {
                 file: Arc::new(file),
+                observed: None,
                 last_read: None,
             });
             info.agent = None;
@@ -237,15 +277,11 @@ impl Session {
                 .into_iter()
                 .filter(|terminal| terminal.device != device);
             if let (Some(inner), None) = (terminals.next(), terminals.next()) {
-                return ForegroundTarget {
+                return ForegroundTarget::inner_terminal(
                     outer_group,
-                    group: inner.foreground_group,
-                    shell_pid: inner.pid,
-                    source: ForegroundSource::InnerTerminal {
-                        terminal: inner,
-                        leader_is_shell: process_is_shell(inner.pid),
-                    },
-                };
+                    inner,
+                    process_is_shell(inner.pid),
+                );
             }
         }
         let source = if process_is_shell(self.pid) == Some(true) {
@@ -278,8 +314,8 @@ impl Session {
         false
     }
 
-    pub(crate) fn refresh_agent_status(&self) -> bool {
-        let (file, last_read, status) = {
+    pub(crate) fn refresh_agent_status(&self, output_requested: bool) -> bool {
+        let (file, sampled) = {
             let info = lock(&self.info);
             if info.exit.is_some() {
                 return false;
@@ -288,13 +324,13 @@ impl Session {
             let Some(read) = conversation.as_ref() else {
                 return false;
             };
-            (
-                read.file.clone(),
-                read.last_read,
-                info.agent.clone().unwrap_or_default(),
-            )
+            (read.file.clone(), read.observed)
         };
-        let Some((version, status)) = file.read_status(last_read, status) else {
+        let observed = if output_requested { None } else { sampled };
+        let Some((version, status)) = lock(&self.transcript)
+            .read(&file, observed)
+            .map(|(version, details)| (version, details.status.clone()))
+        else {
             return false;
         };
         let status = (status != Default::default()).then_some(status);
@@ -375,9 +411,9 @@ impl Session {
             shell_group_command,
             None,
             #[cfg(target_os = "macos")]
-            None::<fn() -> _>,
+            &mut Default::default(),
             #[cfg(target_os = "macos")]
-            |_| None,
+            None,
         )
     }
 
@@ -447,9 +483,6 @@ impl Session {
         if lock(&self.info).exit.is_some() {
             return Some(false);
         }
-        if target.outer_group != pty::foreground_group(master) {
-            return None;
-        }
         let group = target.running_group();
         let original_shell = target.source == ForegroundSource::Session;
         let history_excluded = original_shell
@@ -484,9 +517,11 @@ impl Session {
                 .set_inner_terminal(self.pid, &self.id, inner);
         }
         #[cfg(target_os = "macos")]
-        let (conversations, poll_at) = match poll {
-            Some((probe, at)) => (Some(&mut probe.conversations), Some(at)),
-            None => (None, None),
+        let mut fresh = foreground::ForegroundCache::default();
+        #[cfg(target_os = "macos")]
+        let (cache, poll_at) = match poll {
+            Some((probe, at)) => (&mut probe.cache, Some(at)),
+            None => (&mut fresh, None),
         };
         let mut foreground = group.filter(|_| !history_excluded).and_then(|group| {
             let restore = cwd.as_deref().and_then(|cwd| match target.source {
@@ -512,9 +547,19 @@ impl Session {
                     .flatten(),
                 restore,
                 #[cfg(target_os = "macos")]
-                Some(|| foreground_unchanged().then_some(conversations).ok_or(())),
+                cache,
                 #[cfg(target_os = "macos")]
-                |probe| self.codex_claims.select(probe, &self.id, poll_at),
+                Some(foreground::AgentLookup {
+                    confirm: &mut foreground_unchanged,
+                    select_codex: &mut |probe| self.codex_claims.select(probe, &self.id, poll_at),
+                    codex_cwd: &mut |rollout| {
+                        lock(&self.transcript)
+                            .read(&rollout.conversation_file(), rollout.version)?
+                            .1
+                            .cwd
+                            .clone()
+                    },
+                }),
             )
         });
         if !foreground_unchanged() {
@@ -528,7 +573,14 @@ impl Session {
                 _ => mode.as_ref().is_some_and(line_editor_mode),
             };
         let shell_busy = foreground.is_none() && !at_prompt;
-        let (changed, info_changed, linked, reported_command_running, tracking_agent) = {
+        let (
+            changed,
+            info_changed,
+            status_pending,
+            unlinked,
+            reported_command_running,
+            tracking_agent,
+        ) = {
             let emulator = lock(&self.emulator);
             let command_running = original_shell && emulator.reported_command().is_some();
             let reported_command = if !original_shell {
@@ -544,6 +596,9 @@ impl Session {
                 foreground = None;
             }
             let agent_program = foreground.as_ref().and_then(Foreground::agent_program);
+            let observed = foreground
+                .as_ref()
+                .and_then(|probe| probe.conversation_version);
             let file = foreground
                 .as_mut()
                 .and_then(|probe| probe.conversation.take());
@@ -564,6 +619,7 @@ impl Session {
                 return Some(false);
             }
             let mut conversation = lock(&self.conversation);
+            let unlinked = conversation.is_some() && file.is_none();
             let (changed, info_changed) = update_foreground(
                 &mut info,
                 &mut conversation,
@@ -573,24 +629,28 @@ impl Session {
                 resume,
                 file,
             );
-            let linked = conversation
-                .as_ref()
-                .filter(|_| !changed)
-                .map(|read| (read.file.clone(), read.last_read));
+            let status_pending = conversation.as_mut().is_some_and(|read| {
+                read.observed = observed;
+                observed.is_none() || observed != read.last_read
+            });
             (
                 changed,
                 info_changed,
-                linked,
+                status_pending,
+                unlinked,
                 command_running && emulator.has_shell_integration(),
                 agent_program.is_some(),
             )
         };
+        if unlinked {
+            lock(&self.transcript).clear();
+        }
         if info_changed {
             events(SessionEvent::Changed(self));
         }
         if changed {
             events(SessionEvent::RequestMetadataRefresh);
-        } else if linked.is_some_and(|(file, last_read)| file.has_updates(last_read)) {
+        } else if status_pending {
             events(SessionEvent::RequestAgentStatusRefresh(self));
         }
         Some(shell_busy || tracking_agent || reported_command_running)
@@ -746,43 +806,50 @@ mod tests {
         assert_eq!(info.repo, "alias");
         assert_eq!(info.root, alias);
         assert_eq!(info.head, GitHead::Branch("first".into()));
+        refresh.begin_round();
         assert_eq!(
-            GitHeads::default().read_git_info(&repo).unwrap().head,
+            refresh.read_git_info(&repo).unwrap().head,
+            GitHead::Branch("second".into())
+        );
+        assert_eq!(
+            refresh.read_git_info(&alias).unwrap().head,
             GitHead::Branch("second".into())
         );
     }
 
     #[test]
-    fn unchanged_conversation_status_is_not_parsed_again() {
+    fn the_next_refresh_reads_new_head_and_repo_layout_for_the_same_cwd() {
         let dir = Scratch::new();
-        let path = dir.0.join("rollout.jsonl");
-        let replacement = dir.0.join("replacement.jsonl");
-        let contents = |model| {
-            format!("{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"{model}\"}}}}\n")
-        };
-        fs::write(&path, contents("model-a")).unwrap();
-        let file = ConversationFile::Codex {
-            path: path.clone(),
-            thread_id: None,
-        };
-        let (version, status) = file.read_status(None, Default::default()).unwrap();
-        assert_eq!(status.model.as_deref(), Some("model-a"));
-        assert!(!file.has_updates(Some(version)));
-        assert!(file.read_status(Some(version), status.clone()).is_none());
+        let cwd = dir.0.join("nested");
+        let head = dir.0.join(".git/HEAD");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir(head.parent().unwrap()).unwrap();
+        fs::write(&head, "ref: refs/heads/first\n").unwrap();
+        let mut refresh = GitHeads::default();
+        let first = refresh.read_git_info(&cwd).unwrap();
+        assert_eq!(first.head, GitHead::Branch("first".into()));
 
-        fs::write(&replacement, contents("model-b")).unwrap();
-        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let replacement = head.with_file_name("HEAD.lock");
+        fs::write(&replacement, "ref: refs/heads/other\n").unwrap();
+        let modified = fs::metadata(&head).unwrap().modified().unwrap();
         fs::File::options()
             .write(true)
             .open(&replacement)
             .unwrap()
-            .set_modified(mtime)
+            .set_modified(modified)
             .unwrap();
-        fs::rename(&replacement, &path).unwrap();
-        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), mtime);
-        assert!(file.has_updates(Some(version)));
-        let (_, new_status) = file.read_status(Some(version), status).unwrap();
-        assert_eq!(new_status.model.as_deref(), Some("model-b"));
+        fs::rename(replacement, &head).unwrap();
+        refresh.begin_round();
+        let second = refresh.read_git_info(&cwd).unwrap();
+        assert_eq!(second.head, GitHead::Branch("other".into()));
+
+        fs::create_dir(cwd.join(".git")).unwrap();
+        fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/nested\n").unwrap();
+        assert_eq!(refresh.read_git_info(&cwd).unwrap(), second);
+        refresh.begin_round();
+        let nested = refresh.read_git_info(&cwd).unwrap();
+        assert_eq!(nested.root, cwd);
+        assert_eq!(nested.head, GitHead::Branch("nested".into()));
     }
 
     #[test]
@@ -821,6 +888,7 @@ mod tests {
                 resume: Some(RestoreLine::Continuation(continuation.clone())),
                 started_by_shell,
                 conversation: None,
+                conversation_version: None,
             };
             assert_eq!(
                 foreground_details(Some(foreground), command),
@@ -867,6 +935,7 @@ mod tests {
                 resume: Some(RestoreLine::Arguments(arguments.clone())),
                 started_by_shell: true,
                 conversation: None,
+                conversation_version: None,
             };
             assert_eq!(
                 foreground_details(Some(foreground), command.as_ref()),

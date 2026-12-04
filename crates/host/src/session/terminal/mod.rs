@@ -19,7 +19,7 @@ use fief_core::{
     protocol::{Frame, GridSize, HostMessage, ScrollRequest, SessionId},
     theme::Appearance,
 };
-use fief_external::terminal::{self, Scanner};
+use fief_external::terminal::{self, Scanner, Sequence};
 use line_index::{IndexedTerm, LineIndex};
 use reports::StartedCommand;
 use status::Statuses;
@@ -78,10 +78,13 @@ pub(super) struct Output {
     info_changed: bool,
     clear_command_metadata: bool,
     bell: bool,
+    frame_changed: bool,
 }
 
 pub(super) struct Emulator {
     term: Term<Listener>,
+    damage: frame::Damage,
+    frame_changed: bool,
     line_index: LineIndex,
     scrollback_lines: u32,
     appearance: Appearance,
@@ -91,6 +94,8 @@ pub(super) struct Emulator {
     pending_cwds: VecDeque<(usize, Option<PathBuf>)>,
     events: mpsc::Receiver<Event>,
     scanner: Scanner,
+    sequences: Vec<(usize, Sequence)>,
+    sync_ends: Vec<usize>,
     statuses: Statuses,
     shell_report_key: Option<String>,
     shell_exec_watch: Option<Arc<OwnedFd>>,
@@ -137,7 +142,11 @@ impl Emulator {
             kitty_keyboard: true,
             ..Default::default()
         };
+        let mut damage = frame::Damage::default();
+        damage.resize(size.rows);
         Emulator {
+            damage,
+            frame_changed: false,
             term: Term::new(config, &TermSize(size), Listener(sender)),
             line_index: LineIndex::new(size.rows),
             scrollback_lines,
@@ -148,6 +157,8 @@ impl Emulator {
             pending_cwds: VecDeque::new(),
             events,
             scanner: Scanner::new(status::REPORT_PREFIX),
+            sequences: Vec::new(),
+            sync_ends: Vec::new(),
             statuses: Statuses::default(),
             shell_report_key: None,
             shell_exec_watch: None,
@@ -166,11 +177,8 @@ impl Emulator {
         self.sync.as_ref().map(|update| update.deadline)
     }
 
-    pub(super) fn stop_sync_if_due(&mut self, out: &mut Output) {
-        if self
-            .sync_deadline()
-            .is_some_and(|deadline| deadline <= Instant::now())
-        {
+    pub(super) fn stop_sync_if_due(&mut self, out: &mut Output, now: Instant) {
+        if self.sync_deadline().is_some_and(|deadline| deadline <= now) {
             self.finish_sync();
             self.flush(out);
         }
@@ -182,21 +190,25 @@ impl Emulator {
         self.parser.sync_timeout().0.take();
     }
 
-    fn frames(&self, session: &SessionId, sent: &mut Option<frame::Sent>) -> Vec<Frame> {
+    fn frames(&mut self, session: &SessionId, sent: &mut Option<frame::Sent>) -> Vec<Frame> {
+        self.damage.collect(&mut self.term);
         frame::build(
             &self.term,
             session,
             sent,
             self.appearance.theme(),
             self.scrollback_lines,
-            self.line_index.change_in_grid(&self.term),
-            self.line_index.cwd.as_ref(),
+            (
+                self.line_index.change_in_grid(&self.term),
+                self.line_index.cwd.as_ref(),
+            ),
+            &self.damage,
         )
     }
 
     fn set_link_cwd(&mut self, cwd: Option<PathBuf>) {
         if self.sync.is_none() {
-            self.line_index.set_cwd(&self.term, cwd);
+            self.frame_changed |= self.line_index.set_cwd(&self.term, cwd);
             return;
         }
         let effective_cwd = match self.pending_cwds.back() {
@@ -209,33 +221,33 @@ impl Emulator {
         }
     }
 
-    fn advance_terminal(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
+    fn advance_terminal(
+        &mut self,
+        bytes: &[u8],
+        mut start: usize,
+        end: usize,
+        sync_ends: &mut &[usize],
+    ) {
+        let count = sync_ends.partition_point(|&candidate| candidate <= end);
+        let (candidates, rest) = sync_ends.split_at(count);
+        *sync_ends = rest;
+        let mut candidates = candidates.iter().copied();
+        while start < end {
             if self.sync.is_some() {
-                if self.pending_output.len() + bytes.len() < SYNC_BUFFER_LIMIT {
-                    self.buffer_sync_output(bytes);
+                if self.pending_output.len() + end - start < SYNC_BUFFER_LIMIT {
+                    self.buffer_sync_output(&bytes[start..end]);
                     return;
                 }
                 self.finish_sync();
             }
-            bytes = self.advance_until_sync(bytes);
-        }
-    }
-
-    fn advance_until_sync<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
-        let mut start = 0;
-        if bytes.contains(&b'h') {
-            for end in terminal::possible_sync_start_ends(bytes) {
+            let Some(next) = candidates.next() else {
                 self.apply_terminal_bytes(&bytes[start..end]);
-                if let Some(update) = self.parser.sync_timeout().0.take() {
-                    self.sync = Some(update);
-                    return &bytes[end..];
-                }
-                start = end;
-            }
+                return;
+            };
+            self.apply_terminal_bytes(&bytes[start..next]);
+            self.sync = self.parser.sync_timeout().0.take();
+            start = next;
         }
-        self.apply_terminal_bytes(&bytes[start..]);
-        &[]
     }
 
     fn buffer_sync_output(&mut self, bytes: &[u8]) {
@@ -268,7 +280,7 @@ impl Emulator {
         {
             let (end, cwd) = self.pending_cwds.pop_front().unwrap();
             self.apply_terminal_bytes(&pending[start..end]);
-            self.line_index.set_cwd(&self.term, cwd);
+            self.frame_changed |= self.line_index.set_cwd(&self.term, cwd);
             start = end;
         }
         self.apply_terminal_bytes(&pending[start..len]);
@@ -284,12 +296,16 @@ impl Emulator {
             &mut IndexedTerm {
                 term: &mut self.term,
                 index: &mut self.line_index,
+                damage: &mut self.damage,
+                frame_changed: &mut self.frame_changed,
+                input_line: None,
             },
             bytes,
         );
     }
 
     fn flush(&mut self, out: &mut Output) {
+        out.frame_changed |= mem::take(&mut self.frame_changed);
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Bell => {
@@ -311,12 +327,13 @@ impl Emulator {
                     out.pty.extend_from_slice(format(size).as_bytes());
                 }
                 Event::Title(title) => {
-                    self.title = Some(title);
-                    out.info_changed = true;
+                    if self.title.as_ref() != Some(&title) {
+                        self.title = Some(title);
+                        out.info_changed = true;
+                    }
                 }
                 Event::ResetTitle => {
-                    self.title = None;
-                    out.info_changed = true;
+                    out.info_changed |= self.title.take().is_some();
                 }
                 Event::ClipboardStore(_, text) => out.clipboard.push(text),
                 _ => {}
@@ -325,6 +342,9 @@ impl Emulator {
     }
 
     fn resize(&mut self, size: GridSize) {
+        if (size.cols, size.rows) != (self.size.cols, self.size.rows) {
+            self.damage.resize(size.rows);
+        }
         self.line_index.resize(
             &mut self.term,
             TermSize(size),
@@ -347,15 +367,31 @@ impl Emulator {
         }
         grid.clear_history();
         self.term.selection = None;
+        self.damage.invalidate_all();
         true
     }
 
-    pub(super) fn scroll_to_bottom(&mut self) -> bool {
-        let scrolled = self.term.grid().display_offset() != 0;
-        if scrolled {
-            self.term.scroll_display(Scroll::Bottom);
+    fn scroll_display(&mut self, scroll: Scroll) -> bool {
+        let offset = self.term.grid().display_offset();
+        self.term.scroll_display(scroll);
+        let changed = self.term.grid().display_offset() != offset;
+        if changed {
+            self.damage.invalidate_all();
         }
-        scrolled
+        changed
+    }
+
+    pub(super) fn scroll_to_bottom(&mut self) -> bool {
+        self.term.grid().display_offset() != 0 && self.scroll_display(Scroll::Bottom)
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance) -> bool {
+        if self.appearance == appearance {
+            return false;
+        }
+        self.appearance = appearance;
+        self.damage.invalidate_all();
+        true
     }
 
     pub(super) fn bracketed_paste_enabled(&self) -> bool {
@@ -394,8 +430,8 @@ impl Session {
             ScrollRequest::Top => Scroll::Top,
             ScrollRequest::Bottom => Scroll::Bottom,
         };
-        lock(&self.emulator).term.scroll_display(scroll);
-        self.mark_dirty();
+        let mut emulator = lock(&self.emulator);
+        self.mark_interactive(emulator.scroll_display(scroll));
     }
 
     pub(crate) fn clear_above_cursor(&self) {
@@ -406,13 +442,14 @@ impl Session {
     }
 
     pub(crate) fn set_appearance(&self, appearance: Appearance) {
-        lock(&self.emulator).appearance = appearance;
-        self.mark_dirty();
+        if lock(&self.emulator).set_appearance(appearance) {
+            self.mark_dirty();
+        }
     }
 
-    pub(crate) fn frames(&self, sent: &mut Option<frame::Sent>) -> Vec<Frame> {
-        let emulator = lock(&self.emulator);
-        emulator.frames(&self.id, sent)
+    pub(crate) fn frames(&self, sent: &mut Option<frame::Sent>) -> (Vec<Frame>, u64) {
+        let mut emulator = lock(&self.emulator);
+        (emulator.frames(&self.id, sent), self.interaction_revision())
     }
 
     pub(super) fn emulate(
@@ -425,7 +462,7 @@ impl Session {
         let changed = {
             let mut emulator = lock(&self.emulator);
             step(&mut emulator, &mut out);
-            if emulator.statuses.has_active()
+            if emulator.statuses.has_active_group()
                 && let Some(foreground) = pty::foreground_group(master)
                 && emulator.statuses.drop_active_of_ended(|group| {
                     group != foreground && (foreground == self.pid || !pty::process_exists(group))
@@ -435,29 +472,40 @@ impl Session {
             }
             self.write_pty(mem::take(&mut out.pty));
             (out.info_changed || out.clear_command_metadata) && {
-                let (title, status) = (emulator.title.clone(), emulator.statuses.aggregate());
-                self.change_info(|info| {
-                    info.title = title;
+                let mut info = lock(&self.info);
+                let status = emulator.statuses.aggregate();
+                let title_changed = info.title != emulator.title;
+                let status_changed = info.status != status;
+                let mut changed = title_changed || status_changed;
+                if title_changed {
+                    info.title.clone_from(&emulator.title);
+                }
+                if status_changed {
                     info.status = status;
-                    if out.clear_command_metadata {
-                        lock(&self.conversation).take();
-                        info.agent = None;
-                        info.resume = None;
-                        info.process = None;
-                        info.agent_program = None;
-                    }
-                })
+                }
+                if out.clear_command_metadata {
+                    lock(&self.conversation).take();
+                    changed |= info.agent.take().is_some();
+                    changed |= info.resume.take().is_some();
+                    changed |= info.process.take().is_some();
+                    changed |= info.agent_program.take().is_some();
+                }
+                changed
             }
         };
-        for outbox in lock(&self.subscribers).iter() {
-            outbox.mark_dirty(&self.id);
-            if out.bell {
-                outbox.send(HostMessage::Bell {
-                    session: self.id.clone(),
-                });
-            }
-            for text in &out.clipboard {
-                outbox.send_clipboard(&self.id, text);
+        if out.frame_changed || out.bell || !out.clipboard.is_empty() {
+            for outbox in lock(&self.subscribers).iter() {
+                if out.frame_changed {
+                    outbox.mark_dirty(&self.id);
+                }
+                if out.bell {
+                    outbox.send(HostMessage::Bell {
+                        session: self.id.clone(),
+                    });
+                }
+                for text in &out.clipboard {
+                    outbox.send_clipboard(&self.id, text);
+                }
             }
         }
         if changed {
@@ -470,7 +518,6 @@ impl Session {
 mod tests {
     use super::*;
     use fief_core::protocol::SelectAction;
-    use std::thread;
 
     pub(super) fn emulator() -> Emulator {
         Emulator::new(
@@ -487,8 +534,150 @@ mod tests {
 
     pub(super) fn process(emulator: &mut Emulator, bytes: &[u8]) -> Output {
         let mut out = Output::default();
-        emulator.process(bytes, None, &mut out, |_| {});
+        emulator.process(bytes, || None, &mut out, |_| {});
         out
+    }
+
+    #[test]
+    fn damage_frames_match_full_comparison_at_two_subscriber_speeds() {
+        use fief_core::protocol::write_frame_unflushed;
+
+        let id = SessionId("damage".into());
+        let mut terminal = emulator();
+        let mut sent = [None, None];
+        let mut reference = [None, None];
+        let mut full = frame::Damage::default();
+        full.resize(terminal.size.rows);
+        let mut reference_terminal = emulator();
+        let to_wire = |frames: Vec<Frame>| {
+            let mut wire = Vec::new();
+            for frame in frames {
+                write_frame_unflushed(&mut wire, frame).unwrap();
+            }
+            wire
+        };
+        let wide = format!("{}界", "a".repeat(19));
+        let steps: &[&[u8]] = &[
+            b"first\r\nsecond\r\nthird\r\nfourth\r\nfifth",
+            b"\x1b[2;1HX",
+            b"\x1b[1;3H",
+            b"\x1b[?2004h",
+            b"\x1b[4;1H",
+            wide.as_bytes(),
+            b"\x1b[5;1HQ",
+            b"\x1b[5;3H\r\nscroll",
+            b"\x1b[1;3H",
+            "e\u{301}".as_bytes(),
+            b"\x1b[31;44m\x1b]8;;https://example.com\x07link\x1b]8;;\x07\x1b[0m",
+            b"\x1b]7;file:///new/cwd\x07",
+            b"\x1b]4;1;#123456\x07",
+            b"\x1b[2J",
+            b"\x1b[?1049h\x1b[Halt",
+            b"\x1b[?1049l\x1b[?2004l",
+        ];
+        for step in 0..=steps.len() {
+            for emulator in [&mut terminal, &mut reference_terminal] {
+                match step {
+                    7 => assert!(emulator.select(SelectAction::All)),
+                    8 => assert!(emulator.scroll_display(Scroll::Top)),
+                    10 => assert!(emulator.scroll_display(Scroll::Bottom)),
+                    11 => assert!(emulator.set_appearance(Appearance::Light)),
+                    12 => assert!(emulator.clear_above_cursor()),
+                    _ => {}
+                }
+                if let Some(bytes) = steps.get(step) {
+                    process(emulator, bytes);
+                }
+            }
+            for subscriber in 0..2 {
+                if subscriber == 1 && step % 3 != 0 && step != steps.len() {
+                    continue;
+                }
+                let actual = terminal.frames(&id, &mut sent[subscriber]);
+                if step == 1 && subscriber == 0 {
+                    assert_eq!(
+                        actual[0]
+                            .lines
+                            .iter()
+                            .map(|line| line.row)
+                            .collect::<Vec<_>>(),
+                        [1]
+                    );
+                }
+                if step == 6 && subscriber == 0 {
+                    assert_eq!(
+                        actual[0]
+                            .lines
+                            .iter()
+                            .map(|line| line.row)
+                            .collect::<Vec<_>>(),
+                        [3, 4]
+                    );
+                }
+                full.invalidate_all();
+                full.collect(&mut reference_terminal.term);
+                let expected = frame::build(
+                    &reference_terminal.term,
+                    &id,
+                    &mut reference[subscriber],
+                    reference_terminal.appearance.theme(),
+                    reference_terminal.scrollback_lines,
+                    (
+                        reference_terminal
+                            .line_index
+                            .change_in_grid(&reference_terminal.term),
+                        reference_terminal.line_index.cwd.as_ref(),
+                    ),
+                    &full,
+                );
+                assert_eq!(
+                    to_wire(actual),
+                    to_wire(expected),
+                    "step {step}, subscriber {subscriber}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_overwrite_updates_the_previous_history_row_while_scrolled_back() {
+        use fief_core::protocol::LineWrap;
+
+        let mut terminal = Emulator::new(
+            GridSize {
+                cols: 3,
+                rows: 1,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            10,
+            Appearance::Dark,
+        );
+        let id = SessionId("wide-history".into());
+        process(&mut terminal, "ab界".as_bytes());
+        assert!(terminal.scroll_display(Scroll::Top));
+        let mut sent = None;
+        let before = terminal.frames(&id, &mut sent).remove(0);
+        assert_eq!(before.lines[0].wrap, LineWrap::BeforeWideChar);
+        process(&mut terminal, b"\rX");
+        let after = terminal.frames(&id, &mut sent).remove(0);
+        assert_eq!(after.lines[0].wrap, LineWrap::AtLastCell);
+        assert!(!after.full);
+    }
+
+    #[test]
+    fn a_scroll_at_the_limit_keeps_the_last_frame_and_real_movement_changes_it() {
+        let mut terminal = emulator();
+        let id = SessionId("scroll".into());
+        process(&mut terminal, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        let mut sent = None;
+        assert_eq!(terminal.frames(&id, &mut sent)[0].display_offset, 0);
+        assert!(!terminal.scroll_display(Scroll::PageDown));
+        assert!(terminal.frames(&id, &mut sent).is_empty());
+        assert!(terminal.scroll_display(Scroll::PageUp));
+        assert_eq!(terminal.frames(&id, &mut sent)[0].display_offset, 1);
+        assert!(!terminal.scroll_display(Scroll::Delta(10)));
+        assert!(terminal.frames(&id, &mut sent).is_empty());
     }
 
     #[test]
@@ -730,14 +919,14 @@ mod tests {
             b"\x1b]11;rgb:1d1d/1f1f/2424\x07\x1b]4;1;rgb:e0e0/6c6c/7575\x07\x1b]10;rgb:dcdc/dfdf/e4e4\x07\x1b]12;rgb:e8e8/e8e8/e8e8\x07",
         );
 
-        emulator.appearance = Appearance::Light;
+        emulator.set_appearance(Appearance::Light);
         assert_eq!(
             process(&mut emulator, queries).pty,
             b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b]4;1;rgb:cfcf/2222/2e2e\x07\x1b]10;rgb:1f1f/2323/2828\x07\x1b]12;rgb:1f1f/2323/2828\x07",
         );
 
         process(&mut emulator, b"\x1b]4;1;#123456\x07\x1b]12;#234567\x07");
-        emulator.appearance = Appearance::Dark;
+        emulator.set_appearance(Appearance::Dark);
         assert_eq!(
             process(&mut emulator, b"\x1b]4;1;?\x07\x1b]12;?\x07").pty,
             b"\x1b]4;1;rgb:1212/3434/5656\x07\x1b]12;rgb:2323/4545/6767\x07",
@@ -836,8 +1025,12 @@ mod tests {
         let deadline = emulator
             .sync_deadline()
             .expect("synchronized update pending");
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        emulator.stop_sync_if_due(&mut Output::default());
+        let mut early = Output::default();
+        emulator.stop_sync_if_due(&mut early, deadline - Duration::from_millis(1));
+        assert!(!early.frame_changed);
+        let mut due = Output::default();
+        emulator.stop_sync_if_due(&mut due, deadline);
+        assert!(due.frame_changed);
         assert_eq!(emulator.sync_deadline(), None);
         assert_eq!(
             emulator.term.grid()[alacritty_terminal::index::Line(0)]

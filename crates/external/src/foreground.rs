@@ -1,7 +1,10 @@
-use crate::{claude, codex, conversation::ConversationFile, unix_command::typed_words};
+use crate::{
+    claude, codex,
+    conversation::{ConversationFile, FileVersion},
+    unix_command::typed_words,
+};
 #[cfg(target_os = "macos")]
 use crate::{
-    conversation::ParsedFile,
     macos_process::{self, Invocation},
     unix_command::{path_lookup, program_name, shebang_interpreter},
 };
@@ -15,6 +18,7 @@ use std::{
 };
 use std::{path::Path, time::SystemTime};
 
+#[derive(Clone)]
 pub enum RestoreLine {
     Continuation(Resume),
     Arguments(Resume),
@@ -25,6 +29,7 @@ pub struct Foreground {
     pub resume: Option<RestoreLine>,
     pub started_by_shell: bool,
     pub conversation: Option<ConversationFile>,
+    pub conversation_version: Option<FileVersion>,
 }
 
 pub struct ShellGroupCommand {
@@ -137,6 +142,7 @@ pub fn probe(
         resume,
         started_by_shell: false,
         conversation: None,
+        conversation_version: None,
     })
 }
 
@@ -179,6 +185,7 @@ fn foreground_agent_program_uses_the_conversation_or_the_probed_name() {
             resume: None,
             started_by_shell: true,
             conversation,
+            conversation_version: None,
         };
         assert_eq!(foreground.agent_program(), expected);
     }
@@ -207,9 +214,74 @@ impl RestoreLine {
 
 #[cfg(target_os = "macos")]
 #[derive(Default)]
-pub struct ConversationLookup {
-    claude_registration: ParsedFile<Option<claude::Registered>>,
-    codex_folder: ParsedFile<Option<PathBuf>>,
+pub struct ForegroundCache {
+    program: Option<RunningProgram>,
+}
+
+#[cfg(target_os = "macos")]
+struct RunningProgram {
+    execution: Option<macos_process::Execution>,
+    invocation: Invocation,
+    argv: Vec<OsString>,
+    name: String,
+    claude: Option<claude::Conversations>,
+    restore: Option<(RestoreInputs, Option<RestoreLine>)>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(PartialEq, Eq)]
+enum RestoreInputs {
+    Arguments(PathBuf),
+    Claude(PathBuf, claude::Conversation),
+    Codex(PathBuf, Option<OsString>, Option<(PathBuf, bool)>),
+}
+
+#[cfg(target_os = "macos")]
+impl RunningProgram {
+    fn read(process: &macos_process::Process) -> Option<Self> {
+        let execution =
+            macos_process::Execution::watch(process.pid, process.group, process.started_at());
+        let invocation = macos_process::invocation(process.pid)?;
+        let argv = typed_command(&invocation);
+        let name = program_name(argv[0].as_bytes())?;
+        let claude = if claude::is_program(&name) {
+            claude::Conversations::new(&invocation, process.pid)
+        } else {
+            None
+        };
+        Some(Self {
+            execution,
+            invocation,
+            argv,
+            name,
+            claude,
+            restore: None,
+        })
+    }
+
+    fn restore(&mut self, inputs: RestoreInputs) -> Option<RestoreLine> {
+        if let Some((previous, line)) = &self.restore
+            && previous == &inputs
+        {
+            return line.clone();
+        }
+        let resume = match &inputs {
+            RestoreInputs::Arguments(cwd) => typed_words(self.argv.iter())
+                .map(|words| RestoreLine::arguments(words.join(" "), cwd)),
+            RestoreInputs::Claude(cwd, conversation) => {
+                claude::resume(&self.argv, &self.invocation, conversation, cwd)
+            }
+            RestoreInputs::Codex(cwd, id, folder) => codex::resume_command(
+                &self.argv,
+                &self.invocation,
+                cwd,
+                id.as_ref(),
+                folder.as_ref(),
+            ),
+        };
+        self.restore = Some((inputs, resume.clone()));
+        resume
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -248,14 +320,21 @@ fn shell_group_foreground(
 }
 
 #[cfg(target_os = "macos")]
-pub fn probe<'a>(
+pub struct AgentLookup<'a> {
+    pub confirm: &'a mut dyn FnMut() -> bool,
+    pub select_codex: &'a mut dyn FnMut(codex::RolloutProbe<'_>) -> Option<codex::Rollout>,
+    pub codex_cwd: &'a mut dyn FnMut(&codex::Rollout) -> Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+pub fn probe(
     group: i32,
     shell_pid: i32,
     shell_name: Option<&str>,
     shell_group_command: Option<ShellGroupCommand>,
     restore: Option<(&Path, bool)>,
-    confirmed_lookup: Option<impl FnOnce() -> Result<Option<&'a mut ConversationLookup>, ()>>,
-    select_codex: impl FnOnce(codex::RolloutProbe<'_>) -> Option<codex::Rollout>,
+    cache: &mut ForegroundCache,
+    mut agent: Option<AgentLookup<'_>>,
 ) -> Option<Foreground> {
     let members = macos_process::group_processes(group)?;
     let probing_shell = group == shell_pid && shell_group_command.is_none();
@@ -272,12 +351,17 @@ pub fn probe<'a>(
     let typed = process
         .filter(|process| process.euid == euid)
         .and_then(|process| {
-            let invocation = macos_process::invocation(process.pid)?;
-            let argv = typed_command(&invocation);
-            let name = program_name(argv[0].as_bytes())?;
-            Some((invocation, argv, name))
+            if cache.program.as_ref().is_none_or(|program| {
+                !program.execution.as_ref().is_some_and(|execution| {
+                    execution.matches(process.pid, process.group, process.started_at())
+                })
+            }) {
+                cache.program = RunningProgram::read(process);
+            }
+            cache.program.as_mut()
         });
-    let (Some(process), Some((invocation, argv, name))) = (process, typed) else {
+    let (Some(process), Some(program)) = (process, typed) else {
+        cache.program = None;
         let process = process.or(members.first())?;
         return (!probing_shell || shell_name != Some(process.command.as_str())).then(|| {
             Foreground {
@@ -285,60 +369,68 @@ pub fn probe<'a>(
                 resume: None,
                 started_by_shell,
                 conversation: None,
+                conversation_version: None,
             }
         });
     };
+    let name = program.name.clone();
     if probing_shell && shell_name == Some(name.as_str()) {
         return None;
     }
-    let lookup_claude = confirmed_lookup.is_some() && claude::is_program(&name);
-    let rollout_probe = confirmed_lookup
+    let lookup_claude = agent.is_some() && claude::is_program(&name);
+    let rollout_probe = agent
         .as_ref()
         .and_then(|_| codex::RolloutProbe::for_program(&name, group, &members));
     let lookup_codex = rollout_probe.is_some();
-    let mut conversations = match confirmed_lookup {
-        Some(lookup) if lookup_claude || lookup_codex => lookup().ok()?,
-        _ => None,
+    let (claude, claude_version, rollout) = match agent.as_mut() {
+        Some(agent) if lookup_claude => {
+            if !(agent.confirm)() {
+                return None;
+            }
+            let (conversation, version) = match program.claude.as_mut() {
+                Some(lookup) => lookup.read(process),
+                None => (claude::Conversation::Unregistered, None),
+            };
+            (Some(conversation), version, None)
+        }
+        Some(agent) if let Some(probe) = rollout_probe => {
+            if !(agent.confirm)() {
+                return None;
+            }
+            (None, None, (agent.select_codex)(probe))
+        }
+        _ => (None, None, None),
     };
-    let claude = lookup_claude.then(|| {
-        let registrations = conversations
-            .as_deref_mut()
-            .map(|lookup| &mut lookup.claude_registration);
-        claude::conversation(&invocation, process, registrations)
-    });
-    let rollout = rollout_probe.and_then(select_codex);
     let resume = restore
         .filter(|_| shell_children <= 1 && shell_name != Some(name.as_str()))
         .and_then(|(cwd, raw_input)| {
-            if raw_input {
-                if let Some(conversation) = claude.as_ref() {
-                    return claude::resume(&argv, &invocation, conversation, cwd);
+            let inputs = match (raw_input, claude.as_ref(), lookup_codex) {
+                (true, Some(conversation), _) => {
+                    RestoreInputs::Claude(cwd.to_owned(), conversation.clone())
                 }
-                if lookup_codex {
-                    let mut fresh = ParsedFile::default();
-                    let folders =
-                        conversations.map_or(&mut fresh, |lookup| &mut lookup.codex_folder);
-                    return codex::resume(&argv, &invocation, cwd, rollout.as_ref(), folders);
+                (true, None, true) => {
+                    let id = rollout.as_ref().and_then(codex::Rollout::conversation_id);
+                    let folder = id
+                        .and_then(|_| (agent.as_mut()?.codex_cwd)(rollout.as_ref()?))
+                        .and_then(|folder| codex::resume_folder(cwd, folder));
+                    RestoreInputs::Codex(cwd.to_owned(), id.cloned(), folder)
                 }
-            }
-            Some(RestoreLine::arguments(
-                typed_words(argv.iter())?.join(" "),
-                cwd,
-            ))
+                _ => RestoreInputs::Arguments(cwd.to_owned()),
+            };
+            program.restore(inputs)
         });
+    let conversation_version = claude_version.or_else(|| rollout.as_ref()?.version);
     let conversation = match claude {
         Some(claude::Conversation::Saved(_, path)) => Some(ConversationFile::Claude(path)),
         Some(_) => None,
-        None => rollout.map(|rollout| ConversationFile::Codex {
-            path: rollout.path,
-            thread_id: rollout.id,
-        }),
+        None => rollout.map(|rollout| rollout.conversation_file()),
     };
     Some(Foreground {
         name,
         resume,
         started_by_shell,
         conversation,
+        conversation_version,
     })
 }
 
@@ -533,6 +625,61 @@ mod tests {
     }
 
     #[test]
+    fn exec_replaces_a_cached_invocation_and_restore_line_without_changing_pid() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg0("before-exec")
+            .args(["-c", "echo ready; read line; exec /bin/cat"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        let pid = child.id() as i32;
+        let mut cache = ForegroundCache::default();
+        let mut probe_once = || {
+            probe(
+                pid,
+                std::process::id() as i32,
+                None,
+                None,
+                Some((cwd.path(), false)),
+                &mut cache,
+                None,
+            )
+            .map(|foreground| (foreground.name, foreground.resume))
+        };
+        let before = probe_once();
+        let stable = probe_once();
+        writeln!(input, "exec now\nafter exec").unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        let after = probe_once();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(line, "after exec\n");
+        assert_eq!(
+            before.as_ref().map(|(name, _)| name.as_str()),
+            Some("before-exec")
+        );
+        assert_eq!(
+            stable.as_ref().map(|(name, _)| name.as_str()),
+            Some("before-exec")
+        );
+        assert!(matches!(after,
+            Some((name, Some(RestoreLine::Arguments(resume))))
+                if name == "cat" && resume.line == "/bin/cat" && resume.cwd == cwd.path()));
+    }
+
+    #[test]
     fn an_unconfirmed_codex_foreground_does_not_select_a_rollout() {
         let mut child = Command::new("/bin/sleep")
             .arg0("codex")
@@ -548,14 +695,18 @@ mod tests {
             Some("zsh"),
             None,
             None,
-            Some(|| {
-                checked = true;
-                Err(())
+            &mut Default::default(),
+            Some(AgentLookup {
+                confirm: &mut || {
+                    checked = true;
+                    false
+                },
+                select_codex: &mut |_| {
+                    selected = true;
+                    None
+                },
+                codex_cwd: &mut |_| None,
             }),
-            |_| {
-                selected = true;
-                None
-            },
         );
         child.kill().unwrap();
         child.wait().unwrap();

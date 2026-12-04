@@ -7,6 +7,7 @@ use std::{
 
 const LIMIT: usize = 10;
 
+#[derive(Clone)]
 pub struct RecentFolders {
     path: Option<PathBuf>,
     folders: Vec<PathBuf>,

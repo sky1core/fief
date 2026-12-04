@@ -7,8 +7,8 @@ use crate::{
 };
 use fief_core::protocol::{
     self, ClientMessage, GridSize, HostMessage, MAX_SCROLLBACK_LINES, PROTOCOL_VERSION,
-    QuitProgram, Resume, RunningProgram, SessionId, read_message, valid_program_name,
-    valid_resume_line, write_message,
+    QuitProgram, RefreshRate, Resume, RunningProgram, SessionId, SessionInfo, read_message,
+    valid_program_name, valid_resume_line, write_message,
 };
 use fief_core::theme::Appearance;
 use fief_external::{
@@ -17,7 +17,7 @@ use fief_external::{
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions, Permissions},
-    io::{self, BufReader, BufWriter},
+    io::{self, BufReader, BufWriter, Write},
     mem,
     net::Shutdown,
     os::{
@@ -28,13 +28,14 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, PoisonError, Weak, mpsc},
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const METADATA_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+const INTERACTIVE_FRAME_WINDOW: Duration = Duration::from_secs(1);
+const INTERACTIVE_FRAME_INTERVAL: Duration = RefreshRate::Hz60.interval();
 const CLIPBOARD_PART_BYTES: usize = 1024 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const SHUTDOWN_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -153,6 +154,7 @@ fn metadata_refresh_wait(
 fn session_metadata_loop(weak_host: Weak<Host>, requests: mpsc::Receiver<()>) {
     let mut requested = false;
     let mut last_started = None;
+    let mut heads = GitHeads::default();
     loop {
         let timeout = {
             let Some(host) = weak_host.upgrade() else {
@@ -165,7 +167,7 @@ fn session_metadata_loop(weak_host: Weak<Host>, requests: mpsc::Receiver<()>) {
                 let pending = mem::take(&mut *lock(&host.pending_metadata));
                 if !pending.is_empty() {
                     last_started = Some(Instant::now());
-                    host.refresh_session_metadata(pending);
+                    host.refresh_session_metadata(pending, &mut heads);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -230,9 +232,11 @@ struct State {
 
 impl State {
     fn broadcast_session_changed(&self, session: &Session) {
-        let info = session.info();
-        for connection in &self.connections {
-            connection.send(HostMessage::SessionChanged(Box::new(info.clone())));
+        if !self.connections.is_empty() {
+            let change = Arc::new(SessionChange::new(session.info()));
+            for connection in &self.connections {
+                connection.push(Outgoing::SessionChanged(change.clone()));
+            }
         }
     }
 }
@@ -326,7 +330,7 @@ impl Host {
         }
     }
 
-    fn refresh_session_metadata(&self, pending: PendingMetadata) {
+    fn refresh_session_metadata(&self, pending: PendingMetadata, heads: &mut GitHeads) {
         let sessions = if pending.all {
             lock(&self.state).sessions.clone()
         } else {
@@ -336,10 +340,12 @@ impl Host {
                 .filter_map(|session| session.upgrade())
                 .collect()
         };
-        let mut heads = GitHeads::default();
+        if pending.all {
+            heads.begin_round();
+        }
         for session in sessions {
-            let git_changed = pending.all && session.refresh_git(&mut heads);
-            if session.refresh_agent_status() || git_changed {
+            let git_changed = pending.all && session.refresh_git(heads);
+            if session.refresh_agent_status(pending.all) || git_changed {
                 self.session_changed(&session);
             }
         }
@@ -359,6 +365,7 @@ impl Host {
                 message: "Hello was already received".into(),
             }),
             ClientMessage::SetAppearance(appearance) => self.set_appearance(appearance),
+            ClientMessage::SetRefreshRate(rate) => outbox.set_refresh_rate(rate),
             ClientMessage::Create {
                 session,
                 cwd,
@@ -584,7 +591,10 @@ impl Host {
             (mem::take(&mut state.sessions), state.connections.clone())
         };
         let mut targets: Vec<_> = sessions.into_iter().map(ShutdownTarget::new).collect();
-        self.send_final_session_info(&mut targets, &connections);
+        let host = self.clone();
+        Self::send_final_session_info(&mut targets, &connections, move |session, deadline| {
+            session.probe_final_info(&|event| host.handle_session_event(event), deadline)
+        });
         let (remaining, flush_deadline) = {
             let mut state = lock(&self.state);
             let grace_deadline = Instant::now() + SHUTDOWN_SHELL_GRACE;
@@ -638,9 +648,12 @@ impl Host {
     }
 
     fn send_final_session_info(
-        self: &Arc<Self>,
         targets: &mut [ShutdownTarget],
         connections: &[Arc<Outbox>],
+        probe: impl Fn(&Arc<Session>, Instant) -> (Option<libc::pid_t>, SessionInfo)
+        + Clone
+        + Send
+        + 'static,
     ) {
         let deadline = Instant::now() + SHUTDOWN_PROBE_TIMEOUT;
         let (ready, results) = mpsc::channel();
@@ -648,12 +661,11 @@ impl Host {
             if Instant::now() >= deadline {
                 break;
             }
-            let (host, session, ready) = (self.clone(), target.session.clone(), ready.clone());
+            let (probe, session, ready) = (probe.clone(), target.session.clone(), ready.clone());
             if let Err(error) = thread::Builder::new()
                 .name("final session probe".into())
                 .spawn(move || {
-                    let (group, info) = session
-                        .probe_final_info(&|event| host.handle_session_event(event), deadline);
+                    let (group, info) = probe(&session, deadline);
                     let _ = ready.send((index, group, info));
                 })
             {
@@ -837,9 +849,41 @@ fn clipboard_parts(session: &SessionId, mut text: &str) -> Vec<HostMessage> {
     parts
 }
 
+struct SessionChange {
+    message: HostMessage,
+    encoded: OnceLock<io::Result<Vec<u8>>>,
+}
+
+impl SessionChange {
+    fn new(info: SessionInfo) -> Self {
+        Self {
+            message: HostMessage::SessionChanged(Box::new(info)),
+            encoded: OnceLock::new(),
+        }
+    }
+
+    fn append_to(&self, batch: &mut Vec<u8>) -> io::Result<()> {
+        let encoded = self.encoded.get_or_init(|| {
+            let mut wire = Vec::new();
+            protocol::append_host_message(&mut wire, &self.message)?;
+            Ok(wire)
+        });
+        batch.extend_from_slice(
+            encoded
+                .as_ref()
+                .map_err(|error| io::Error::new(error.kind(), error.to_string()))?,
+        );
+        Ok(())
+    }
+}
+
 enum Outgoing {
     Message(HostMessage),
-    Subscribe(Arc<Session>),
+    SessionChanged(Arc<SessionChange>),
+    Subscribe {
+        session: Arc<Session>,
+        interaction_revision: u64,
+    },
     Unsubscribe(SessionId),
     ShutdownFinished(Vec<QuitProgram>, mpsc::Sender<()>),
 }
@@ -848,8 +892,61 @@ enum Outgoing {
 struct Pending {
     items: Vec<Outgoing>,
     dirty: HashSet<SessionId>,
+    refresh_rate: RefreshRate,
     closed: bool,
     finishing: bool,
+}
+
+impl Pending {
+    fn take_ready(
+        &mut self,
+        now: Instant,
+        subscriptions: &HashMap<SessionId, Subscription>,
+        dirty: &mut HashSet<SessionId>,
+    ) -> Result<Vec<Outgoing>, Option<Instant>> {
+        let interval = self.refresh_rate.interval();
+        let mut send_all_frames = self.items.iter().any(|item| match item {
+            Outgoing::Subscribe { .. } => true,
+            Outgoing::Message(message) => {
+                frame_before_message(message).is_some_and(|id| self.dirty.contains(id))
+            }
+            _ => false,
+        });
+        if !send_all_frames {
+            let mut deadline: Option<Instant> = None;
+            dirty.extend(self.dirty.extract_if(|id| {
+                if send_all_frames {
+                    return true;
+                }
+                let Some(subscription) = subscriptions.get(id) else {
+                    return true;
+                };
+                if subscription.pacing.regular_due(now, interval) {
+                    send_all_frames = true;
+                    return true;
+                }
+                let ready_at = subscription.ready_at(now, interval);
+                if ready_at == now {
+                    return true;
+                }
+                deadline = Some(deadline.map_or(ready_at, |earliest| earliest.min(ready_at)));
+                false
+            }));
+            if !send_all_frames && self.items.is_empty() && dirty.is_empty() {
+                return Err(deadline);
+            }
+        }
+        if send_all_frames {
+            dirty.extend(self.dirty.drain());
+        }
+        let items = mem::take(&mut self.items);
+        for item in &items {
+            if let Outgoing::Unsubscribe(id) = item {
+                self.dirty.remove(id);
+            }
+        }
+        Ok(items)
+    }
 }
 
 /// Work queued for one connection's writer thread.
@@ -860,8 +957,19 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    fn set_refresh_rate(&self, rate: RefreshRate) {
+        let mut pending = lock(&self.pending);
+        if pending.refresh_rate != rate {
+            pending.refresh_rate = rate;
+            self.ready.notify_one();
+        }
+    }
+
     pub(crate) fn subscribe(&self, session: Arc<Session>) {
-        self.push(Outgoing::Subscribe(session));
+        self.push(Outgoing::Subscribe {
+            interaction_revision: session.interaction_revision(),
+            session,
+        });
     }
 
     pub(crate) fn unsubscribe(&self, id: SessionId) {
@@ -899,6 +1007,18 @@ impl Outbox {
         }
     }
 
+    pub(crate) fn mark_interactive(&self, id: &SessionId, changed: bool) {
+        let mut pending = lock(&self.pending);
+        if !pending.closed && !pending.finishing {
+            if changed && !pending.dirty.contains(id) {
+                pending.dirty.insert(id.clone());
+            }
+            if pending.dirty.contains(id) {
+                self.ready.notify_one();
+            }
+        }
+    }
+
     fn close(&self) {
         let mut pending = lock(&self.pending);
         pending.closed = true;
@@ -922,40 +1042,18 @@ impl Outbox {
     fn next(
         &self,
         subscriptions: &HashMap<SessionId, Subscription>,
-    ) -> Option<(Vec<Outgoing>, HashSet<SessionId>)> {
+        dirty: &mut HashSet<SessionId>,
+    ) -> Option<Vec<Outgoing>> {
         let mut pending = lock(&self.pending);
         loop {
             if pending.closed {
                 return None;
             }
             let now = Instant::now();
-            let ready_at = |id: &SessionId| {
-                subscriptions
-                    .get(id)
-                    .map_or(now, |subscription| subscription.pacing.ready_at(now))
+            let deadline = match pending.take_ready(now, subscriptions, dirty) {
+                Ok(items) => return Some(items),
+                Err(deadline) => deadline,
             };
-            let deadline = pending.dirty.iter().map(ready_at).min();
-            if !pending.items.is_empty() || deadline == Some(now) {
-                let items = mem::take(&mut pending.items);
-                let mut dirty: HashSet<_> =
-                    pending.dirty.extract_if(|id| ready_at(id) == now).collect();
-                for item in &items {
-                    match item {
-                        Outgoing::Message(message) => {
-                            if let Some(id) = frame_before_message(message)
-                                && let Some(id) = pending.dirty.take(id)
-                            {
-                                dirty.insert(id);
-                            }
-                        }
-                        Outgoing::Unsubscribe(id) => {
-                            pending.dirty.remove(id);
-                        }
-                        _ => {}
-                    }
-                }
-                return Some((items, dirty));
-            }
             if pending.finishing {
                 return None;
             }
@@ -1033,6 +1131,7 @@ fn run_connection(host: &Arc<Host>, outbox: &Arc<Outbox>, stream: UnixStream) ->
     if !host.add_connection(outbox) {
         return write_message(&mut writer, &HostMessage::ShuttingDown);
     }
+    let writer = writer.into_inner().map_err(|error| error.into_error())?;
     let writer_outbox = outbox.clone();
     thread::Builder::new()
         .name("connection writer".into())
@@ -1044,16 +1143,40 @@ fn run_connection(host: &Arc<Host>, outbox: &Arc<Outbox>, stream: UnixStream) ->
 
 #[derive(Default)]
 struct FramePacing {
-    next_send: Option<Instant>,
+    last_send: Option<Instant>,
+    sent_interaction_revision: u64,
+    interactive_until: Option<Instant>,
 }
 
 impl FramePacing {
-    fn ready_at(&self, now: Instant) -> Instant {
-        self.next_send.map_or(now, |next_send| next_send.max(now))
+    fn regular_due(&self, now: Instant, interval: Duration) -> bool {
+        self.last_send.is_none_or(|sent| sent + interval <= now)
     }
 
-    fn record_send(&mut self, now: Instant) {
-        self.next_send = Some(now + FRAME_INTERVAL);
+    fn ready_at(&self, now: Instant, interval: Duration, interaction_revision: u64) -> Instant {
+        if self.sent_interaction_revision != interaction_revision {
+            return now;
+        }
+        let Some(sent) = self.last_send else {
+            return now;
+        };
+        if let Some(until) = self.interactive_until
+            && now < until
+        {
+            let interactive_ready = (sent + interval.min(INTERACTIVE_FRAME_INTERVAL)).max(now);
+            if interactive_ready < until {
+                return interactive_ready;
+            }
+        }
+        (sent + interval).max(now)
+    }
+
+    fn record_send(&mut self, now: Instant, interaction_revision: u64) {
+        self.last_send = Some(now);
+        if self.sent_interaction_revision != interaction_revision {
+            self.sent_interaction_revision = interaction_revision;
+            self.interactive_until = Some(now + INTERACTIVE_FRAME_WINDOW);
+        }
     }
 }
 
@@ -1064,56 +1187,118 @@ struct Subscription {
 }
 
 impl Subscription {
-    fn write_frames(&mut self, writer: &mut BufWriter<UnixStream>) -> io::Result<()> {
-        for frame in self.session.frames(&mut self.sent) {
-            protocol::write_frame(writer, frame)?;
-            self.pacing.record_send(Instant::now());
+    fn ready_at(&self, now: Instant, interval: Duration) -> Instant {
+        self.pacing
+            .ready_at(now, interval, self.session.interaction_revision())
+    }
+
+    fn append_frames(&mut self, batch: &mut Vec<u8>) -> io::Result<Option<u64>> {
+        let (frames, interaction_revision) = self.session.frames(&mut self.sent);
+        if frames.is_empty() {
+            return Ok(None);
         }
-        Ok(())
+        for frame in frames {
+            protocol::append_host_message(batch, &HostMessage::Frame(frame))?;
+        }
+        Ok(Some(interaction_revision))
     }
 }
 
-fn write_loop(outbox: &Outbox, mut writer: BufWriter<UnixStream>) {
+fn write_loop(outbox: &Outbox, mut writer: UnixStream) {
     let mut subscriptions = HashMap::new();
-    while let Some((items, dirty)) = outbox.next(&subscriptions) {
-        if write_pending(&mut writer, &mut subscriptions, items, dirty).is_err() {
+    let mut dirty = HashSet::new();
+    let mut sent = Vec::new();
+    let mut batch = Vec::new();
+    while let Some(items) = outbox.next(&subscriptions, &mut dirty) {
+        if write_pending(
+            &mut writer,
+            &mut subscriptions,
+            items,
+            &mut dirty,
+            &mut sent,
+            &mut batch,
+            Instant::now,
+        )
+        .is_err()
+        {
             outbox.close();
-            let _ = writer.get_ref().shutdown(Shutdown::Both);
+            let _ = writer.shutdown(Shutdown::Both);
             return;
         }
     }
 }
 
 fn write_pending(
-    writer: &mut BufWriter<UnixStream>,
+    writer: &mut impl Write,
     subscriptions: &mut HashMap<SessionId, Subscription>,
     items: Vec<Outgoing>,
-    mut dirty: HashSet<SessionId>,
+    dirty: &mut HashSet<SessionId>,
+    sent: &mut Vec<(SessionId, u64)>,
+    batch: &mut Vec<u8>,
+    now: impl Fn() -> Instant,
 ) -> io::Result<()> {
+    let result = append_pending(batch, subscriptions, items, dirty, sent);
+    if !batch.is_empty() {
+        writer.write_all(batch)?;
+        writer.flush()?;
+        batch.clear();
+        if !sent.is_empty() {
+            let now = now();
+            for (id, interaction_revision) in sent.drain(..) {
+                subscriptions
+                    .get_mut(&id)
+                    .unwrap()
+                    .pacing
+                    .record_send(now, interaction_revision);
+            }
+        }
+    }
+    batch.shrink_to(2 * CLIPBOARD_PART_BYTES);
+    drop(result?);
+    Ok(())
+}
+
+fn append_pending(
+    batch: &mut Vec<u8>,
+    subscriptions: &mut HashMap<SessionId, Subscription>,
+    items: Vec<Outgoing>,
+    dirty: &mut HashSet<SessionId>,
+    sent: &mut Vec<(SessionId, u64)>,
+) -> io::Result<Option<mpsc::Sender<()>>> {
     for item in items {
         match item {
             Outgoing::Message(message) => {
                 if let Some(id) = frame_before_message(&message)
                     && dirty.remove(id)
                     && let Some(subscription) = subscriptions.get_mut(id)
+                    && let Some(interaction_revision) = subscription.append_frames(batch)?
                 {
-                    subscription.write_frames(writer)?;
+                    sent.push((id.clone(), interaction_revision));
                 }
-                write_message(writer, &message)?;
+                protocol::append_host_message(batch, &message)?;
             }
-            Outgoing::Subscribe(session) => {
+            Outgoing::SessionChanged(change) => change.append_to(batch)?,
+            Outgoing::Subscribe {
+                session,
+                interaction_revision,
+            } => {
+                sent.retain(|(id, _)| id != session.id());
                 dirty.insert(session.id().clone());
                 subscriptions.insert(
                     session.id().clone(),
                     Subscription {
                         session,
                         sent: None,
-                        pacing: FramePacing::default(),
+                        pacing: FramePacing {
+                            sent_interaction_revision: interaction_revision,
+                            ..FramePacing::default()
+                        },
                     },
                 );
             }
             Outgoing::Unsubscribe(id) => {
                 dirty.remove(&id);
+                sent.retain(|(sent_id, _)| *sent_id != id);
                 subscriptions.remove(&id);
             }
             Outgoing::ShutdownFinished(remaining, flushed) => {
@@ -1122,18 +1307,20 @@ fn write_pending(
                 } else {
                     HostMessage::ShutdownIncomplete(remaining)
                 };
-                write_message(writer, &message)?;
-                drop(flushed);
-                return Ok(());
+                protocol::append_host_message(batch, &message)?;
+                dirty.clear();
+                return Ok(Some(flushed));
             }
         }
     }
-    for id in dirty {
-        if let Some(subscription) = subscriptions.get_mut(&id) {
-            subscription.write_frames(writer)?;
+    for id in dirty.drain() {
+        if let Some(subscription) = subscriptions.get_mut(&id)
+            && let Some(interaction_revision) = subscription.append_frames(batch)?
+        {
+            sent.push((id, interaction_revision));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1141,49 +1328,733 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_frame_and_first_change_after_idle_are_ready_immediately() {
+    fn a_busy_session_does_not_delay_a_different_session() {
         let start = Instant::now();
-        let mut pacing = FramePacing::default();
-        assert_eq!(pacing.ready_at(start), start);
+        let busy_id = SessionId("busy".into());
+        let quiet_id = SessionId("quiet".into());
+        let subscriptions = HashMap::from([
+            (busy_id.clone(), subscription(&busy_id, start)),
+            (
+                quiet_id.clone(),
+                subscription(&quiet_id, start - Duration::from_secs(1)),
+            ),
+        ]);
+        let now = start + Duration::from_millis(10);
+        let mut pending = Pending {
+            dirty: HashSet::from([busy_id.clone(), quiet_id.clone()]),
+            ..Pending::default()
+        };
+        let mut dirty = HashSet::new();
+        assert!(
+            pending
+                .take_ready(now, &subscriptions, &mut dirty)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(dirty, HashSet::from([busy_id, quiet_id]));
+        assert!(pending.dirty.is_empty());
+    }
 
-        pacing.record_send(start);
-        let after_idle = start + Duration::from_secs(1);
-        assert_eq!(pacing.ready_at(after_idle), after_idle);
+    #[derive(Default)]
+    struct RecordingWriter {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushes: Vec<usize>,
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes.push(self.bytes.len());
+            Ok(())
+        }
+    }
+
+    fn subscription(id: &SessionId, last_send: Instant) -> Subscription {
+        let session = crate::session::tests::session(
+            id.clone(),
+            -1,
+            None,
+            UnixStream::pair().unwrap().0,
+            GridSize {
+                cols: 20,
+                rows: 5,
+                cell_width: 8,
+                cell_height: 16,
+            },
+        );
+        let mut sent = None;
+        let (frames, interaction_revision) = session.frames(&mut sent);
+        assert_eq!(frames.len(), 1);
+        let mut pacing = FramePacing::default();
+        pacing.record_send(last_send, interaction_revision);
+        Subscription {
+            session,
+            sent,
+            pacing,
+        }
+    }
+
+    fn host_with(session: &Arc<Session>) -> Arc<Host> {
+        let (session_metadata_refresh_requests, _) = mpsc::sync_channel(1);
+        Arc::new(Host {
+            identity: 0,
+            shell: Shell::new("/bin/sh", Vec::new(), Vec::new()),
+            shell_integration: None,
+            #[cfg(target_os = "macos")]
+            codex_claims: Arc::new(CodexClaims::new(session_metadata_refresh_requests.clone())),
+            socket: PathBuf::new(),
+            state: Mutex::new(State {
+                sessions: vec![session.clone()],
+                closing: Vec::new(),
+                connections: Vec::new(),
+                shutting_down: false,
+                appearance: Appearance::Dark,
+            }),
+            closing_changed: Condvar::new(),
+            pending_metadata: Mutex::default(),
+            session_metadata_refresh_requests,
+        })
+    }
+
+    fn frames_at(
+        outbox: &Outbox,
+        subscriptions: &mut HashMap<SessionId, Subscription>,
+        now: Instant,
+    ) -> Result<Vec<protocol::Frame>, Option<Instant>> {
+        let mut dirty = HashSet::new();
+        let items = lock(&outbox.pending).take_ready(now, subscriptions, &mut dirty)?;
+        let mut wire = Vec::new();
+        write_pending(
+            &mut wire,
+            subscriptions,
+            items,
+            &mut dirty,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            || now,
+        )
+        .unwrap();
+        let mut wire = wire.as_slice();
+        let mut frames = Vec::new();
+        while !wire.is_empty() {
+            let HostMessage::Frame(frame) = protocol::read_host_message(&mut wire).unwrap() else {
+                panic!("expected a frame");
+            };
+            frames.push(frame);
+        }
+        Ok(frames)
     }
 
     #[test]
-    fn rapid_changes_share_the_deadline_from_the_last_frame_send() {
-        let start = Instant::now();
-        let mut pacing = FramePacing::default();
-        pacing.record_send(start);
-        let deadline = start + Duration::from_millis(33);
+    fn continuous_output_uses_each_rate_and_output_after_idle_is_immediate() {
+        use crate::session::tests::emulate_output;
 
-        for elapsed in [0, 5, 32, 33] {
+        for (rate, nanos) in [
+            (None, 100_000_000),
+            (Some(RefreshRate::Hz60), 16_666_667),
+            (Some(RefreshRate::Hz30), 33_333_334),
+            (Some(RefreshRate::Hz15), 66_666_667),
+            (Some(RefreshRate::Hz10), 100_000_000),
+            (Some(RefreshRate::Hz5), 200_000_000),
+        ] {
+            let start = Instant::now();
+            let interval = Duration::from_nanos(nanos);
+            let id = SessionId("output".into());
+            let session = subscription(&id, start).session;
+            let host = host_with(&session);
+            let outbox = Arc::new(Outbox::default());
+            if let Some(rate) = rate {
+                host.handle(&outbox, ClientMessage::SetRefreshRate(rate));
+            }
+            session.subscribe(&outbox);
+            let mut subscriptions = HashMap::new();
+            assert!(frames_at(&outbox, &mut subscriptions, start).unwrap()[0].full);
+
+            for tick in 1..=3 {
+                let deadline = start + interval * tick;
+                emulate_output(&session, b"x");
+                assert_eq!(
+                    frames_at(
+                        &outbox,
+                        &mut subscriptions,
+                        deadline - Duration::from_nanos(1)
+                    ),
+                    Err(Some(deadline)),
+                );
+                emulate_output(&session, b"y");
+                let frames = frames_at(&outbox, &mut subscriptions, deadline).unwrap();
+                assert_eq!(frames.len(), 1);
+                let text: String = frames[0].lines[0]
+                    .cells
+                    .iter()
+                    .map(|cell| cell.ch)
+                    .collect();
+                assert!(text.starts_with(&"xy".repeat(tick as usize)), "{text:?}");
+            }
+
+            let after_idle = start + Duration::from_secs(1);
+            emulate_output(&session, b"z");
             assert_eq!(
-                pacing.ready_at(start + Duration::from_millis(elapsed)),
-                deadline
+                frames_at(&outbox, &mut subscriptions, after_idle)
+                    .unwrap()
+                    .len(),
+                1
             );
         }
+    }
 
-        pacing.record_send(deadline);
+    #[test]
+    fn connection_rates_are_independent_and_changes_apply_to_pending_frames() {
+        use crate::session::tests::emulate_output;
+
+        let start = Instant::now();
+        let id = SessionId("shared".into());
+        let session = subscription(&id, start).session;
+        let host = host_with(&session);
+        let slow = Arc::new(Outbox::default());
+        let faster = Arc::new(Outbox::default());
+        host.handle(&slow, ClientMessage::SetRefreshRate(RefreshRate::Hz5));
+        host.handle(&faster, ClientMessage::SetRefreshRate(RefreshRate::Hz30));
+        session.subscribe(&slow);
+        session.subscribe(&faster);
+        let mut slow_subscriptions = HashMap::new();
+        let mut faster_subscriptions = HashMap::new();
+        frames_at(&slow, &mut slow_subscriptions, start).unwrap();
+        frames_at(&faster, &mut faster_subscriptions, start).unwrap();
+
+        emulate_output(&session, b"one");
+        let next = start + Duration::from_nanos(33_333_334);
         assert_eq!(
-            pacing.ready_at(deadline + Duration::from_millis(1)),
-            deadline + Duration::from_millis(33)
+            frames_at(&slow, &mut slow_subscriptions, next),
+            Err(Some(start + Duration::from_millis(200)))
+        );
+        assert_eq!(
+            frames_at(&faster, &mut faster_subscriptions, next)
+                .unwrap()
+                .len(),
+            1
+        );
+        host.handle(&slow, ClientMessage::SetRefreshRate(RefreshRate::Hz60));
+        assert_eq!(
+            frames_at(&slow, &mut slow_subscriptions, next)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        emulate_output(&session, b"two");
+        host.handle(&slow, ClientMessage::SetRefreshRate(RefreshRate::Hz10));
+        let faster_deadline = next + Duration::from_nanos(33_333_334);
+        let slow_deadline = next + Duration::from_millis(100);
+        assert_eq!(
+            frames_at(&slow, &mut slow_subscriptions, faster_deadline),
+            Err(Some(slow_deadline))
+        );
+        assert_eq!(
+            frames_at(&faster, &mut faster_subscriptions, faster_deadline)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            frames_at(&slow, &mut slow_subscriptions, slow_deadline)
+                .unwrap()
+                .len(),
+            1
         );
     }
 
     #[test]
-    fn a_busy_session_does_not_delay_a_different_session() {
-        let start = Instant::now();
-        let mut busy = FramePacing::default();
-        let mut quiet = FramePacing::default();
-        busy.record_send(start);
+    fn input_echo_follows_a_pending_output_frame_at_60_hz() {
+        use crate::session::tests::emulate_output;
 
+        let id = SessionId("busy".into());
+        let start = Instant::now();
+        for rate in [RefreshRate::Hz10, RefreshRate::Hz5] {
+            let session = subscription(&id, start).session;
+            let host = host_with(&session);
+            let outbox = Arc::new(Outbox::default());
+            host.handle(&outbox, ClientMessage::SetRefreshRate(rate));
+            session.subscribe(&outbox);
+            let mut subscriptions = HashMap::new();
+            assert!(frames_at(&outbox, &mut subscriptions, start).unwrap()[0].full);
+
+            let input_at = start + Duration::from_millis(1);
+            emulate_output(&session, b"timer: ");
+            assert_eq!(
+                frames_at(&outbox, &mut subscriptions, input_at),
+                Err(Some(start + rate.interval()))
+            );
+            host.handle(
+                &outbox,
+                ClientMessage::Input {
+                    session: id.clone(),
+                    bytes: b"x".to_vec(),
+                },
+            );
+            let frames = frames_at(&outbox, &mut subscriptions, input_at).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].lines[0].cells[7].ch, ' ');
+
+            let echo_at = input_at + Duration::from_millis(1);
+            emulate_output(&session, b"x");
+            assert_eq!(
+                frames_at(&outbox, &mut subscriptions, echo_at)
+                    .unwrap_err()
+                    .unwrap()
+                    .duration_since(input_at),
+                RefreshRate::Hz60.interval(),
+                "echo frame interval at {rate:?}"
+            );
+            let deadline = input_at + RefreshRate::Hz60.interval();
+            let frames = frames_at(&outbox, &mut subscriptions, deadline).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].lines[0].cells[7].ch, 'x');
+        }
+    }
+
+    #[test]
+    fn input_scroll_and_selection_expedite_frames_for_one_second() {
+        use crate::session::tests::emulate_output;
+        use protocol::{ScrollRequest, SelectAction};
+
+        let id = SessionId("interactive".into());
+        let start = Instant::now();
+        for message in [
+            ClientMessage::Input {
+                session: id.clone(),
+                bytes: b"input".to_vec(),
+            },
+            ClientMessage::Scroll {
+                session: id.clone(),
+                scroll: ScrollRequest::Top,
+            },
+            ClientMessage::Select {
+                session: id.clone(),
+                action: SelectAction::All,
+            },
+        ] {
+            let session = subscription(&id, start).session;
+            emulate_output(&session, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n");
+            let host = host_with(&session);
+            let outbox = Arc::new(Outbox::default());
+            host.handle(&outbox, ClientMessage::SetRefreshRate(RefreshRate::Hz5));
+            session.subscribe(&outbox);
+            let mut subscriptions = HashMap::new();
+            frames_at(&outbox, &mut subscriptions, start).unwrap();
+
+            let interaction_at = start + Duration::from_millis(1);
+            host.handle(&outbox, message.clone());
+            let first_frame_at = if matches!(message, ClientMessage::Input { .. }) {
+                assert_eq!(
+                    frames_at(&outbox, &mut subscriptions, interaction_at),
+                    Err(None)
+                );
+                outbox.mark_dirty(&id);
+                assert!(
+                    frames_at(&outbox, &mut subscriptions, interaction_at)
+                        .unwrap()
+                        .is_empty()
+                );
+                emulate_output(&session, b"input");
+                interaction_at + Duration::from_millis(25)
+            } else {
+                interaction_at
+            };
+            let frames = frames_at(&outbox, &mut subscriptions, first_frame_at).unwrap();
+            assert_eq!(frames.len(), 1, "{message:?}");
+            let frame = &frames[0];
+            match message {
+                ClientMessage::Input { .. } => assert!(frame.lines.iter().any(|line| {
+                    line.cells
+                        .iter()
+                        .map(|cell| cell.ch)
+                        .collect::<String>()
+                        .starts_with("input")
+                })),
+                ClientMessage::Scroll { .. } => assert!(frame.display_offset > 0),
+                ClientMessage::Select { .. } => assert!(frame.has_selection),
+                _ => unreachable!(),
+            }
+
+            let fast_interval = RefreshRate::Hz60.interval();
+            session.set_appearance(Appearance::Light);
+            let deadline = first_frame_at + fast_interval;
+            assert_eq!(
+                frames_at(
+                    &outbox,
+                    &mut subscriptions,
+                    first_frame_at + Duration::from_millis(1)
+                ),
+                Err(Some(deadline))
+            );
+            assert_eq!(
+                frames_at(&outbox, &mut subscriptions, deadline)
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            let window_end = first_frame_at + Duration::from_secs(1);
+            let before_end = window_end - Duration::from_millis(20);
+            session.set_appearance(Appearance::Dark);
+            assert_eq!(
+                frames_at(&outbox, &mut subscriptions, before_end)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let last_fast_frame_at = before_end + fast_interval;
+            session.set_appearance(Appearance::Light);
+            assert_eq!(
+                frames_at(&outbox, &mut subscriptions, last_fast_frame_at)
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            session.set_appearance(Appearance::Dark);
+            let regular_deadline = last_fast_frame_at + RefreshRate::Hz5.interval();
+            for now in [last_fast_frame_at, window_end] {
+                assert_eq!(
+                    frames_at(&outbox, &mut subscriptions, now),
+                    Err(Some(regular_deadline))
+                );
+            }
+            assert_eq!(
+                frames_at(&outbox, &mut subscriptions, regular_deadline)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn staggered_output_at_five_hertz_flushes_together_after_the_first_deadline() {
+        use crate::session::tests::emulate_output;
+
+        let start = Instant::now();
+        let first = SessionId("first".into());
+        let second = SessionId("second".into());
+        let ids = HashSet::from([first.clone(), second.clone()]);
+        let first_session = subscription(&first, start).session;
+        let second_session = subscription(&second, start).session;
+        let outbox = Arc::new(Outbox::default());
+        outbox.set_refresh_rate(RefreshRate::Hz5);
+        let mut subscriptions = HashMap::new();
+        first_session.subscribe(&outbox);
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, start).unwrap().len(),
+            1
+        );
+        second_session.subscribe(&outbox);
+        let second_start = start + Duration::from_millis(50);
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, second_start)
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut dirty = HashSet::new();
+        let mut sent = Vec::new();
+        let interval = Duration::from_millis(200);
+        for tick in 1..=3 {
+            let deadline = start + interval * tick;
+            emulate_output(&first_session, b"x");
+            let before = deadline - Duration::from_millis(50);
+            assert_eq!(
+                frames_at(&outbox, &mut subscriptions, before),
+                Err(Some(deadline))
+            );
+            emulate_output(&second_session, b"x");
+            let items = lock(&outbox.pending)
+                .take_ready(deadline, &subscriptions, &mut dirty)
+                .unwrap();
+            let mut writer = BufWriter::new(RecordingWriter::default());
+            write_pending(
+                &mut writer,
+                &mut subscriptions,
+                items,
+                &mut dirty,
+                &mut sent,
+                &mut Vec::new(),
+                || deadline,
+            )
+            .unwrap();
+            let writer = writer.get_ref();
+            assert_eq!(writer.writes, 1);
+            assert_eq!(writer.flushes, [writer.bytes.len()]);
+            let mut wire = writer.bytes.as_slice();
+            let mut received = HashSet::new();
+            while !wire.is_empty() {
+                let HostMessage::Frame(frame) = protocol::read_host_message(&mut wire).unwrap()
+                else {
+                    panic!("expected a frame");
+                };
+                assert_eq!(frame.lines[0].cells[tick as usize - 1].ch, 'x');
+                assert!(received.insert(frame.session));
+            }
+            assert_eq!(received, ids, "output batch at {tick}");
+        }
+    }
+
+    #[test]
+    fn input_frames_leave_other_busy_sessions_on_the_regular_interval() {
+        use crate::session::tests::emulate_output;
+
+        let start = Instant::now();
+        let active_id = SessionId("active".into());
+        let busy_id = SessionId("busy".into());
+        let active = subscription(&active_id, start).session;
+        let busy = subscription(&busy_id, start).session;
+        let outbox = Arc::new(Outbox::default());
+        outbox.set_refresh_rate(RefreshRate::Hz5);
+        let host = host_with(&active);
+        active.subscribe(&outbox);
+        busy.subscribe(&outbox);
+        let mut subscriptions = HashMap::new();
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, start).unwrap().len(),
+            2
+        );
+
+        emulate_output(&busy, b"busy");
+        host.handle(
+            &outbox,
+            ClientMessage::Input {
+                session: active_id.clone(),
+                bytes: b"input".to_vec(),
+            },
+        );
+        let first = start + Duration::from_millis(1);
+        let fast = first + RefreshRate::Hz60.interval();
+        for now in [first, fast] {
+            emulate_output(&active, b"x");
+            let frames = frames_at(&outbox, &mut subscriptions, now).unwrap();
+            assert_eq!(
+                frames
+                    .iter()
+                    .map(|frame| &frame.session)
+                    .collect::<Vec<_>>(),
+                [&active_id]
+            );
+        }
+        let deadline = start + RefreshRate::Hz5.interval();
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, fast),
+            Err(Some(deadline))
+        );
+        let frames = frames_at(&outbox, &mut subscriptions, deadline).unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| &frame.session)
+                .collect::<Vec<_>>(),
+            [&busy_id]
+        );
+    }
+
+    #[test]
+    fn resubscribing_does_not_start_an_interactive_refresh_window() {
+        use crate::session::tests::emulate_output;
+
+        let start = Instant::now();
+        let id = SessionId("reattached".into());
+        let session = subscription(&id, start).session;
+        let host = host_with(&session);
+        let outbox = Arc::new(Outbox::default());
+        outbox.set_refresh_rate(RefreshRate::Hz5);
+        session.subscribe(&outbox);
+        let mut subscriptions = HashMap::new();
+        frames_at(&outbox, &mut subscriptions, start).unwrap();
+
+        host.handle(
+            &outbox,
+            ClientMessage::Input {
+                session: id.clone(),
+                bytes: b"input".to_vec(),
+            },
+        );
+        emulate_output(&session, b"input");
+        frames_at(
+            &outbox,
+            &mut subscriptions,
+            start + Duration::from_millis(1),
+        )
+        .unwrap();
+        host.handle(&outbox, ClientMessage::Detach { session: id });
+        let reattached = start + Duration::from_secs(2);
+        assert!(
+            frames_at(&outbox, &mut subscriptions, reattached)
+                .unwrap()
+                .is_empty()
+        );
+        session.subscribe(&outbox);
+        let frames = frames_at(&outbox, &mut subscriptions, reattached).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].full);
+
+        emulate_output(&session, b"more");
+        assert_eq!(
+            frames_at(
+                &outbox,
+                &mut subscriptions,
+                reattached + RefreshRate::Hz60.interval()
+            ),
+            Err(Some(reattached + RefreshRate::Hz5.interval())),
+        );
+    }
+
+    #[test]
+    fn busy_frame_and_find_result_flush_immediately() {
+        busy_frame_flushes_with_result(|session| HostMessage::FindResult {
+            session,
+            found: true,
+        });
+    }
+
+    #[test]
+    fn busy_frame_and_clipboard_part_flush_immediately() {
+        busy_frame_flushes_with_result(|session| HostMessage::ClipboardPart {
+            session,
+            text: "copied".into(),
+            last: true,
+        });
+    }
+
+    fn busy_frame_flushes_with_result(result: impl FnOnce(SessionId) -> HostMessage) {
+        let start = Instant::now();
+        let id = SessionId("ordered".into());
+        let other_id = SessionId("other".into());
+        let mut subscriptions = HashMap::from([
+            (id.clone(), subscription(&id, start)),
+            (other_id.clone(), subscription(&other_id, start)),
+        ]);
+        for subscription in subscriptions.values() {
+            subscription.session.set_appearance(Appearance::Light);
+        }
+        let result = result(id.clone());
+        let changed = Arc::new(SessionChange::new(subscriptions[&other_id].session.info()));
+        let mut pending = Pending {
+            items: vec![
+                Outgoing::Message(result.clone()),
+                Outgoing::SessionChanged(changed.clone()),
+            ],
+            dirty: HashSet::from([id.clone(), other_id.clone()]),
+            refresh_rate: RefreshRate::Hz5,
+            ..Pending::default()
+        };
+        let mut dirty = HashSet::new();
         let now = start + Duration::from_millis(10);
-        assert_eq!(quiet.ready_at(now), now);
-        quiet.record_send(now);
-        assert_eq!(busy.ready_at(now), start + Duration::from_millis(33));
-        assert_eq!(quiet.ready_at(now), now + Duration::from_millis(33));
+        let items = pending.take_ready(now, &subscriptions, &mut dirty).unwrap();
+        let mut writer = RecordingWriter::default();
+        write_pending(
+            &mut writer,
+            &mut subscriptions,
+            items,
+            &mut dirty,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            || now,
+        )
+        .unwrap();
+        assert_eq!(writer.writes, 1);
+        let mut wire = writer.bytes.as_slice();
+        let HostMessage::Frame(frame) = protocol::read_host_message(&mut wire).unwrap() else {
+            panic!("expected the busy frame before {result:?}");
+        };
+        assert_eq!(frame.session, id);
+        assert_eq!(
+            frame.background,
+            Appearance::Light.theme().terminal_background
+        );
+        assert_eq!(protocol::read_host_message(&mut wire).unwrap(), result);
+        assert_eq!(
+            protocol::read_host_message(&mut wire).unwrap(),
+            changed.message
+        );
+        let HostMessage::Frame(frame) = protocol::read_host_message(&mut wire).unwrap() else {
+            panic!("expected the other busy frame in the same write");
+        };
+        assert_eq!(frame.session, other_id);
+        assert_eq!(
+            frame.background,
+            Appearance::Light.theme().terminal_background
+        );
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn ready_messages_share_one_write_including_frames_and_session_changes() {
+        let now = Instant::now();
+        let id = SessionId("changed".into());
+        let other_id = SessionId("other".into());
+        let mut subscriptions =
+            HashMap::from([(id.clone(), subscription(&id, now - Duration::from_secs(1)))]);
+        let session = subscriptions[&id].session.clone();
+        session.set_appearance(Appearance::Light);
+        let state = State {
+            sessions: vec![session.clone(), subscription(&other_id, now).session],
+            closing: Vec::new(),
+            connections: vec![Arc::new(Outbox::default()), Arc::new(Outbox::default())],
+            shutting_down: false,
+            appearance: Appearance::Light,
+        };
+        let changed = HostMessage::SessionChanged(Box::new(session.info()));
+        let find = HostMessage::FindResult {
+            session: id.clone(),
+            found: true,
+        };
+        let clipboard = HostMessage::ClipboardPart {
+            session: id.clone(),
+            text: "selection".into(),
+            last: true,
+        };
+        state.broadcast_session_changed(&session);
+        for (index, connection) in state.connections.iter().enumerate() {
+            if index == 0 {
+                connection.mark_dirty(&id);
+                connection.send(find.clone());
+            }
+            connection.send(clipboard.clone());
+
+            let mut dirty = HashSet::new();
+            let items = connection.next(&subscriptions, &mut dirty).unwrap();
+            let mut writer = RecordingWriter::default();
+            write_pending(
+                &mut writer,
+                &mut subscriptions,
+                items,
+                &mut dirty,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                || now,
+            )
+            .unwrap();
+            assert_eq!(writer.writes, 1);
+            assert_eq!(writer.flushes, [writer.bytes.len()]);
+            let mut wire = writer.bytes.as_slice();
+            assert_eq!(protocol::read_host_message(&mut wire).unwrap(), changed);
+            if index == 0 {
+                let HostMessage::Frame(frame) = protocol::read_host_message(&mut wire).unwrap()
+                else {
+                    panic!("expected a frame before the find result");
+                };
+                assert_eq!(
+                    frame.background,
+                    Appearance::Light.theme().terminal_background
+                );
+                assert_eq!(protocol::read_host_message(&mut wire).unwrap(), find);
+            }
+            assert_eq!(protocol::read_host_message(&mut wire).unwrap(), clipboard);
+            assert!(wire.is_empty());
+        }
     }
 
     #[test]
@@ -1222,13 +2093,73 @@ mod tests {
             let (writer, mut reader) = UnixStream::pair().unwrap();
             let (flushed, pending) = mpsc::channel();
             outbox.finish(remaining, flushed);
-            write_loop(&outbox, BufWriter::new(writer));
+            write_loop(&outbox, writer);
             assert_eq!(
                 read_message::<_, HostMessage>(&mut reader).unwrap(),
                 expected
             );
             assert_eq!(pending.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         }
+    }
+
+    #[test]
+    fn shutdown_finishes_when_the_final_foreground_probe_blocks() {
+        let blocked = SessionId("blocked".into());
+        let responsive = SessionId("responsive".into());
+        let targets = [blocked.clone(), responsive].map(|id| {
+            ShutdownTarget::new(crate::session::tests::session(
+                id,
+                -1,
+                None,
+                UnixStream::pair().unwrap().0,
+                GridSize {
+                    cols: 20,
+                    rows: 5,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+            ))
+        });
+        let mut responsive_info = targets[1].session.info();
+        responsive_info.cwd = Some("/final".into());
+        let expected = HostMessage::FinalSessionInfo(Box::new(responsive_info.clone()));
+
+        let (started, blocked_started) = mpsc::channel();
+        let (release, wait_for_release) = mpsc::channel::<()>();
+        let wait_for_release = Arc::new(Mutex::new(wait_for_release));
+        let (finished, result) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let shutdown = thread::spawn(move || {
+            let mut targets = targets;
+            let connections = [Arc::new(Outbox::default())];
+            Host::send_final_session_info(&mut targets, &connections, move |session, _| {
+                if session.id() == &blocked {
+                    let _ = started.send(());
+                    let _ = lock(&wait_for_release).recv();
+                    (None, session.info())
+                } else {
+                    (None, responsive_info.clone())
+                }
+            });
+            let messages = mem::take(&mut lock(&connections[0].pending).items)
+                .into_iter()
+                .map(|item| match item {
+                    Outgoing::Message(message) => message,
+                    _ => panic!("unexpected shutdown output"),
+                })
+                .collect::<Vec<_>>();
+            finished.send(messages).unwrap();
+        });
+
+        blocked_started
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the blocked probe did not start");
+        let messages = result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("shutdown waited for the blocked probe");
+        assert_eq!(messages, [expected], "unexpected final session information");
+        drop(release);
+        shutdown.join().unwrap();
     }
 
     #[test]

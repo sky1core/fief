@@ -259,6 +259,8 @@ pub(crate) fn open(cx: &mut App) {
                 window.focus(&focus, cx);
                 cx.observe_global::<SettingsGlobal>(|_, cx| cx.notify())
                     .detach();
+                cx.observe_global::<crate::appearance::GlobalAppearance>(|_, cx| cx.notify())
+                    .detach();
                 let mut view = CacheView {
                     focus,
                     trash: cx.new(|cx| TrashControls::new(window, cx)),

@@ -1,4 +1,6 @@
 use std::{
+    collections::HashMap,
+    ffi::OsString,
     io,
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
@@ -84,6 +86,18 @@ impl PathCandidates {
         mut lookup: impl FnMut(&Path) -> io::Result<T>,
         is_current: impl Fn() -> bool,
     ) -> Option<(PathCandidate, T)> {
+        let mut checked = HashMap::<OsString, io::Result<T>>::new();
+        let mut lookup_once = |path: &Path| {
+            let result = checked
+                .entry(path.as_os_str().to_owned())
+                .or_insert_with(|| lookup(path));
+            match result {
+                Ok(_) => Ok(()),
+                Err(error) => Err(error
+                    .raw_os_error()
+                    .map_or_else(|| error.kind().into(), io::Error::from_raw_os_error)),
+            }
+        };
         let mut resolve = |mut candidate: PathCandidate| {
             candidate.path = resolve_file_path(&candidate.path, cwd, home)?;
             Some(candidate)
@@ -91,35 +105,40 @@ impl PathCandidates {
         if let Some(joined) = &self.joined {
             let max_lines = joined.lines.len().min(MAX_JOINED_PATH_LINES);
             for line_count in (2..=max_lines).rev() {
-                if let Some(found) = select_unique_path(
+                if let Some((found, ())) = select_unique_path(
                     joined
                         .variants(line_count)
                         .take_while(|_| is_current())
                         .flatten()
                         .take_while(|_| is_current())
                         .filter_map(&mut resolve),
-                    &mut lookup,
+                    &mut lookup_once,
                 )
                 .ok()?
                 {
-                    return is_current().then_some(found);
+                    return is_current().then(|| {
+                        let value = checked.remove(found.path.as_os_str()).unwrap().unwrap();
+                        (found, value)
+                    });
                 }
                 if !is_current() {
                     return None;
                 }
             }
         }
-        select_unique_path(
+        let (found, ()) = select_unique_path(
             self.fragments
                 .iter()
                 .take_while(|_| is_current())
                 .cloned()
                 .filter_map(resolve),
-            lookup,
+            lookup_once,
         )
-        .ok()
-        .flatten()
-        .filter(|_| is_current())
+        .ok()??;
+        is_current().then(|| {
+            let value = checked.remove(found.path.as_os_str()).unwrap().unwrap();
+            (found, value)
+        })
     }
 }
 
@@ -160,9 +179,21 @@ pub struct Row {
     pub zerowidth: Vec<(u16, String)>,
     wrap: LineWrap,
     links: Vec<Hyperlink>,
+    paint_revision: u64,
 }
 
 impl Row {
+    pub fn paint_revision(&self) -> u64 {
+        self.paint_revision
+    }
+
+    pub fn marks_at(&self, col: u16) -> impl Iterator<Item = &(u16, String)> {
+        let start = self.zerowidth.partition_point(|(at, _)| *at < col);
+        self.zerowidth[start..]
+            .iter()
+            .take_while(move |(at, _)| *at == col)
+    }
+
     fn link_cells(&self) -> &[ScreenCell] {
         let end = self
             .cells
@@ -235,7 +266,7 @@ impl LinkText {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenColors {
     pub background: u32,
     pub foreground: u32,
@@ -256,22 +287,44 @@ pub struct Screen {
     colors: Option<ScreenColors>,
     pub selection: Option<SelectionSpan>,
     pub has_selection: bool,
+    paint_revision: u64,
+}
+
+pub struct FrameChanges {
+    pub visible: bool,
+    pub cwd: bool,
+    pub viewport_moved: bool,
+    link_context: bool,
+    first_row_wrap_changed: bool,
+    relative_rows_changed: Range<u32>,
+    link_rows: Vec<u16>,
+}
+
+impl FrameChanges {
+    pub fn links_changed(&self, rows: &RangeInclusive<u16>) -> bool {
+        self.link_context
+            || (self.first_row_wrap_changed && rows.contains(&0))
+            || (!self.relative_rows_changed.is_empty()
+                && u32::from(*rows.start()) < self.relative_rows_changed.end
+                && self.relative_rows_changed.start <= u32::from(*rows.end()))
+            || self.link_rows.iter().any(|row| rows.contains(row))
+    }
 }
 
 impl Screen {
-    pub fn link_context_changed(&self, frame: &Frame) -> bool {
-        frame.full
-            || frame.cols != self.cols
-            || usize::from(frame.rows) != self.rows.len()
-            || frame.display_offset != self.display_offset
-            || frame.history_size != self.history_size
-            || frame.first_row_continues != self.first_row_continues
-            || frame.cwd_change_line != self.cwd_change_line
-            || frame.cwd != self.cwd
+    fn relative_path_start(history_size: u32, offset: u32, cwd_change: u32, rows: u16) -> u32 {
+        cwd_change
+            .saturating_sub(history_size.saturating_sub(offset))
+            .min(u32::from(rows))
     }
 
-    pub fn link_rows_changed(frame: &Frame, rows: &RangeInclusive<u16>) -> bool {
-        frame.lines.iter().any(|line| rows.contains(&line.row))
+    pub fn can_autoscroll(&self, lines: i32) -> bool {
+        !self.mode.contains(TerminalMode::ALT_SCREEN)
+            && if lines > 0 {
+                self.display_offset < self.history_size
+            } else {
+                lines < 0 && self.display_offset > 0
+            }
     }
 
     pub fn colors(&self, theme: &Theme) -> ScreenColors {
@@ -285,7 +338,7 @@ impl Screen {
         }
     }
 
-    pub fn apply(&mut self, frame: Frame) -> Result<(), String> {
+    pub fn apply(&mut self, frame: Frame) -> Result<FrameChanges, String> {
         let style_count = frame.styles.len();
         if let Some(line) = frame.lines.iter().find(|line| {
             line.row >= frame.rows
@@ -296,10 +349,44 @@ impl Screen {
         }) {
             return Err(format!("host sent an invalid frame row {}", line.row));
         }
-        if frame.full || frame.cols != self.cols || usize::from(frame.rows) != self.rows.len() {
-            self.cols = frame.cols;
-            self.rows = vec![Row::default(); usize::from(frame.rows)];
-        }
+        let resized = frame.cols != self.cols || usize::from(frame.rows) != self.rows.len();
+        let colors = ScreenColors {
+            background: frame.background,
+            foreground: frame.foreground,
+            cursor: frame.cursor_color,
+        };
+        let viewport_moved = frame.display_offset != self.display_offset;
+        let cwd_changed = self.cwd != frame.cwd;
+        let previous_relative_row = Self::relative_path_start(
+            self.history_size,
+            self.display_offset,
+            self.cwd_change_line,
+            frame.rows,
+        );
+        let relative_row = Self::relative_path_start(
+            frame.history_size,
+            frame.display_offset,
+            frame.cwd_change_line,
+            frame.rows,
+        );
+        let mut changes = FrameChanges {
+            visible: resized
+                || self.cursor != frame.cursor
+                || self.colors != Some(colors)
+                || self.selection != frame.selection
+                || viewport_moved
+                || (frame.display_offset != 0 && self.history_size != frame.history_size),
+            cwd: cwd_changed,
+            viewport_moved: viewport_moved || resized,
+            link_context: resized || cwd_changed,
+            first_row_wrap_changed: self.first_row_continues != frame.first_row_continues,
+            relative_rows_changed: previous_relative_row.min(relative_row)
+                ..previous_relative_row.max(relative_row),
+            link_rows: Vec::new(),
+        };
+        let mut supplied = (frame.full || resized).then(|| vec![false; usize::from(frame.rows)]);
+        self.cols = frame.cols;
+        self.rows.resize_with(usize::from(frame.rows), Row::default);
         self.cursor = frame.cursor;
         self.mode = frame.mode;
         self.display_offset = frame.display_offset;
@@ -307,28 +394,69 @@ impl Screen {
         self.first_row_continues = frame.first_row_continues;
         self.cwd_change_line = frame.cwd_change_line;
         self.cwd = frame.cwd;
-        self.colors = Some(ScreenColors {
-            background: frame.background,
-            foreground: frame.foreground,
-            cursor: frame.cursor_color,
-        });
+        self.colors = Some(colors);
         self.selection = frame.selection;
         self.has_selection = frame.has_selection;
-        for line in frame.lines {
-            let row = &mut self.rows[usize::from(line.row)];
-            row.cells = line
-                .cells
-                .into_iter()
-                .map(|cell| ScreenCell {
-                    ch: cell.ch,
-                    style: frame.styles[usize::from(cell.style)],
-                })
-                .collect();
-            row.zerowidth = line.zerowidth;
-            row.links = line.links;
-            row.wrap = line.wrap;
+        const LINK_FLAGS: u16 = style_flags::HIDDEN | style_flags::WIDE | style_flags::WIDE_SPACER;
+        for mut line in frame.lines {
+            if !line.zerowidth.is_sorted_by_key(|(col, _)| *col) {
+                line.zerowidth.sort_by_key(|(col, _)| *col);
+            }
+            let index = usize::from(line.row);
+            if let Some(supplied) = &mut supplied {
+                supplied[index] = true;
+            }
+            let row = &mut self.rows[index];
+            let mut text_changed =
+                row.cells.len() != line.cells.len() || row.zerowidth != line.zerowidth;
+            let mut paint_changed = text_changed;
+            let incoming = line.cells.into_iter().map(|cell| ScreenCell {
+                ch: cell.ch,
+                style: frame.styles[usize::from(cell.style)],
+            });
+            let common = row.cells.len().min(incoming.len());
+            let mut incoming = incoming;
+            for (previous, cell) in row.cells[..common].iter_mut().zip(&mut incoming) {
+                if *previous != cell {
+                    paint_changed = true;
+                    text_changed |= previous.ch != cell.ch
+                        || (previous.style.flags ^ cell.style.flags) & LINK_FLAGS != 0;
+                    *previous = cell;
+                }
+            }
+            row.cells.truncate(common);
+            row.cells.extend(incoming);
+            if paint_changed {
+                self.paint_revision += 1;
+                row.paint_revision = self.paint_revision;
+                row.zerowidth = line.zerowidth;
+                changes.visible = true;
+            }
+            if text_changed || row.wrap != line.wrap || row.links != line.links {
+                changes.link_rows.push(line.row);
+                row.links = line.links;
+                row.wrap = line.wrap;
+            }
         }
-        Ok(())
+        if let Some(supplied) = supplied {
+            for (index, (row, supplied)) in self.rows.iter_mut().zip(supplied).enumerate() {
+                if supplied {
+                    continue;
+                }
+                if !row.cells.is_empty() || !row.zerowidth.is_empty() {
+                    row.cells.clear();
+                    row.zerowidth.clear();
+                    row.paint_revision = 0;
+                    changes.visible = true;
+                    changes.link_rows.push(index as u16);
+                } else if row.wrap != LineWrap::None || !row.links.is_empty() {
+                    changes.link_rows.push(index as u16);
+                }
+                row.wrap = LineWrap::None;
+                row.links.clear();
+            }
+        }
+        Ok(changes)
     }
 
     pub fn cwd(&self) -> Option<&Path> {
@@ -722,7 +850,7 @@ impl Screen {
         let mut last_row = hit_row;
         'rows: for (row, line) in self.rows.iter().enumerate().skip(start) {
             last_row = row;
-            if first_line + row as u32 >= self.cwd_change_line {
+            if first_line.saturating_add(row as u32) >= self.cwd_change_line {
                 relative_start.get_or_insert(text.len());
             }
             for (col, cell) in line.link_cells().iter().enumerate() {
@@ -1578,6 +1706,129 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_metadata_frame_keeps_rows_and_applies_modes_before_the_next_delta() {
+        let initial = frame(&["first", "second"], true);
+        let mut screen = Screen::default();
+        assert!(screen.apply(initial.clone()).unwrap().visible);
+        let first_revision = screen.rows[0].paint_revision();
+        let second_revision = screen.rows[1].paint_revision();
+
+        let mut delta = initial;
+        delta.full = false;
+        delta.lines.clear();
+        delta.mode = TerminalMode::BRACKETED_PASTE;
+        delta.history_size = 32;
+        delta.cwd = Some("/work".into());
+        let changes = screen.apply(delta.clone()).unwrap();
+        assert!(!changes.visible);
+        assert_eq!(screen.mode, TerminalMode::BRACKETED_PASTE);
+        assert_eq!(screen.history_size, 32);
+        assert_eq!(screen.cwd(), Some(Path::new("/work")));
+
+        delta.lines = frame(&["first", "change"], false).lines;
+        delta.lines.remove(0);
+        assert!(screen.apply(delta).unwrap().visible);
+        assert_eq!(screen.rows[0].paint_revision(), first_revision);
+        assert_ne!(screen.rows[1].paint_revision(), second_revision);
+        assert_eq!(text(&screen.rows[0]), "first");
+        assert_eq!(text(&screen.rows[1]), "change");
+    }
+
+    #[test]
+    fn invalid_delta_does_not_apply_a_valid_row_or_frame_metadata() {
+        let initial = frame(&["first", "second"], true);
+        let mut screen = Screen::default();
+        screen.apply(initial).unwrap();
+        let mut delta = frame(&["other", "update"], false);
+        delta.lines[1].cells[0].style = 1;
+        delta.history_size = 20;
+        delta.mode = TerminalMode::BRACKETED_PASTE;
+        assert!(screen.apply(delta).is_err());
+        assert_eq!(text(&screen.rows[0]), "first");
+        assert_eq!(text(&screen.rows[1]), "second");
+        assert_eq!(screen.mode, TerminalMode::empty());
+        assert_eq!(screen.history_size, 0);
+    }
+
+    #[test]
+    fn color_changes_and_history_growth_keep_the_link_but_text_and_osc8_changes_invalidate_it() {
+        let mut screen = Screen::default();
+        let mut frame = frame(&["https://example.com"], true);
+        screen.apply(frame.clone()).unwrap();
+        let hit = screen.link_at(0, 2);
+        assert!(hit.target.is_some());
+
+        frame.full = false;
+        frame.styles[0].fg = 8;
+        frame.history_size += 1;
+        let changes = screen.apply(frame.clone()).unwrap();
+        assert!(changes.visible);
+        assert!(!changes.links_changed(&hit.rows));
+        assert_eq!(screen.link_at(0, 2).target, hit.target);
+
+        frame.lines[0].cells[8].ch = 'X';
+        assert!(
+            screen
+                .apply(frame.clone())
+                .unwrap()
+                .links_changed(&hit.rows)
+        );
+        assert_ne!(screen.link_at(0, 2).target, hit.target);
+
+        frame.lines[0].links.push(Hyperlink {
+            start_col: 0,
+            end_col: 7,
+            uri: "https://osc8.example".into(),
+        });
+        let changes = screen.apply(frame).unwrap();
+        assert!(!changes.visible);
+        assert!(changes.links_changed(&hit.rows));
+        assert!(
+            matches!(screen.link_at(0, 2).target, Some(ScreenLink::Url { url, .. }) if url == "https://osc8.example")
+        );
+    }
+
+    #[test]
+    fn repeated_missing_path_candidates_are_looked_up_once() {
+        let fragment = |path: &str| PathCandidate {
+            path: path.into(),
+            spans: vec![],
+        };
+        let candidates = PathCandidates {
+            joined: None,
+            fragments: vec![
+                fragment("missing"),
+                fragment("missing"),
+                fragment("present"),
+            ],
+        };
+        let mut lookups = Vec::new();
+        let (found, ()) = candidates
+            .resolve(
+                Some(Path::new("/work")),
+                Path::new("/home"),
+                |path| {
+                    lookups.push(path.to_owned());
+                    if path.ends_with("present") {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::NotFound.into())
+                    }
+                },
+                || true,
+            )
+            .unwrap();
+        assert_eq!(found.path, Path::new("/work/present"));
+        assert_eq!(
+            lookups,
+            [
+                PathBuf::from("/work/missing"),
+                PathBuf::from("/work/present")
+            ]
+        );
     }
 
     fn text(row: &Row) -> String {
@@ -2772,9 +3023,9 @@ mod tests {
                 let mut update = initial.clone();
                 update.lines.retain(|line| line.row == changed);
                 update.lines[0].cells[0].ch = 'X';
-                assert!(!screen.link_context_changed(&update));
+                let changes = screen.clone().apply(update).unwrap();
                 assert_eq!(
-                    Screen::link_rows_changed(&update, &hit.rows),
+                    changes.links_changed(&hit.rows),
                     expected.contains(&changed),
                     "hit row {row}, changed row {changed}"
                 );
@@ -2805,24 +3056,42 @@ mod tests {
         let hit = screen.link_at(0, 6);
         initial.full = false;
         initial.lines.clear();
-        assert!(!screen.link_context_changed(&initial));
+        assert!(
+            !screen
+                .clone()
+                .apply(initial.clone())
+                .unwrap()
+                .links_changed(&hit.rows)
+        );
 
-        let changes: [fn(&mut Frame); 8] = [
-            |frame| frame.full = true,
+        let changes: [fn(&mut Frame); 4] = [
             |frame| frame.cols += 1,
             |frame| frame.rows += 1,
-            |frame| frame.display_offset += 1,
-            |frame| frame.history_size += 1,
             |frame| frame.first_row_continues = true,
             |frame| frame.cwd = Some("/work".into()),
-            |frame| frame.cwd_change_line += 1,
         ];
         for change in changes {
             let mut update = initial.clone();
             change(&mut update);
-            assert!(!Screen::link_rows_changed(&update, &hit.rows));
-            assert!(screen.link_context_changed(&update), "{update:?}");
+            assert!(
+                screen
+                    .clone()
+                    .apply(update)
+                    .unwrap()
+                    .links_changed(&hit.rows)
+            );
         }
+        initial.display_offset += 1;
+        initial.history_size += 1;
+        assert!(
+            !screen
+                .clone()
+                .apply(initial.clone())
+                .unwrap()
+                .links_changed(&hit.rows)
+        );
+        initial.cwd_change_line = initial.history_size;
+        assert!(screen.apply(initial).unwrap().links_changed(&hit.rows));
     }
 
     #[test]

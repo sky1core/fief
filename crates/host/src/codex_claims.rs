@@ -5,7 +5,7 @@ use fief_external::codex::{
     RolloutSnapshot, Terminal,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Mutex, mpsc::SyncSender},
     time::{Duration, Instant, SystemTime},
@@ -97,7 +97,7 @@ impl Registry {
 struct TerminalInput {
     session: SessionId,
     inner_pid: Option<i32>,
-    times: Vec<SystemTime>,
+    times: VecDeque<SystemTime>,
     expired_through: Option<SystemTime>,
 }
 
@@ -123,23 +123,31 @@ impl TerminalInputs {
 
 impl TerminalInput {
     fn received_at(&self, activity_at: SystemTime) -> Option<bool> {
-        let received = self.times.iter().any(|&time| {
-            activity_at
-                .duration_since(time)
-                .is_ok_and(|age| age <= INPUT_WINDOW)
-        });
+        let end = self.times.partition_point(|&time| time <= activity_at);
+        let received =
+            end != 0 && activity_at.duration_since(self.times[end - 1]).unwrap() <= INPUT_WINDOW;
         (received || self.expired_through.is_none_or(|end| activity_at > end)).then_some(received)
     }
 
     fn expire(&mut self, now: SystemTime) {
-        self.times.retain(|&time| {
-            let through = time + INPUT_WINDOW;
-            if through >= now {
-                return true;
-            }
+        while self
+            .times
+            .front()
+            .is_some_and(|&time| time + INPUT_WINDOW < now)
+        {
+            let through = self.times.pop_front().unwrap() + INPUT_WINDOW;
             self.expired_through = self.expired_through.max(Some(through));
-            false
-        });
+        }
+    }
+
+    fn record(&mut self, at: SystemTime) {
+        self.expire(at);
+        if self.times.back().is_none_or(|&previous| previous <= at) {
+            self.times.push_back(at);
+        } else {
+            let index = self.times.partition_point(|&time| time <= at);
+            self.times.insert(index, at);
+        }
     }
 }
 
@@ -160,7 +168,7 @@ impl CodexClaims {
             TerminalInput {
                 session: session.clone(),
                 inner_pid: None,
-                times: Vec::new(),
+                times: VecDeque::new(),
                 expired_through: None,
             },
         );
@@ -208,8 +216,7 @@ impl CodexClaims {
             .get_mut(&pid)
             .filter(|input| &input.session == session)
         {
-            input.expire(at);
-            input.times.push(at);
+            input.record(at);
             terminals.recent.insert(pid);
         }
     }
@@ -296,7 +303,11 @@ impl CodexClaims {
             selected
         };
         if !discovered.is_empty() {
-            observed.include_claimed_process(rollouts.target.pid, rollouts.target.started_at);
+            observed.include_claimed_process(
+                rollouts.target.pid,
+                rollouts.target.started_at,
+                &mut registry.files,
+            );
         }
         registry.owners.extend(discovered);
         current
@@ -490,6 +501,7 @@ mod tests {
     fn candidate(id: &str, modified_at: SystemTime) -> Candidate {
         Candidate {
             rollout: Rollout {
+                version: None,
                 path: Path::new("/codex/sessions").join(format!("rollout-{id}.jsonl")),
                 id: Some(id.into()),
             },
@@ -504,7 +516,7 @@ mod tests {
         TerminalInput {
             session: session.clone(),
             inner_pid: None,
-            times,
+            times: times.into(),
             expired_through: None,
         }
     }
@@ -1031,6 +1043,32 @@ mod tests {
             select(&snapshot, &first, &Registry::default(), &HashMap::new())
                 .1
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn input_retains_the_inclusive_window_and_expired_evidence_after_a_clock_step() {
+        let session = SessionId("input".into());
+        let mut history = input(&session, vec![]);
+        let base = now();
+        let second = Duration::from_secs(1);
+        history.record(base);
+        history.record(base + second * 2);
+        history.record(base + second);
+        assert_eq!(history.received_at(base + INPUT_WINDOW), Some(true));
+        assert_eq!(history.received_at(base - second), Some(false));
+
+        history.expire(base + INPUT_WINDOW + second);
+        assert_eq!(history.received_at(base), None);
+        assert_eq!(
+            history.received_at(base + INPUT_WINDOW + second),
+            Some(true)
+        );
+        history.expire(base + INPUT_WINDOW + second * 3);
+        assert_eq!(history.received_at(base + INPUT_WINDOW + second * 2), None);
+        assert_eq!(
+            history.received_at(base + INPUT_WINDOW + second * 3),
+            Some(false)
         );
     }
 

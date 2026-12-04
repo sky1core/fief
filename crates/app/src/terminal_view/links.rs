@@ -135,7 +135,11 @@ impl TerminalPane {
     pub(super) fn recheck_link_hover(&mut self, cwd_changed: bool, cx: &mut Context<Self>) {
         self.links.checked = None;
         if cwd_changed && matches!(self.links.hover, Some(HoverLink::Path { .. })) {
+            let was_visible = !self.links.spans().is_empty();
             self.links.hover = None;
+            if was_visible {
+                cx.notify();
+            }
         }
         self.refresh_link_mode(cx);
     }

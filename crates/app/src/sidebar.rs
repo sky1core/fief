@@ -1,10 +1,11 @@
 use super::{
     appearance::theme,
     icons::{Icon, icon},
-    root::{Root, SessionTooltipTarget},
+    root::{Root, RootRegion, SessionTooltipTarget},
     widgets::{
         IconButtonStyle, badge_color, badge_mark, home_dir, icon_button, tooltip, truncated_label,
     },
+    working_spinner::SpinnerClock,
 };
 use crate::theme::hsla;
 use fief_core::{
@@ -18,13 +19,17 @@ use fief_model::{
     },
 };
 use gpui::{
-    AppContext, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div,
-    prelude::FluentBuilder, px, relative,
+    AppContext, ClickEvent, Context, Entity, EntityId, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledText,
+    Subscription, WeakEntity, Window, div, prelude::FluentBuilder, px, relative,
 };
-use std::rc::Rc;
+use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
-const SIDEBAR_WIDTH: f32 = 240.;
+pub(super) const SIDEBAR_WIDTH: f32 = 240.;
 const ROW_HEIGHT: f32 = 28.;
 
 trait SidebarDrag: Clone + 'static {
@@ -32,7 +37,7 @@ trait SidebarDrag: Clone + 'static {
     fn can_drop_on(&self, target: &Self) -> bool;
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct GroupDrag(Rc<SidebarGroupKey<'static>>);
 
 impl SidebarDrag for GroupDrag {
@@ -45,7 +50,7 @@ impl SidebarDrag for GroupDrag {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct SessionDrag {
     id: Rc<SessionId>,
     group: Rc<SidebarGroupKey<'static>>,
@@ -125,10 +130,10 @@ pub(super) fn sidebar_branch_label(
         .child(text)
 }
 
-fn sidebar_badge(state: Badge, selector: &'static str, theme: &Theme) -> Option<gpui::Div> {
-    let color = hsla(badge_color(&state, theme));
-    let mark = badge_mark(&state, px(16.), theme);
-    let label = state.label?;
+fn sidebar_badge(state: &Badge, selector: &'static str, theme: &Theme) -> Option<gpui::Div> {
+    let color = hsla(badge_color(state, theme));
+    let mark = badge_mark(state, px(16.), theme, RootRegion::Sidebar);
+    let label = state.label.clone()?;
     Some(
         div()
             .debug_selector(|| format!("{selector}-{label}"))
@@ -144,38 +149,57 @@ fn sidebar_badge(state: Badge, selector: &'static str, theme: &Theme) -> Option<
     )
 }
 
-impl Root {
-    fn session_row(
-        &self,
-        entry: SidebarEntry<'_>,
-        selected: bool,
-        key: &Rc<SidebarGroupKey<'static>>,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let theme = theme(cx);
+#[derive(PartialEq, Eq)]
+struct SessionRow {
+    drag: SessionDrag,
+    title: String,
+    secondary: Option<String>,
+    agent: Option<AgentProgram>,
+    running: bool,
+    named: bool,
+    has_tab: bool,
+    selected: bool,
+    badge: Badge,
+}
+
+impl SessionRow {
+    fn new(entry: SidebarEntry<'_>, selected: bool, key: &Rc<SidebarGroupKey<'static>>) -> Self {
         let info = entry.info;
-        let has_tab = entry.tab.is_some();
         let name = entry.tab.and_then(|tab| tab.name.as_deref());
-        let running = info.process.is_some();
         let (title, secondary) = session_row_labels(info, name);
-        let title_color = if running || name.is_some() {
+        Self {
+            drag: SessionDrag {
+                id: Rc::new(info.id.clone()),
+                group: key.clone(),
+            },
+            title: title.to_owned(),
+            secondary,
+            agent: info.agent_program,
+            running: info.process.is_some(),
+            named: name.is_some(),
+            has_tab: entry.tab.is_some(),
+            selected,
+            badge: badge(info),
+        }
+    }
+
+    fn element(&self, cx: &Context<Root>) -> impl IntoElement {
+        let theme = theme(cx);
+        let title_color = if self.running || self.named {
             theme.text
         } else {
             theme.text_muted
         };
-        let agent_icon = match info.agent_program {
+        let agent_icon = match self.agent {
             Some(AgentProgram::Claude) => Some(("claude", Icon::Claude)),
             Some(AgentProgram::Codex) => Some(("codex", Icon::Codex)),
             None => None,
         };
-        let id = Rc::new(info.id.clone());
-        let drag = SessionDrag {
-            id: id.clone(),
-            group: key.clone(),
-        };
+        let drag = self.drag.clone();
+        let id = drag.id.clone();
         let select = id.clone();
-        let element_id = SharedString::from(format!("session-{}", info.id));
-        let preview = SharedString::from(title.to_owned());
+        let element_id = SharedString::from(format!("session-{id}"));
+        let preview = SharedString::from(self.title.clone());
         div()
             .id(element_id.clone())
             .debug_selector(|| element_id.to_string())
@@ -185,16 +209,16 @@ impl Root {
             .flex_shrink_0()
             .items_center()
             .gap_1()
-            .mx_1()
             .pl(px(19.))
             .pr_2()
+            .w_full()
             .h(px(ROW_HEIGHT))
             .rounded(px(6.))
             .text_size(px(13.))
-            .when(selected, |row| row.bg(hsla(theme.selected)))
+            .when(self.selected, |row| row.bg(hsla(theme.selected)))
             .hover(|row| row.bg(hsla(theme.raised)))
-            .tooltip(Self::session_tooltip(
-                SessionTooltipTarget::SidebarRow(info.id.clone()),
+            .tooltip(Root::session_tooltip(
+                SessionTooltipTarget::SidebarRow(id.as_ref().clone()),
                 cx,
             ))
             .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
@@ -206,7 +230,7 @@ impl Root {
             .child(div().size(px(16.)).flex_shrink_0().when_some(
                 agent_icon,
                 |slot, (name, glyph)| {
-                    slot.debug_selector(|| format!("sidebar-agent-{}-{name}", info.id))
+                    slot.debug_selector(|| format!("sidebar-agent-{id}-{name}"))
                         .child(icon(glyph, px(16.), theme.text_secondary))
                 },
             ))
@@ -224,10 +248,10 @@ impl Root {
                             .max_w_full()
                             .flex_shrink_0()
                             .text_color(hsla(title_color))
-                            .when(running, |label| label.font_weight(FontWeight::MEDIUM))
-                            .child(truncated_label(title.to_owned())),
+                            .when(self.running, |label| label.font_weight(FontWeight::MEDIUM))
+                            .child(truncated_label(self.title.clone())),
                     )
-                    .when_some(secondary, |labels, secondary| {
+                    .when_some(self.secondary.clone(), |labels, secondary| {
                         labels.child(
                             div()
                                 .flex()
@@ -238,11 +262,11 @@ impl Root {
                         )
                     }),
             )
-            .children(sidebar_badge(badge(info), "sidebar-status", theme))
-            .when(!has_tab, |row| {
+            .children(sidebar_badge(&self.badge, "sidebar-status", theme))
+            .when(!self.has_tab, |row| {
                 row.child(
                     div()
-                        .debug_selector(|| format!("sidebar-no-tab-{}", info.id))
+                        .debug_selector(|| format!("sidebar-no-tab-{id}"))
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .text_size(px(11.))
@@ -255,10 +279,14 @@ impl Root {
             .child(
                 icon_button(
                     theme,
-                    format!("close-session-{}", info.id),
+                    format!("close-session-{id}"),
                     Icon::Close,
                     IconButtonStyle::CompactRaised,
-                    Some(if has_tab { "Close Tab" } else { "End Session" }),
+                    Some(if self.has_tab {
+                        "Close Tab"
+                    } else {
+                        "End Session"
+                    }),
                     cx.listener(move |root, _: &ClickEvent, window, cx| {
                         root.request_close_session(id.as_ref().clone(), window, cx);
                     }),
@@ -267,47 +295,65 @@ impl Root {
                 .group_hover(element_id, |style| style.opacity(1.0)),
             )
     }
+}
 
-    fn sidebar_group(
-        &self,
-        group: SidebarGroup<'_>,
-        focused: Option<&SessionId>,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        let theme = theme(cx);
+#[derive(PartialEq, Eq)]
+struct GroupHeader {
+    drag: GroupDrag,
+    first: SessionId,
+    name: String,
+    branch: Option<String>,
+    collapsed: Option<(usize, Option<Badge>)>,
+}
+
+impl GroupHeader {
+    fn new(group: &SidebarGroup<'_>, drag: GroupDrag, home: &Path) -> Self {
         let first = group.entries[0].info;
-        let (name, branch) = sidebar_group_labels(first, home_dir(cx));
-        let key = Rc::new(group.key.to_owned_key());
-        let group_drag = GroupDrag(key.clone());
-        let click_key = key.clone();
-        let preview = SharedString::from(name.clone());
-        let element_id = SharedString::from(format!("sidebar-group-{}", first.id));
-        let count = group.entries.len();
-        let header = div()
+        let (name, branch) = sidebar_group_labels(first, home);
+        Self {
+            drag,
+            first: first.id.clone(),
+            name,
+            branch,
+            collapsed: group
+                .collapsed
+                .then(|| (group.entries.len(), group.summary_badge())),
+        }
+    }
+
+    fn element(&self, cx: &Context<Root>) -> impl IntoElement {
+        let theme = theme(cx);
+        let click_key = self.drag.0.clone();
+        let preview = SharedString::from(self.name.clone());
+        let element_id = SharedString::from(format!("sidebar-group-{}", self.first));
+        let first = &self.first;
+        let name = self.name.clone();
+        let branch = self.branch.clone();
+        div()
             .id(element_id.clone())
             .debug_selector(|| element_id.to_string())
             .flex()
             .items_center()
             .flex_shrink_0()
+            .w_full()
             .h(px(ROW_HEIGHT))
-            .mx_1()
             .px_2()
             .gap_1()
             .rounded(px(6.))
             .text_size(px(12.))
             .text_color(hsla(theme.text_secondary))
             .hover(|row| row.bg(hsla(theme.raised)))
-            .when_some(group.key.path(), |header, path| {
+            .when_some(self.drag.0.path(), |header, path| {
                 header.tooltip(tooltip(path.display().to_string()))
             })
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.toggle_sidebar_group(&click_key, cx);
             }))
-            .on_drag(group_drag.clone(), move |_, _, _, cx| {
+            .on_drag(self.drag.clone(), move |_, _, _, cx| {
                 cx.new(|_| SidebarPreview(preview.clone()))
             })
             .child(icon(
-                if group.collapsed {
+                if self.collapsed.is_some() {
                     Icon::ChevronRight
                 } else {
                     Icon::ChevronDown
@@ -317,7 +363,7 @@ impl Root {
             ))
             .child(
                 div()
-                    .debug_selector(|| format!("sidebar-location-line-{}", first.id))
+                    .debug_selector(|| format!("sidebar-location-line-{}", first))
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -326,7 +372,7 @@ impl Root {
                     .overflow_hidden()
                     .child(
                         div()
-                            .debug_selector(|| format!("sidebar-location-{}-{name}", first.id))
+                            .debug_selector(|| format!("sidebar-location-{}-{name}", first))
                             .max_w(relative(if branch.is_some() { 0.6 } else { 1.0 }))
                             .flex_shrink_0()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -336,50 +382,211 @@ impl Root {
                             .child(name),
                     )
                     .when_some(branch, |line, branch| {
-                        let label = sidebar_branch_label(
-                            &first.id,
-                            &branch,
-                            StyledText::new(branch.clone()),
-                        );
+                        let label =
+                            sidebar_branch_label(first, &branch, StyledText::new(branch.clone()));
                         line.child(icon(Icon::GitBranch, px(12.), theme.text_muted))
                             .child(label)
                     }),
             )
-            .when(group.collapsed, |header| {
+            .when_some(self.collapsed.as_ref(), |header, (count, badge)| {
                 header
                     .child(
                         div()
-                            .debug_selector(|| format!("sidebar-count-{}-{count}", first.id))
+                            .debug_selector(|| format!("sidebar-count-{}-{count}", first))
                             .flex_shrink_0()
                             .text_color(hsla(theme.text_muted))
                             .child(count.to_string()),
                     )
                     .children(
-                        group
-                            .summary_badge()
+                        badge
+                            .as_ref()
                             .and_then(|badge| sidebar_badge(badge, "sidebar-summary", theme)),
                     )
-            });
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .child(header)
-            .when(!group.collapsed, |container| {
-                container.children(group.entries.into_iter().map(|entry| {
-                    let selected = focused == Some(&entry.info.id);
-                    self.session_row(entry, selected, &key, cx)
-                }))
             })
-            .child(drop_zone(group_drag.clone(), SidebarDropSide::Before, cx))
-            .child(drop_zone(group_drag, SidebarDropSide::After, cx))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum RowContent {
+    Session(SessionRow),
+    Group(GroupHeader),
+}
+
+struct SidebarRow {
+    root: WeakEntity<Root>,
+    content: RowContent,
+}
+
+impl Render for SidebarRow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        SpinnerClock::clear_view(cx.entity_id(), window, cx);
+        self.root.upgrade().map_or_else(
+            || div().into_any_element(),
+            |root| {
+                root.update(cx, |_, cx| match &self.content {
+                    RowContent::Session(row) => row.element(cx).into_any_element(),
+                    RowContent::Group(header) => header.element(cx).into_any_element(),
+                })
+            },
+        )
+    }
+}
+
+struct SidebarSection {
+    drag: GroupDrag,
+    header: Entity<SidebarRow>,
+    rows: Vec<Entity<SidebarRow>>,
+}
+
+pub(crate) struct Sidebar {
+    root: WeakEntity<Root>,
+    sections: Vec<SidebarSection>,
+    sessions: HashMap<Rc<SessionId>, Entity<SidebarRow>>,
+    groups: HashMap<Rc<SidebarGroupKey<'static>>, Entity<SidebarRow>>,
+    mounted: HashSet<EntityId>,
+    theme: Option<&'static Theme>,
+    _subscription: Subscription,
+}
+
+impl Sidebar {
+    pub(crate) fn new(cx: &mut Context<Root>) -> Entity<Self> {
+        let root = cx.entity();
+        cx.new(|cx| Self {
+            root: root.downgrade(),
+            sections: Vec::new(),
+            sessions: HashMap::new(),
+            groups: HashMap::new(),
+            mounted: HashSet::new(),
+            theme: None,
+            _subscription: cx.observe(&root, |sidebar: &mut Self, root, cx| {
+                sidebar.update_rows(&root, cx);
+                cx.notify();
+            }),
+        })
     }
 
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn row(
+        &self,
+        previous: Option<Entity<SidebarRow>>,
+        content: RowContent,
+        theme_changed: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<SidebarRow> {
+        if let Some(row) = previous {
+            if theme_changed || row.read(cx).content != content {
+                row.update(cx, |row, cx| {
+                    row.content = content;
+                    cx.notify();
+                });
+            }
+            row
+        } else {
+            cx.new(|_| SidebarRow {
+                root: self.root.clone(),
+                content,
+            })
+        }
+    }
+
+    fn update_rows(&mut self, root: &Entity<Root>, cx: &mut Context<Self>) {
+        let groups = {
+            let root = root.read(cx);
+            let focused = root.focused_tab_session();
+            root.sidebar_groups()
+                .into_iter()
+                .map(|group| {
+                    let key = Rc::new(group.key.to_owned_key());
+                    let header = GroupHeader::new(&group, GroupDrag(key.clone()), home_dir(cx));
+                    let rows = if group.collapsed {
+                        Vec::new()
+                    } else {
+                        group
+                            .entries
+                            .into_iter()
+                            .map(|entry| {
+                                let selected = focused == Some(&entry.info.id);
+                                SessionRow::new(entry, selected, &key)
+                            })
+                            .collect()
+                    };
+                    (key, header, rows)
+                })
+                .collect::<Vec<_>>()
+        };
+        let current_theme = theme(cx);
+        let theme_changed = !self
+            .theme
+            .is_some_and(|previous| std::ptr::eq(previous, current_theme));
+        self.theme = Some(current_theme);
+        let mut old_sessions = std::mem::take(&mut self.sessions);
+        let mut old_groups = std::mem::take(&mut self.groups);
+        self.mounted.clear();
+        self.sections.clear();
+        for (key, header, sessions) in groups {
+            let drag = header.drag.clone();
+            let header = self.row(
+                old_groups.remove(&key),
+                RowContent::Group(header),
+                theme_changed,
+                cx,
+            );
+            self.mounted.insert(header.entity_id());
+            self.groups.insert(key, header.clone());
+            let mut rows = Vec::new();
+            for session in sessions {
+                let id = session.drag.id.clone();
+                let row = self.row(
+                    old_sessions.remove(&id),
+                    RowContent::Session(session),
+                    theme_changed,
+                    cx,
+                );
+                self.mounted.insert(row.entity_id());
+                self.sessions.insert(id, row.clone());
+                rows.push(row);
+            }
+            self.sections.push(SidebarSection { drag, header, rows });
+        }
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        SpinnerClock::retain_views(window, cx, |region, view| {
+            region != RootRegion::Sidebar || self.mounted.contains(&view)
+        });
+        let root = self.root.upgrade();
         let theme = theme(cx);
-        let groups = self.sidebar_groups();
-        let focused = self.focused_tab_session();
+        let row_style = div()
+            .mx_1()
+            .h(px(ROW_HEIGHT))
+            .flex_shrink_0()
+            .style()
+            .clone();
+        let sections = root.map(|root| {
+            root.update(cx, |_, cx| {
+                let cached_view = SpinnerClock::cache_views(window, cx);
+                self.sections
+                    .iter()
+                    .map(|section| {
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_shrink_0()
+                            .child(cached_view(section.header.clone(), row_style.clone()))
+                            .children(
+                                section
+                                    .rows
+                                    .iter()
+                                    .map(|row| cached_view(row.clone(), row_style.clone())),
+                            )
+                            .child(drop_zone(section.drag.clone(), SidebarDropSide::Before, cx))
+                            .child(drop_zone(section.drag.clone(), SidebarDropSide::After, cx))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
         let list = div()
             .id("sessions")
             .debug_selector(|| "sidebar-sessions".into())
@@ -388,7 +595,7 @@ impl Root {
             .flex_1()
             .overflow_y_scroll()
             .pb_2()
-            .when(groups.is_empty(), |list| {
+            .when(self.sections.is_empty(), |list| {
                 list.child(
                     div()
                         .px_3()
@@ -398,11 +605,7 @@ impl Root {
                         .child("No sessions are running."),
                 )
             })
-            .children(
-                groups
-                    .into_iter()
-                    .map(|group| self.sidebar_group(group, focused, cx)),
-            );
+            .children(sections.into_iter().flatten());
         div()
             .w(px(SIDEBAR_WIDTH))
             .flex_shrink_0()

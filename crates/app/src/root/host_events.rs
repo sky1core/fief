@@ -6,7 +6,11 @@ use fief_model::workspace::{
     tabs::has_alert_cleared_on_view,
     tabs::new_session_id,
 };
-use gpui::{Context, Window};
+use fief_model::{
+    labels::{badge, program_title},
+    notify::{badge_count, has_dock_badge, notification_fields_changed},
+};
+use gpui::{App, Context, Window};
 use std::collections::BTreeMap;
 
 use super::Root;
@@ -14,6 +18,45 @@ use super::Root;
 #[derive(Default)]
 pub(super) struct HostSessions {
     sessions: BTreeMap<SessionId, SessionInfo>,
+    dock_count: usize,
+}
+
+impl HostSessions {
+    fn update_dock(&mut self, count: usize, cx: &App) {
+        if self.dock_count != count {
+            self.dock_count = count;
+            crate::platform::get(cx).set_badge_count(count);
+        }
+    }
+
+    fn replace(&mut self, list: Vec<SessionInfo>, cx: &App) {
+        self.sessions = list
+            .into_iter()
+            .map(|info| (info.id.clone(), info))
+            .collect();
+        self.update_dock(badge_count(&self.sessions), cx);
+    }
+
+    fn insert(&mut self, info: SessionInfo, cx: &App) {
+        let added = has_dock_badge(&info);
+        let old = self.sessions.insert(info.id.clone(), info);
+        let removed = old.as_ref().is_some_and(has_dock_badge);
+        self.update_dock(
+            self.dock_count + usize::from(added) - usize::from(removed),
+            cx,
+        );
+    }
+
+    fn remove(&mut self, session: &SessionId, cx: &App) {
+        if self
+            .sessions
+            .remove(session)
+            .as_ref()
+            .is_some_and(has_dock_badge)
+        {
+            self.update_dock(self.dock_count - 1, cx);
+        }
+    }
 }
 
 impl Root {
@@ -38,7 +81,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.workspace.toggle_sidebar_group(key);
-        self.save_later();
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -53,7 +96,7 @@ impl Root {
             .workspace
             .move_sidebar_item(&self.host_sessions.sessions, source, target, side)
         {
-            self.save_later();
+            self.save_later(cx);
             cx.notify();
         }
     }
@@ -76,20 +119,45 @@ impl Root {
             .next_waiting_session(&self.host_sessions.sessions)
     }
 
-    pub(super) fn end_session(&mut self, session: &SessionId) {
+    pub(super) fn end_session(&mut self, session: &SessionId, cx: &mut Context<Self>) {
         if self.shared.connected() {
-            self.host_sessions.sessions.remove(session);
-            self.remove_sidebar_session(session);
+            self.host_sessions.remove(session, cx);
+            self.remove_sidebar_session(session, cx);
             self.shared.send(ClientMessage::Kill {
                 session: session.clone(),
             });
         }
     }
 
-    fn remove_sidebar_session(&mut self, session: &SessionId) {
+    fn remove_sidebar_session(&mut self, session: &SessionId, cx: &mut Context<Self>) {
         if self.workspace.remove_sidebar_session(session) {
-            self.save_later();
+            self.save_later(cx);
         }
+    }
+
+    fn session_display_changed(&self, info: &SessionInfo) -> bool {
+        let Some(previous) = self.session_info(&info.id) else {
+            return true;
+        };
+        if previous == info {
+            return false;
+        }
+        previous.cwd != info.cwd
+            || previous.git != info.git
+            || previous.agent_program != info.agent_program
+            || previous.process != info.process
+            || previous.shell != info.shell
+            || previous.exit != info.exit
+            || (previous.status != info.status && badge(previous) != badge(info))
+            || ((previous.title != info.title || previous.status != info.status)
+                && program_title(previous) != program_title(info))
+            || (self
+                .focused_live_session()
+                .is_some_and(|focused| focused.id == info.id)
+                && super::status_line::agent_display_changed(
+                    previous.agent.as_ref(),
+                    info.agent.as_ref(),
+                ))
     }
 
     pub(super) fn handle_host(
@@ -121,8 +189,10 @@ impl Root {
         };
         if self.quit_state().shutdown_started() {
             match message {
-                HostMessage::SessionChanged(info) => self.record_restore(&info),
-                HostMessage::FinalSessionInfo(info) => self.record_final_restore(&info),
+                HostMessage::SessionChanged(info) => {
+                    self.record_restore(&info, cx);
+                }
+                HostMessage::FinalSessionInfo(info) => self.record_final_restore(&info, cx),
                 HostMessage::ShutdownComplete => self.record_shutdown_outcome(Ok(())),
                 HostMessage::ShutdownIncomplete(remaining) => {
                     self.record_shutdown_outcome(Err(remaining));
@@ -131,12 +201,6 @@ impl Root {
             }
             return;
         }
-        let sessions_changed = matches!(
-            message,
-            HostMessage::Sessions(_)
-                | HostMessage::SessionChanged(_)
-                | HostMessage::SessionRemoved(_)
-        );
         match message {
             HostMessage::Hello { .. }
             | HostMessage::Identity { .. }
@@ -145,13 +209,15 @@ impl Root {
             | HostMessage::ShutdownComplete
             | HostMessage::ShutdownIncomplete(_) => {}
             HostMessage::QuitPrograms(running) => self.quit_programs_checked(running, window, cx),
-            HostMessage::FinalSessionInfo(info) => self.record_restore(&info),
+            HostMessage::FinalSessionInfo(info) => {
+                if self.record_restore(&info, cx) {
+                    cx.notify();
+                }
+                return;
+            }
             HostMessage::Sessions(list) => {
                 self.withdraw_all_notifications(cx);
-                self.host_sessions.sessions = list
-                    .into_iter()
-                    .map(|info| (info.id.clone(), info))
-                    .collect();
+                self.host_sessions.replace(list, cx);
                 self.closing.retain_sessions(&self.host_sessions.sessions);
                 self.workspace
                     .reconcile_sessions(&self.host_sessions.sessions, new_session_id);
@@ -169,27 +235,29 @@ impl Root {
                     self.create_waiting_tabs(id, cx);
                 }
                 self.open_pending_notification_session(window, cx);
-                self.save_later();
+                self.save_later(cx);
                 self.mark_focused_seen(window);
             }
             HostMessage::SessionChanged(mut info) => {
                 let previous = self.host_sessions.sessions.get(&info.id);
                 if previous.and_then(|previous| previous.agent_program) != info.agent_program
-                    && let Some((pane, _)) = self.workspace.find_session(&info.id)
-                    && let Some(view) = self.panes.get(&pane)
-                    && view.terminal.read(cx).shows_session(&info.id)
+                    && let Some(pane) = self.shown_sessions.get(&info.id)
+                    && let Some(view) = self.panes.get(pane)
                 {
                     view.terminal.update(cx, |terminal, cx| {
                         terminal.set_agent_program(info.agent_program, cx);
                     });
                 }
+                let restore_changed = previous.is_none_or(|previous| {
+                    previous.cwd != info.cwd || previous.resume != info.resume
+                });
                 if info.process.is_some()
                     && previous.is_none_or(|previous| previous.process.is_none())
                     && let Some(cwd) = &info.cwd
                 {
                     self.record_recent_folder(cwd, cx);
                 }
-                self.record_restore(&info);
+                let folder_changed = restore_changed && self.record_restore(&info, cx);
                 if self.shared.sessions_listed()
                     && self.viewed_session(window) == Some(&info.id)
                     && has_alert_cleared_on_view(&info)
@@ -203,13 +271,21 @@ impl Root {
                         .get(&info.id)
                         .and_then(|previous| previous.status.clone());
                 }
-                self.update_session_notification(&info, window, cx);
-                self.host_sessions.sessions.insert(info.id.clone(), *info);
+                let display_changed = folder_changed || self.session_display_changed(&info);
+                if notification_fields_changed(self.session_info(&info.id), &info) {
+                    self.update_session_notification(&info, window, cx);
+                }
+                self.host_sessions.insert(*info, cx);
+                if display_changed {
+                    cx.notify();
+                }
+                return;
             }
             HostMessage::SessionRemoved(session) => {
                 self.withdraw_removed_session_notification(&session, cx);
-                self.host_sessions.sessions.remove(&session);
-                self.remove_sidebar_session(&session);
+                self.shared.forget_session(&session);
+                self.host_sessions.remove(&session, cx);
+                self.remove_sidebar_session(&session, cx);
                 self.closing.session_removed(&session);
                 if let Some((pane, tab)) = self.workspace.find_session(&session) {
                     self.close_tab(pane, tab, window, cx);
@@ -229,21 +305,32 @@ impl Root {
                 }
             }
             HostMessage::Frame(frame) => {
-                if let Some(view) = self
-                    .panes
-                    .values()
-                    .find(|view| view.terminal.read(cx).attached_to(&frame.session))
-                    && let Err(error) = view
-                        .terminal
-                        .update(cx, |terminal, cx| terminal.apply_frame(frame, cx))
+                let Some(&id) = self.shown_sessions.get(&frame.session) else {
+                    return;
+                };
+                let view = &self.panes[&id];
+                if !view.terminal.read(cx).attached_to(&frame.session) {
+                    return;
+                }
+                let menu = self.pane_menu_controls(id, cx);
+                match view
+                    .terminal
+                    .update(cx, |terminal, cx| terminal.apply_frame(frame, cx))
                 {
-                    self.notice = Some(error);
-                    cx.notify();
+                    Err(error) => {
+                        self.notice = Some(error);
+                        cx.notify();
+                    }
+                    Ok(()) if menu.is_some() && menu != self.pane_menu_controls(id, cx) => {
+                        cx.notify();
+                    }
+                    Ok(()) => {}
                 }
                 return;
             }
             HostMessage::ClipboardPart { text, last, .. } => {
                 self.clipboard.receive_part(&text, last, cx);
+                return;
             }
             HostMessage::FindResult { session, found } => {
                 self.apply_find_result(&session, found, cx);
@@ -259,9 +346,6 @@ impl Root {
                 session: None,
                 message,
             } => self.notice = Some(message),
-        }
-        if sessions_changed {
-            super::notifications::update_dock_badge(&self.host_sessions.sessions, cx);
         }
         cx.notify();
     }

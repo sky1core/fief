@@ -1795,24 +1795,24 @@ fn shutdown_forces_only_current_command_processes_in_the_shell_group() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn shutdown_finishes_when_the_final_foreground_probe_blocks() {
+fn shutdown_reports_final_info_with_a_fifo_claude_registration() {
     let mut host = TestHost::start();
-    let project = host.folder("blocked-probe");
+    let project = host.folder("fifo-registration");
     let bin = host.folder("bin");
     let config = host.folder("claude-config");
     symlink(std::env::current_exe().unwrap(), bin.join("claude")).unwrap();
     let (mut client, _) = host.connect();
-    let blocked = client.create(&project);
+    let claude = client.create(&project);
     let responsive = client.create(&project);
     client.input(
-        &blocked,
+        &claude,
         &format!(
             "PATH='{}':$PATH {AGENT_ENV}=1 CLAUDE_CONFIG_DIR='{}' claude agent_process --exact --ignored --nocapture --quiet\r",
             bin.display(),
             config.display()
         ),
     );
-    client.wait_info(&blocked, "the last reported Claude command", |info| {
+    client.wait_info(&claude, "the last reported Claude command", |info| {
         info.process.as_deref() == Some("claude") && info.resume.is_some()
     });
     let mut registrations = fs::read_dir(config.join("sessions")).unwrap();
@@ -1826,12 +1826,13 @@ fn shutdown_finishes_when_the_final_foreground_probe_blocks() {
     client.send(ClientMessage::Shutdown {
         only_if_empty: false,
     });
+    let mut claude_reported = false;
     let mut responsive_reported = false;
     client.wait_for(
-        "shutdown completed with a blocked probe",
+        "shutdown completed with a FIFO registration",
         |message| match message {
             HostMessage::FinalSessionInfo(info) => {
-                assert_ne!(info.id, blocked, "the blocked probe reported final info");
+                claude_reported |= info.id == claude;
                 responsive_reported |= info.id == responsive;
                 None
             }
@@ -1839,6 +1840,7 @@ fn shutdown_finishes_when_the_final_foreground_probe_blocks() {
             _ => None,
         },
     );
+    assert!(claude_reported, "the FIFO prevented final session info");
     assert!(
         responsive_reported,
         "the responsive session's final info was lost"

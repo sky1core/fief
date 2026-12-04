@@ -1,4 +1,6 @@
-use fief_core::protocol::{self, ClientMessage, HostMessage, PROTOCOL_VERSION, SessionInfo};
+use fief_core::protocol::{
+    self, ClientMessage, HostMessage, PROTOCOL_VERSION, SelectAction, SessionId, SessionInfo,
+};
 use fief_core::theme::Appearance;
 use fief_model::{
     connection::{BuildReplacement, IncompatibleHost, build_replacement},
@@ -6,8 +8,9 @@ use fief_model::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     fs::{self, OpenOptions},
-    io,
+    io::{self, BufReader},
     mem::MaybeUninit,
     os::{
         fd::AsRawFd,
@@ -77,6 +80,7 @@ pub(crate) struct HostConnection {
 pub(crate) struct HostChannel {
     connection: RefCell<Option<HostConnection>>,
     sessions_listed: Cell<bool>,
+    selection_requests: RefCell<HashSet<SessionId>>,
     permits_message: Box<dyn Fn(&ClientMessage) -> bool>,
 }
 
@@ -85,6 +89,7 @@ impl HostChannel {
         Self {
             connection: RefCell::new(None),
             sessions_listed: Cell::new(false),
+            selection_requests: RefCell::default(),
             permits_message,
         }
     }
@@ -92,6 +97,7 @@ impl HostChannel {
     pub(crate) fn install(&self, connection: HostConnection) {
         *self.connection.borrow_mut() = Some(connection);
         self.sessions_listed.set(false);
+        self.selection_requests.borrow_mut().clear();
     }
 
     pub(crate) fn disconnect(&self) -> HostConnection {
@@ -101,6 +107,7 @@ impl HostChannel {
             .take()
             .expect("connected host disconnected");
         self.sessions_listed.set(false);
+        self.selection_requests.borrow_mut().clear();
         connection
     }
 
@@ -112,8 +119,28 @@ impl HostChannel {
         if (self.permits_message)(&message)
             && let Some(connection) = self.connection.borrow().as_ref()
         {
+            match &message {
+                ClientMessage::Select {
+                    session,
+                    action: SelectAction::Clear,
+                } => {
+                    self.selection_requests.borrow_mut().remove(session);
+                }
+                ClientMessage::Select { session, .. } | ClientMessage::Find { session, .. } => {
+                    self.selection_requests.borrow_mut().insert(session.clone());
+                }
+                _ => {}
+            }
             connection.send(message);
         }
+    }
+
+    pub(super) fn selection_requested(&self, session: &SessionId) -> bool {
+        self.selection_requests.borrow().contains(session)
+    }
+
+    pub(super) fn forget_session(&self, session: &SessionId) {
+        self.selection_requests.borrow_mut().remove(session);
     }
 
     pub(super) fn connected(&self) -> bool {
@@ -475,7 +502,7 @@ fn start_connection(
 
     let (events_tx, events_rx) = async_channel::unbounded();
     let _ = events_tx.send_blocking(HostEvent::Message(HostMessage::Sessions(sessions)));
-    let mut reader = stream.try_clone()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, stream.try_clone()?);
     thread::Builder::new()
         .name("host-reader".into())
         .spawn(move || {

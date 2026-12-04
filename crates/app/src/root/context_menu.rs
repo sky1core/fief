@@ -1,4 +1,4 @@
-use super::Root;
+use super::{Root, RootRegion, render::RootRegionView};
 use crate::theme::{hsla, popover_shadow};
 use crate::{
     actions::CloseContextMenu,
@@ -7,6 +7,7 @@ use crate::{
     input::{self, clipboard_paste},
     platform,
     widgets::{SessionLabelSizing, badge_mark, home_dir, session_labels},
+    working_spinner::SpinnerClock,
 };
 use fief_core::protocol::TerminalMode;
 use fief_model::{
@@ -18,11 +19,14 @@ use fief_model::{
     workspace::{split::Axis, tabs::PaneId},
 };
 use gpui::{
-    Anchor, App, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Size, StatefulInteractiveElement, Styled, Window,
-    anchored, deferred, div, point, prelude::FluentBuilder, px,
+    Anchor, App, ClickEvent, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled,
+    Window, anchored, deferred, div, point, prelude::FluentBuilder, px,
 };
 use std::rc::Rc;
+
+const TAB_LIST_WIDTH: Pixels = px(260.);
+const TAB_LIST_ROW_HEIGHT: Pixels = px(26.);
 
 #[derive(Clone)]
 struct OpenContextMenu {
@@ -47,20 +51,47 @@ enum MenuTarget {
 pub(super) struct ContextMenu {
     context_menu: Option<OpenContextMenu>,
     context_menu_focus: gpui::FocusHandle,
+    tab_list: Entity<RootRegionView>,
 }
 
 impl ContextMenu {
-    pub(super) fn new(cx: &mut App) -> Self {
+    pub(super) fn new(cx: &mut Context<Root>) -> Self {
         Self {
             context_menu: None,
             context_menu_focus: cx.focus_handle(),
+            tab_list: RootRegionView::new(RootRegion::TabList, cx),
         }
     }
 }
 
 impl Root {
+    pub(super) fn tab_list_pane(&self) -> Option<PaneId> {
+        match self.menu.context_menu.as_ref()?.target {
+            MenuTarget::TabList(pane) => Some(pane),
+            _ => None,
+        }
+    }
+
     pub(crate) fn context_menu_open(&self) -> bool {
         self.menu.context_menu.is_some()
+    }
+
+    pub(super) fn pane_menu_controls(&self, pane: PaneId, cx: &App) -> Option<(bool, bool, bool)> {
+        let MenuTarget::Context(ContextMenuTarget::Pane(target)) =
+            self.menu.context_menu.as_ref()?.target
+        else {
+            return None;
+        };
+        if target != pane {
+            return None;
+        }
+        let terminal = self.panes[&pane].terminal.read(cx);
+        let attached = terminal.input_session().is_some();
+        Some((
+            attached,
+            terminal.copy_decision().menu_enabled(),
+            attached && terminal.mode().contains(TerminalMode::ALT_SCREEN),
+        ))
     }
 
     pub(super) fn observe_context_menu_blur(
@@ -83,7 +114,7 @@ impl Root {
         self.menu
             .context_menu
             .clone()
-            .map(|menu| self.render_context_menu(menu, window.viewport_size(), cx))
+            .map(|menu| self.render_context_menu(menu, window, cx))
     }
 
     pub(crate) fn open_pane_context_menu(
@@ -278,14 +309,15 @@ impl Root {
         }
     }
 
-    fn render_tab_list(&self, pane: PaneId, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_tab_list(&self, pane: PaneId, cx: &Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let pane = self.pane(pane);
         let id = pane.id();
         div()
-            .w(px(260.))
+            .w_full()
             .flex()
             .flex_col()
+            .on_children_prepainted(|_, window, cx| SpinnerClock::finish_frame(window, cx))
             .children(pane.tabs().iter().map(|tab| {
                 let tab_id = tab.id();
                 let active = pane.active_id() == tab_id;
@@ -293,11 +325,12 @@ impl Root {
                 let label = tab_label(cwd, tab.name.as_deref(), home_dir(cx));
                 let info = self.session_info(&tab.session);
                 let program = info.and_then(|info| info.process.clone());
-                let mark = info.and_then(|info| badge_mark(&badge(info), px(14.), theme));
+                let mark = info
+                    .and_then(|info| badge_mark(&badge(info), px(14.), theme, RootRegion::TabList));
                 div()
                     .id(("tab-list-item", tab_id.0))
                     .debug_selector(|| format!("tab-list-item-{}", tab_id.0))
-                    .h(px(26.))
+                    .h(TAB_LIST_ROW_HEIGHT)
                     .flex_shrink_0()
                     .px(px(10.))
                     .gap_2()
@@ -344,10 +377,11 @@ impl Root {
     fn render_context_menu(
         &self,
         menu: OpenContextMenu,
-        viewport: Size<Pixels>,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = theme(cx);
+        let viewport = window.viewport_size();
         let link_menu = matches!(menu.target, MenuTarget::Link { .. });
         let menu_min_width = px(180.);
         let anchor = anchored().position(menu.position);
@@ -415,7 +449,15 @@ impl Root {
                 MenuTarget::TabList(pane) => panel
                     .max_h(viewport.height - px(16.))
                     .overflow_y_scroll()
-                    .child(self.render_tab_list(pane, cx)),
+                    .child(SpinnerClock::cache_views(window, cx)(
+                        self.menu.tab_list.clone(),
+                        div()
+                            .w(TAB_LIST_WIDTH)
+                            .h(TAB_LIST_ROW_HEIGHT * self.pane(pane).tabs().len() as f32)
+                            .flex_shrink_0()
+                            .style()
+                            .clone(),
+                    )),
                 MenuTarget::Link { pane, target, .. } => panel
                     .occlude()
                     .capture_any_mouse_down(cx.listener(

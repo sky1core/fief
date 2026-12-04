@@ -43,7 +43,7 @@ impl Root {
         if let Some(text) = paths_for_paste(paths.paths(), self.pane_path_syntax(id, cx))
             && let Some(pane) = self.panes.get(&id)
         {
-            pane.terminal.update(cx, |pane, cx| pane.paste(&text, cx));
+            pane.terminal.update(cx, |pane, _| pane.paste(&text));
         }
     }
 
@@ -52,8 +52,8 @@ impl Root {
             && let Some(pane) = self.panes.get(&id)
         {
             let syntax = self.pane_path_syntax(id, cx);
-            pane.terminal.update(cx, |terminal, cx| {
-                terminal.paste_clipboard(item.entries(), syntax, cx);
+            pane.terminal.update(cx, |terminal, _| {
+                terminal.paste_clipboard(item.entries(), syntax);
             });
         }
     }

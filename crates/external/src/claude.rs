@@ -3,7 +3,7 @@ use crate::timestamp::parse_rfc3339_unix_ms;
 #[cfg(target_os = "macos")]
 use crate::{
     cli_options::{Takes, listed, option_groups, option_name},
-    conversation::ParsedFile,
+    conversation::{FileVersion, ParsedFile},
     foreground::RestoreLine,
     macos_process::{Invocation, Process},
     unix_command::{env_prefix, spaced, typed_word, typed_words},
@@ -155,6 +155,7 @@ pub(crate) fn claude_options(args: &[OsString]) -> Option<Vec<&OsString>> {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Conversation {
     Saved(String, PathBuf),
     Unsaved,
@@ -172,53 +173,106 @@ pub(crate) struct Registered {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn conversation(
-    invocation: &Invocation,
-    leader: &Process,
-    registrations: Option<&mut ParsedFile<Option<Registered>>>,
-) -> Conversation {
-    let registered = || {
+pub(crate) struct Conversations {
+    registration_file: PathBuf,
+    projects: PathBuf,
+    registration: ParsedFile<Option<Registered>>,
+    path: Option<ClaudePath>,
+}
+
+#[cfg(target_os = "macos")]
+struct ClaudePath {
+    version: FileVersion,
+    id: String,
+    preferred: PathBuf,
+    alternate: Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl Conversations {
+    pub(crate) fn new(invocation: &Invocation, pid: i32) -> Option<Self> {
         let config = match invocation.var(CONFIG_DIR) {
             Some(dir) => PathBuf::from(dir),
             None => PathBuf::from(invocation.var("HOME")?).join(".claude"),
         };
-        if !config.is_absolute() {
-            return None;
-        }
-        let file = config.join("sessions").join(format!("{}.json", leader.pid));
-        let fresh;
-        let registered = if let Some(registrations) = registrations {
-            let (_, registered) = registrations.read(&file, |file, _| {
+        config.is_absolute().then(|| Self {
+            registration_file: config.join("sessions").join(format!("{pid}.json")),
+            projects: config.join("projects"),
+            registration: ParsedFile::default(),
+            path: None,
+        })
+    }
+
+    pub(crate) fn read(&mut self, leader: &Process) -> (Conversation, Option<FileVersion>) {
+        let unregistered = (Conversation::Unregistered, None);
+        let Some((version, Some(registered))) =
+            self.registration.read(&self.registration_file, |file, _| {
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes).ok()?;
                 Some(serde_json::from_slice(&bytes).ok())
-            })?;
-            registered.as_ref()?
-        } else {
-            fresh = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
-            &fresh
+            })
+        else {
+            return unregistered;
         };
-        let id = uuid::Uuid::parse_str(&registered.session_id).ok()?;
-        (registered.pid == leader.pid && registered.started_at >= leader.started_unix_us / 1000)
-            .then(|| (config, registered.cwd.clone(), id.hyphenated().to_string()))
-    };
-    let Some((config, cwd, id)) = registered() else {
-        return Conversation::Unregistered;
-    };
-    let projects = config.join("projects");
-    let transcript = format!("{id}.jsonl");
-    let path = projects.join(claude_project_dir(&cwd)).join(&transcript);
-    if path.is_file() {
-        return Conversation::Saved(id, path);
-    }
-    let saved = fs::read_dir(&projects).ok().and_then(|dirs| {
-        dirs.flatten()
-            .map(|dir| dir.path().join(&transcript))
-            .find(|path| path.is_file())
-    });
-    match saved {
-        Some(path) => Conversation::Saved(id, path),
-        None => Conversation::Unsaved,
+        if registered.pid != leader.pid || registered.started_at < leader.started_unix_us / 1000 {
+            return unregistered;
+        }
+        if self
+            .path
+            .as_ref()
+            .is_none_or(|path| path.version != version)
+        {
+            let Ok(id) = uuid::Uuid::parse_str(&registered.session_id) else {
+                return unregistered;
+            };
+            let id = id.hyphenated().to_string();
+            let preferred = self
+                .projects
+                .join(claude_project_dir(&registered.cwd))
+                .join(format!("{id}.jsonl"));
+            self.path = Some(ClaudePath {
+                version,
+                id,
+                preferred,
+                alternate: None,
+            });
+        }
+        let path = self.path.as_mut().unwrap();
+        if let Some(version) = FileVersion::read(&path.preferred) {
+            return (
+                Conversation::Saved(path.id.clone(), path.preferred.clone()),
+                Some(version),
+            );
+        }
+        if let Some(alternate) = &path.alternate
+            && let Some(version) = FileVersion::read(alternate)
+        {
+            return (
+                Conversation::Saved(path.id.clone(), alternate.clone()),
+                Some(version),
+            );
+        }
+        let transcript = path.preferred.file_name().unwrap();
+        let found = fs::read_dir(&self.projects).ok().and_then(|dirs| {
+            dirs.flatten().find_map(|dir| {
+                let file = dir.path().join(transcript);
+                let version = FileVersion::read(&file)?;
+                Some((file, version))
+            })
+        });
+        match found {
+            Some((alternate, version)) => {
+                path.alternate = Some(alternate.clone());
+                (
+                    Conversation::Saved(path.id.clone(), alternate),
+                    Some(version),
+                )
+            }
+            None => {
+                path.alternate = None;
+                (Conversation::Unsaved, None)
+            }
+        }
     }
 }
 
@@ -255,10 +309,10 @@ fn claude_project_dir(cwd: &str) -> String {
     )
 }
 
-pub(crate) fn parse_claude(
-    lines: impl DoubleEndedIterator<Item = impl AsRef<[u8]>>,
+pub(crate) fn parse_claude<T: AsRef<[u8]>>(
+    lines: impl DoubleEndedIterator<Item = T>,
     status: &mut AgentStatus,
-) {
+) -> Option<T> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Line {
@@ -318,8 +372,9 @@ pub(crate) fn parse_claude(
             context_window: None,
             last_response_unix_ms: timestamp.as_str().and_then(parse_rfc3339_unix_ms),
         };
-        break;
+        return Some(line);
     }
+    None
 }
 
 #[cfg(test)]
@@ -377,6 +432,71 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn registration_tracks_a_late_moved_transcript_and_rejects_a_reused_pid() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config = scratch.path();
+        let id = "0a1b2c3d-4e5f-4061-8723-456789abcdef";
+        let pid = 42;
+        let registration = config.join("sessions/42.json");
+        let projects = config.join("projects");
+        let preferred = projects.join("-work").join(format!("{id}.jsonl"));
+        let alternate = projects.join("moved").join(format!("{id}.jsonl"));
+        fs::create_dir_all(registration.parent().unwrap()).unwrap();
+        fs::create_dir_all(alternate.parent().unwrap()).unwrap();
+        fs::create_dir_all(preferred.parent().unwrap()).unwrap();
+        let mut variable = OsString::from("CLAUDE_CONFIG_DIR=");
+        variable.push(config);
+        let invocation = Invocation {
+            argv: vec!["claude".into()],
+            env: vec![variable],
+        };
+        let mut process = Process {
+            pid,
+            ppid: 1,
+            group: pid,
+            euid: 1,
+            did_exec: true,
+            started_unix_us: 1000,
+            command: "claude".into(),
+        };
+        let mut conversations = Conversations::new(&invocation, pid).unwrap();
+        let record = |started_at| {
+            fs::write(
+                &registration,
+                serde_json::json!({
+                    "pid": pid, "sessionId": id, "startedAt": started_at, "cwd": "/work"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        assert!(matches!(
+            conversations.read(&process).0,
+            Conversation::Unregistered
+        ));
+        record(1);
+        assert!(matches!(
+            conversations.read(&process).0,
+            Conversation::Unsaved
+        ));
+        fs::write(&alternate, CLAUDE).unwrap();
+        assert!(matches!(conversations.read(&process).0,
+            Conversation::Saved(_, path) if path == alternate));
+        fs::rename(&alternate, &preferred).unwrap();
+        assert!(matches!(conversations.read(&process).0,
+            Conversation::Saved(_, path) if path == preferred));
+        process.started_unix_us = 2000;
+        assert!(matches!(
+            conversations.read(&process).0,
+            Conversation::Unregistered
+        ));
+        record(2);
+        assert!(matches!(conversations.read(&process).0,
+            Conversation::Saved(_, path) if path == preferred));
     }
 
     #[cfg(target_os = "macos")]

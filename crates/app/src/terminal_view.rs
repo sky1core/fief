@@ -1,4 +1,5 @@
 mod links;
+mod paint;
 
 use super::{
     appearance::theme, client::HostChannel, geometry::FloatingOcclusion, input,
@@ -6,16 +7,12 @@ use super::{
 };
 use crate::theme::hsla;
 use fief_core::protocol::TerminalMode;
-use fief_core::{
-    protocol::{
-        AgentProgram, ClientMessage, CursorShape, GridSize, ScrollRequest, SelectAction, SessionId,
-        Style, ViewPoint, style_flags,
-    },
-    theme::Theme,
+use fief_core::protocol::{
+    AgentProgram, ClientMessage, GridSize, ScrollRequest, SelectAction, SessionId, ViewPoint,
 };
 use fief_external::terminal_input::{self as encoding, CellPosition, Phase};
 use fief_model::{
-    screen::{Screen, selected_text_color},
+    screen::Screen,
     terminal_input::{
         self, ClipboardPaste, CopyDecision, KeyPress, KeyboardState, LinkTarget, MousePress,
         MouseState, SelectionMotion, WheelDecision,
@@ -25,14 +22,14 @@ use fief_model::{
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, ClipboardEntry, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, HoverListenerMode,
-    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollWheelEvent,
-    ShapedLine, SharedString, Size, StatefulInteractiveElement, StrikethroughStyle, Styled, Task,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, font, outline,
-    point, px, size,
+    EventEmitter, FocusHandle, Focusable, HoverListenerMode, InteractiveElement, IntoElement,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString, Size,
+    StatefulInteractiveElement, Styled, Task, UTF16Selection, Window, canvas, div, font, point, px,
+    size,
 };
 use links::LinkInteraction;
+use paint::{PaintPlan, RowPaintCache};
 use std::{ops::Range, rc::Rc, time::Duration};
 
 const HORIZONTAL_PADDING: Pixels = px(6.0);
@@ -94,12 +91,10 @@ pub(crate) enum PaneEvent {
 }
 
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
-const SCROLL_THUMB_WIDTH: Pixels = px(4.0);
-const SCROLL_THUMB_MIN: Pixels = px(12.0);
 
 struct Autoscroll {
     position: Point<Pixels>,
-    _ticks: Task<()>,
+    ticks: Option<Task<()>>,
 }
 
 pub(crate) struct TerminalPane {
@@ -108,6 +103,7 @@ pub(crate) struct TerminalPane {
     content: Content,
     agent_program: Option<AgentProgram>,
     screen: Screen,
+    row_paint: RowPaintCache,
     attached: Option<(SessionId, GridSize)>,
     grid_size: Option<GridSize>,
     awaiting_full: bool,
@@ -163,6 +159,9 @@ impl TerminalPane {
                     this.clear_link_hover(cx);
                     this.links.menu_lookup = None;
                 }
+                if this.focus.is_focused(window) {
+                    cx.notify();
+                }
             }),
             cx.intercept_keystrokes(move |_, window, cx| {
                 if terminal_focus.is_focused(window)
@@ -178,6 +177,7 @@ impl TerminalPane {
             content: session.map_or(Content::Empty, Content::Session),
             agent_program: None,
             screen: Screen::default(),
+            row_paint: RowPaintCache::default(),
             attached: None,
             grid_size: None,
             awaiting_full: false,
@@ -206,8 +206,9 @@ impl TerminalPane {
         self.grid_size
     }
 
-    pub(crate) fn invalidate_grid_size(&mut self) {
+    pub(crate) fn invalidate_grid_size(&mut self, cx: &mut Context<Self>) {
         self.grid_size = None;
+        cx.notify();
     }
 
     pub(super) fn input_session(&self) -> Option<&SessionId> {
@@ -244,10 +245,6 @@ impl TerminalPane {
         }
     }
 
-    pub(crate) fn shows_session(&self, session: &SessionId) -> bool {
-        matches!(&self.content, Content::Session(shown) if shown == session)
-    }
-
     pub(crate) fn set_agent_program(
         &mut self,
         agent_program: Option<AgentProgram>,
@@ -281,6 +278,7 @@ impl TerminalPane {
         let was_awaiting_full = std::mem::take(&mut self.awaiting_full);
         if content_changed || was_awaiting_full {
             self.screen = Screen::default();
+            self.row_paint = RowPaintCache::default();
         }
     }
 
@@ -335,45 +333,38 @@ impl TerminalPane {
         let mode_changed = frame.mode != self.screen.mode;
         let menu_allowed =
             terminal_input::link_hover_enabled(frame.mode, false, self.agent_running());
-        let cwd_changed = frame.cwd.as_deref() != self.screen.cwd();
-        let context_changed = self.screen.link_context_changed(&frame);
-        let rows_changed = |rows| Screen::link_rows_changed(&frame, rows);
-        let hover_changed = context_changed || self.links.checked_rows().is_some_and(rows_changed);
-        let press_changed = self
-            .links
-            .press
-            .as_ref()
-            .is_some_and(|press| rows_changed(&press.rows));
-        let menu_changed = self
-            .links
-            .menu_lookup
-            .as_ref()
-            .is_some_and(|lookup| rows_changed(&lookup.rows));
-        self.screen.apply(frame)?;
+        let changes = self.screen.apply(frame)?;
         self.awaiting_full = false;
-        if hover_changed {
-            self.recheck_link_hover(cwd_changed, cx);
+        self.update_autoscroll(cx);
+        if self
+            .links
+            .checked_rows()
+            .is_some_and(|rows| changes.links_changed(rows))
+        {
+            self.recheck_link_hover(changes.cwd, cx);
         } else if mode_changed {
             self.refresh_link_mode(cx);
         }
-        if context_changed || !menu_allowed {
+        if changes.viewport_moved || changes.cwd || !menu_allowed {
             self.cancel_pending_link_menu();
         } else {
-            if press_changed
-                && let Some(press) = &mut self.links.press
+            if let Some(press) = &mut self.links.press
+                && changes.links_changed(&press.rows)
                 && !press.recheck(&self.screen)
             {
                 self.links.press = None;
                 self.mouse.cancel_link_click();
             }
-            if menu_changed
-                && let Some(lookup) = &mut self.links.menu_lookup
+            if let Some(lookup) = &mut self.links.menu_lookup
+                && changes.links_changed(&lookup.rows)
                 && !lookup.recheck(&self.screen)
             {
                 self.links.menu_lookup = None;
             }
         }
-        cx.notify();
+        if changes.visible {
+            cx.notify();
+        }
         Ok(())
     }
 
@@ -408,7 +399,11 @@ impl TerminalPane {
     }
 
     fn clear_selection(&self) {
-        self.select(SelectAction::Clear);
+        if let Some(session) = self.input_session()
+            && (self.screen.has_selection || self.shared.selection_requested(session))
+        {
+            self.select(SelectAction::Clear);
+        }
     }
 
     pub(crate) fn select_all(&self) {
@@ -453,21 +448,19 @@ impl TerminalPane {
         }
     }
 
-    pub(crate) fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn paste(&mut self, text: &str) {
         self.cancel_pending_link_menu();
         self.clear_selection();
         self.send_input(encoding::paste(text, self.screen.mode));
-        cx.notify();
     }
 
     pub(super) fn paste_clipboard(
         &mut self,
         entries: &[ClipboardEntry],
         syntax: encoding::ShellPathSyntax,
-        cx: &mut Context<Self>,
     ) {
         match input::clipboard_paste(entries, syntax) {
-            Some(ClipboardPaste::Text(text)) => self.paste(&text, cx),
+            Some(ClipboardPaste::Text(text)) => self.paste(&text),
             Some(ClipboardPaste::Image) => {
                 self.cancel_pending_link_menu();
                 if let Some(session) = self.input_session() {
@@ -651,45 +644,73 @@ impl TerminalPane {
         }
         if position.y >= bounds.top() && position.y <= bounds.bottom() {
             self.autoscroll = None;
-        } else if let Some(autoscroll) = &mut self.autoscroll {
-            autoscroll.position = position;
         } else {
-            self.autoscroll = Some(Autoscroll {
-                position,
-                _ticks: cx.spawn(async move |pane, cx| {
-                    loop {
-                        cx.background_executor().timer(AUTOSCROLL_INTERVAL).await;
-                        if pane.update(cx, |pane, _| pane.autoscroll_tick()).is_err() {
-                            break;
-                        }
-                    }
-                }),
-            });
+            self.autoscroll
+                .get_or_insert(Autoscroll {
+                    position,
+                    ticks: None,
+                })
+                .position = position;
+            self.update_autoscroll(cx);
         }
         if let Some(at) = self.view_point(position, false) {
             self.extend_selection(at, None);
         }
     }
 
-    fn autoscroll_tick(&mut self) {
-        let (Some(autoscroll), Some(bounds), Some(metrics)) =
-            (&self.autoscroll, self.bounds, self.metrics)
-        else {
-            return;
-        };
+    fn autoscroll_target(&self) -> Option<(ViewPoint, i32)> {
+        let (autoscroll, bounds, metrics) =
+            (self.autoscroll.as_ref()?, self.bounds?, self.metrics?);
         let position = autoscroll.position;
         if self.covered_by_floating(position) {
-            self.autoscroll = None;
-            return;
+            return None;
         }
         let lines = |distance: Pixels| (distance / metrics.cell_height).ceil() as i32;
         let scroll = if position.y < bounds.top() {
             lines(bounds.top() - position.y)
-        } else {
+        } else if position.y > bounds.bottom() {
             -lines(position.y - bounds.bottom())
+        } else {
+            return None;
         };
-        if let Some(at) = self.view_point(position, false) {
-            self.extend_selection(at, Some(scroll));
+        if !self.screen.can_autoscroll(scroll) {
+            return None;
+        }
+        Some((self.view_point(position, false)?, scroll))
+    }
+
+    fn update_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll.is_none() {
+            return;
+        }
+        let can_scroll = self.autoscroll_target().is_some();
+        let autoscroll = self
+            .autoscroll
+            .as_mut()
+            .expect("outside drag has a position");
+        if !can_scroll {
+            autoscroll.ticks = None;
+        } else if autoscroll.ticks.is_none() {
+            autoscroll.ticks = Some(cx.spawn(async move |pane, cx| {
+                loop {
+                    cx.background_executor().timer(AUTOSCROLL_INTERVAL).await;
+                    let active = pane.update(cx, |pane, _| {
+                        if let Some((at, lines)) = pane.autoscroll_target() {
+                            pane.extend_selection(at, Some(lines));
+                            return true;
+                        }
+                        if let Some(task) =
+                            pane.autoscroll.as_mut().and_then(|drag| drag.ticks.take())
+                        {
+                            task.detach();
+                        }
+                        false
+                    });
+                    if !matches!(active, Ok(true)) {
+                        break;
+                    }
+                }
+            }));
         }
     }
 
@@ -754,7 +775,7 @@ impl TerminalPane {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, _: &mut Context<Self>) {
         let Some(metrics) = self.metrics else { return };
         let decision = self.mouse.wheel(
             input::scroll_lines(event.delta, metrics.cell_height),
@@ -764,17 +785,13 @@ impl TerminalPane {
             self.cell_at(event.position),
         );
         match decision {
-            None => return,
             Some(WheelDecision::Report { bytes, repeats }) => {
-                for _ in 0..repeats {
-                    self.send_input(bytes.clone());
-                }
+                self.send_input(bytes.repeat(repeats as usize));
             }
             Some(WheelDecision::SendKeys(bytes)) => self.send_input(bytes),
             Some(WheelDecision::Scroll(scroll)) => self.send_scroll(scroll),
-            Some(WheelDecision::Redraw) => {}
+            Some(WheelDecision::Redraw) | None => {}
         }
-        cx.notify();
     }
 
     pub(crate) fn scroll_primary_screen(&self, scroll: ScrollRequest) {
@@ -822,12 +839,12 @@ impl TerminalPane {
                     self.send_input(self.marked_text.as_bytes().to_vec());
                     self.marked_text.clear();
                     self.marked_selection = 0..0;
+                    cx.notify();
                     #[cfg(target_os = "macos")]
                     crate::platform::get(cx).discard_marked_text();
                 }
                 self.send_input(bytes);
                 cx.stop_propagation();
-                cx.notify();
             }
             KeyPress::None => {}
         }
@@ -851,6 +868,10 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> PaintPlan {
         if self.bounds != Some(bounds) {
+            if !self.links.spans().is_empty() {
+                let pane = cx.entity_id();
+                window.defer(cx, move |_, cx| cx.notify(pane));
+            }
             self.clear_link_hover(cx);
             self.links.menu_lookup = None;
         }
@@ -858,299 +879,8 @@ impl TerminalPane {
         self.sync_grid(bounds.size, window, cx);
         let metrics = self.metrics.expect("metrics are measured by sync_grid");
         let focused = self.focus.is_focused(window);
-        build_plan(self, metrics, bounds, focused, window, theme(cx))
+        self.build_plan(metrics, bounds, focused, window, theme(cx))
     }
-}
-
-struct PaintPlan {
-    quads: Vec<gpui::PaintQuad>,
-    lines: Vec<(Point<Pixels>, ShapedLine)>,
-    overlay: Vec<gpui::PaintQuad>,
-    overlay_lines: Vec<(Point<Pixels>, ShapedLine)>,
-    line_height: Pixels,
-}
-
-fn text_run(font_family: &SharedString, len: usize, style: &Style, color: u32) -> TextRun {
-    let mut face = font(font_family.clone());
-    if style.flags & style_flags::BOLD != 0 {
-        face.weight = FontWeight::BOLD;
-    }
-    if style.flags & style_flags::ITALIC != 0 {
-        face.style = FontStyle::Italic;
-    }
-    let decoration = hsla(style.underline_color.unwrap_or(color));
-    TextRun {
-        len,
-        font: face,
-        color: hsla(color),
-        background_color: None,
-        underline: (style.flags & style_flags::ANY_UNDERLINE != 0).then(|| UnderlineStyle {
-            thickness: px(1.0),
-            color: Some(decoration),
-            wavy: style.flags & style_flags::UNDERCURL != 0,
-        }),
-        strikethrough: (style.flags & style_flags::STRIKEOUT != 0).then(|| StrikethroughStyle {
-            thickness: px(1.0),
-            color: Some(hsla(color)),
-        }),
-    }
-}
-
-fn shape(window: &Window, text: String, run: TextRun, metrics: Metrics, grid: bool) -> ShapedLine {
-    window.text_system().shape_line(
-        SharedString::from(text),
-        metrics.font_size,
-        &[run],
-        grid.then_some(metrics.cell_width),
-    )
-}
-
-fn build_plan(
-    pane: &TerminalPane,
-    metrics: Metrics,
-    bounds: Bounds<Pixels>,
-    focused: bool,
-    window: &Window,
-    theme: &Theme,
-) -> PaintPlan {
-    let screen = &pane.screen;
-    let font_family = &pane.terminal_font_family;
-    let marked_text = &pane.marked_text;
-    let colors = screen.colors(theme);
-    let mut plan = PaintPlan {
-        quads: Vec::new(),
-        lines: Vec::new(),
-        overlay: Vec::new(),
-        overlay_lines: Vec::new(),
-        line_height: metrics.cell_height,
-    };
-    let cell_origin = |row: u16, col: u16| {
-        bounds.origin
-            + point(
-                metrics.cell_width * f32::from(col),
-                metrics.cell_height * f32::from(row),
-            )
-    };
-    let cells_bounds = |row: u16, start: u16, end: u16| {
-        Bounds::new(
-            cell_origin(row, start),
-            size(
-                metrics.cell_width * f32::from(end - start),
-                metrics.cell_height,
-            ),
-        )
-    };
-
-    let mut hover_spans = pane.links.spans().iter().peekable();
-    for (row_index, row) in screen.rows.iter().enumerate() {
-        let row_index = row_index as u16;
-        let hover_cols = hover_spans
-            .next_if(|span| span.row == row_index)
-            .map(|span| &span.cols);
-        let is_selected = |col| {
-            screen
-                .selection
-                .is_some_and(|selection| selection.contains(row_index, col))
-        };
-        let mut run: Option<(u16, u32)> = None;
-        let flush_background = |run: &mut Option<(u16, u32)>, end: u16, plan: &mut PaintPlan| {
-            if let Some((start, color)) = run.take() {
-                plan.quads
-                    .push(fill(cells_bounds(row_index, start, end), hsla(color)));
-            }
-        };
-        for (col, cell) in row.cells.iter().enumerate() {
-            let col = col as u16;
-            let color = if is_selected(col) {
-                Some(theme.selection)
-            } else {
-                cell.style.bg
-            };
-            match (run, color) {
-                (Some((_, current)), Some(color)) if current == color => {}
-                (_, Some(color)) => {
-                    flush_background(&mut run, col, &mut plan);
-                    run = Some((col, color));
-                }
-                (_, None) => flush_background(&mut run, col, &mut plan),
-            }
-        }
-        flush_background(&mut run, row.cells.len() as u16, &mut plan);
-
-        let mut batch = String::new();
-        let mut batch_style: Option<(Style, u16)> = None;
-        let flush_text = |batch: &mut String,
-                          batch_style: &mut Option<(Style, u16)>,
-                          plan: &mut PaintPlan| {
-            if let Some((style, start)) = batch_style.take() {
-                let text = std::mem::take(batch);
-                let trimmed = text.trim_end_matches(' ');
-                let keep =
-                    if style.flags & (style_flags::ANY_UNDERLINE | style_flags::STRIKEOUT) != 0 {
-                        &text
-                    } else {
-                        trimmed
-                    };
-                if !keep.is_empty() {
-                    let color = style.fg;
-                    let line = shape(
-                        window,
-                        keep.to_string(),
-                        text_run(font_family, keep.len(), &style, color),
-                        metrics,
-                        true,
-                    );
-                    plan.lines.push((cell_origin(row_index, start), line));
-                }
-            }
-        };
-        for (col, cell) in row.cells.iter().enumerate() {
-            let col = col as u16;
-            let mut style = cell.style;
-            let flags = style.flags;
-            if flags & style_flags::WIDE_SPACER != 0 {
-                continue;
-            }
-            if flags & style_flags::HIDDEN != 0 {
-                flush_text(&mut batch, &mut batch_style, &mut plan);
-                continue;
-            }
-            if is_selected(col) {
-                style.fg = selected_text_color(theme, style.fg);
-            }
-            if hover_cols.is_some_and(|cols| cols.contains(&col)) {
-                style.flags |= style_flags::UNDERLINE;
-            }
-            let mut text = String::from(cell.ch);
-            for (_, mark) in row.zerowidth.iter().filter(|(at, _)| *at == col) {
-                text.push_str(mark);
-            }
-            if flags & style_flags::WIDE != 0 {
-                flush_text(&mut batch, &mut batch_style, &mut plan);
-                let line = shape(
-                    window,
-                    text.clone(),
-                    text_run(font_family, text.len(), &style, style.fg),
-                    metrics,
-                    false,
-                );
-                plan.lines.push((cell_origin(row_index, col), line));
-                continue;
-            }
-            if batch_style.is_some_and(|(current, _)| current != style) {
-                flush_text(&mut batch, &mut batch_style, &mut plan);
-            }
-            if batch_style.is_none() {
-                if cell.ch == ' '
-                    && style.flags & (style_flags::ANY_UNDERLINE | style_flags::STRIKEOUT) == 0
-                    && text.len() == 1
-                {
-                    continue;
-                }
-                batch_style = Some((style, col));
-            }
-            batch.push_str(&text);
-        }
-        flush_text(&mut batch, &mut batch_style, &mut plan);
-    }
-
-    if let Some(cursor) = screen
-        .cursor
-        .filter(|cursor| usize::from(cursor.row) < screen.rows.len())
-    {
-        let cell = screen.rows[usize::from(cursor.row)]
-            .cells
-            .get(usize::from(cursor.col));
-        let wide = cell.is_some_and(|cell| cell.style.flags & style_flags::WIDE != 0);
-        let width = if wide { 2 } else { 1 };
-        let origin = cell_origin(cursor.row, cursor.col);
-        let block = Bounds::new(
-            origin,
-            size(metrics.cell_width * width as f32, metrics.cell_height),
-        );
-        if !marked_text.is_empty() {
-            let mut style = Style {
-                fg: colors.foreground,
-                bg: None,
-                flags: style_flags::UNDERLINE,
-                underline_color: None,
-            };
-            style.underline_color = Some(colors.cursor);
-            let line = shape(
-                window,
-                marked_text.to_string(),
-                text_run(font_family, marked_text.len(), &style, colors.foreground),
-                metrics,
-                false,
-            );
-            let width = line.width.max(metrics.cell_width);
-            plan.overlay.push(fill(
-                Bounds::new(origin, size(width, metrics.cell_height)),
-                hsla(colors.background),
-            ));
-            plan.overlay_lines.push((origin, line));
-        } else if let Some(cursor_shape) = cursor.visible_shape {
-            if !focused {
-                plan.overlay.push(outline(
-                    block,
-                    hsla(colors.cursor),
-                    gpui::BorderStyle::Solid,
-                ));
-            } else {
-                match cursor_shape {
-                    CursorShape::Block => {
-                        plan.overlay.push(fill(block, hsla(colors.cursor)));
-                        if let Some(cell) = cell.filter(|cell| cell.ch != ' ') {
-                            let mut text = String::from(cell.ch);
-                            for (_, mark) in screen.rows[usize::from(cursor.row)]
-                                .zerowidth
-                                .iter()
-                                .filter(|(at, _)| *at == cursor.col)
-                            {
-                                text.push_str(mark);
-                            }
-                            let line = shape(
-                                window,
-                                text.clone(),
-                                text_run(font_family, text.len(), &cell.style, colors.background),
-                                metrics,
-                                false,
-                            );
-                            plan.overlay_lines.push((origin, line));
-                        }
-                    }
-                    CursorShape::Beam => {
-                        plan.overlay.push(fill(
-                            Bounds::new(origin, size(px(2.0), metrics.cell_height)),
-                            hsla(colors.cursor),
-                        ));
-                    }
-                    CursorShape::Underline => {
-                        let y = origin + point(px(0.0), metrics.cell_height - px(2.0));
-                        plan.overlay.push(fill(
-                            Bounds::new(y, size(block.size.width, px(2.0))),
-                            hsla(colors.cursor),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    if screen.display_offset > 0 {
-        let rows = screen.rows.len() as f32;
-        let history = screen.history_size as f32;
-        let height = bounds.size.height;
-        let thumb = (height * (rows / (rows + history))).max(SCROLL_THUMB_MIN);
-        let from_top = (height - thumb) * (1.0 - screen.display_offset as f32 / history);
-        plan.overlay.push(fill(
-            Bounds::new(
-                point(bounds.right() - SCROLL_THUMB_WIDTH, bounds.top() + from_top),
-                size(SCROLL_THUMB_WIDTH, thumb),
-            ),
-            hsla(theme.text_muted).opacity(0.5),
-        ));
-    }
-    plan
 }
 
 impl Render for TerminalPane {
@@ -1238,32 +968,7 @@ impl Render for TerminalPane {
                                 }
                             });
                         });
-                        for quad in plan.quads {
-                            window.paint_quad(quad);
-                        }
-                        for (origin, line) in &plan.lines {
-                            let _ = line.paint(
-                                *origin,
-                                plan.line_height,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
-                        for quad in plan.overlay {
-                            window.paint_quad(quad);
-                        }
-                        for (origin, line) in &plan.overlay_lines {
-                            let _ = line.paint(
-                                *origin,
-                                plan.line_height,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
+                        plan.paint(window, cx);
                     },
                 )
                 .size_full(),
@@ -1335,8 +1040,9 @@ impl EntityInputHandler for TerminalPane {
             return;
         }
         self.cancel_pending_link_menu();
-        self.keyboard.committed_text(!self.marked_text.is_empty());
-        let committed = if self.marked_text.is_empty() {
+        let had_marked_text = !self.marked_text.is_empty();
+        self.keyboard.committed_text(had_marked_text);
+        let committed = if !had_marked_text {
             text.to_string()
         } else {
             replace_utf16(&self.marked_text, range, text)
@@ -1345,7 +1051,9 @@ impl EntityInputHandler for TerminalPane {
         self.marked_selection = 0..0;
         self.clear_selection();
         self.send_input(committed.into_bytes());
-        cx.notify();
+        if had_marked_text {
+            cx.notify();
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1361,11 +1069,14 @@ impl EntityInputHandler for TerminalPane {
         }
         self.cancel_pending_link_menu();
         self.keyboard.marked_text();
-        self.marked_text = replace_utf16(&self.marked_text, range, text);
-        let length = self.marked_text.encode_utf16().count();
+        let marked = replace_utf16(&self.marked_text, range, text);
+        let length = marked.encode_utf16().count();
         let selected = selected.unwrap_or(length..length);
         self.marked_selection = selected.start.min(length)..selected.end.min(length);
-        cx.notify();
+        if self.marked_text != marked {
+            self.marked_text = marked;
+            cx.notify();
+        }
     }
 
     fn bounds_for_range(

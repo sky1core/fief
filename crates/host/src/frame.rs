@@ -4,7 +4,7 @@ use alacritty_terminal::{
     index::Line,
     selection::SelectionRange,
     term::{
-        Term, TermMode,
+        Term, TermDamage, TermMode,
         cell::{Cell as TermCell, Flags},
         color::Colors,
     },
@@ -35,7 +35,7 @@ const STYLE_FLAGS: [(Flags, u16); 10] = [
 ];
 
 /// One viewport row; `cells[i].style` indexes the row's own `styles`.
-#[derive(PartialEq)]
+#[derive(Default, PartialEq)]
 struct Row {
     wrap: LineWrap,
     cells: Vec<Cell>,
@@ -44,8 +44,68 @@ struct Row {
     links: Vec<Hyperlink>,
 }
 
+#[derive(Default)]
+struct RowScratch {
+    row: Row,
+    styles: HashMap<Style, u16>,
+    adjusted_text_colors: HashMap<(u32, u32), u32>,
+}
+
+#[derive(Default)]
+pub(crate) struct Damage {
+    revision: u64,
+    full: u64,
+    rows: Vec<u64>,
+    pending: bool,
+}
+
+impl Damage {
+    pub(crate) fn resize(&mut self, rows: u16) {
+        self.rows.resize(usize::from(rows) + 1, 0);
+        self.invalidate_all();
+    }
+
+    pub(crate) fn invalidate_all(&mut self) {
+        self.full = self.revision + 1;
+        self.pending = true;
+    }
+
+    pub(crate) fn track_term(&mut self) {
+        self.pending = true;
+    }
+
+    pub(crate) fn track_row(&mut self, line: Line) {
+        self.rows[(line.0 + 1) as usize] = self.revision + 1;
+        self.pending = true;
+    }
+
+    pub(crate) fn collect<T>(&mut self, term: &mut Term<T>) {
+        if !self.pending {
+            return;
+        }
+        self.revision += 1;
+        let offset = term.grid().display_offset();
+        match term.damage() {
+            TermDamage::Full => self.full = self.revision,
+            TermDamage::Partial(rows) if self.full != self.revision => {
+                for row in rows {
+                    self.rows[row.line - offset + 1] = self.revision;
+                }
+            }
+            TermDamage::Partial(_) => {}
+        }
+        term.reset_damage();
+        self.pending = false;
+    }
+
+    fn row_changed(&self, row: Line, since: u64) -> bool {
+        self.full > since || (row.0 >= -1 && self.rows[(row.0 + 1) as usize] > since)
+    }
+}
+
 /// What one subscriber was last sent for one session.
 pub(crate) struct Sent {
+    revision: u64,
     cols: u16,
     rows: u16,
     display_offset: u32,
@@ -61,6 +121,7 @@ pub(crate) struct Sent {
     selection: Option<SelectionSpan>,
     has_selection: bool,
     lines: Vec<Row>,
+    scratch: RowScratch,
 }
 
 /// Frames that bring a subscriber from `sent` to the current screen; empty when nothing changed.
@@ -71,8 +132,8 @@ pub(crate) fn build<T>(
     sent: &mut Option<Sent>,
     theme: &Theme,
     scrollback_limit: u32,
-    cwd_change_line: u32,
-    cwd: Option<&PathBuf>,
+    (cwd_change_line, cwd): (u32, Option<&PathBuf>),
+    damage: &Damage,
 ) -> Vec<Frame> {
     let grid = term.grid();
     let cols = grid.columns() as u16;
@@ -88,20 +149,38 @@ pub(crate) fn build<T>(
         history_size == scrollback_limit
     };
     let background = theme.color_at(term.colors(), NamedColor::Background as usize);
-    let mut row_styles = HashMap::new();
-    let mut adjusted_text_colors = HashMap::new();
-    let lines: Vec<Row> = (0..grid.screen_lines() as i32)
-        .map(|row| {
+    let mut scratch = sent.as_mut().map_or_else(RowScratch::default, |previous| {
+        mem::take(&mut previous.scratch)
+    });
+    let mut previous = sent.take().filter(|previous| {
+        (previous.cols, previous.rows, previous.display_offset) == (cols, rows, display_offset)
+    });
+    let mut lines = previous
+        .as_mut()
+        .map_or_else(Vec::new, |previous| mem::take(&mut previous.lines));
+    lines.resize_with(grid.screen_lines(), Row::default);
+    let mut changed = Vec::new();
+    let since = previous.as_ref().map(|previous| previous.revision);
+    if since != Some(damage.revision) {
+        scratch.adjusted_text_colors.clear();
+        for (row, line) in lines.iter_mut().enumerate() {
+            let grid_row = Line(row as i32 - display_offset as i32);
+            if since.is_some_and(|revision| !damage.row_changed(grid_row, revision)) {
+                continue;
+            }
             build_row(
-                &grid[Line(row - display_offset as i32)],
+                &grid[grid_row],
                 term.colors(),
                 theme,
                 background,
-                &mut row_styles,
-                &mut adjusted_text_colors,
-            )
-        })
-        .collect();
+                &mut scratch,
+            );
+            if previous.is_none() || *line != scratch.row {
+                mem::swap(line, &mut scratch.row);
+                changed.push(row);
+            }
+        }
+    }
     let cursor = cursor(term);
     let mode = *term.mode();
     let foreground = theme.color_at(term.colors(), NamedColor::Foreground as usize);
@@ -113,16 +192,6 @@ pub(crate) fn build<T>(
     let has_selection = range.is_some();
     let selection = range.and_then(|range| visible_selection(term, range));
 
-    let previous = sent.take().filter(|previous| {
-        (previous.cols, previous.rows, previous.display_offset) == (cols, rows, display_offset)
-    });
-    let changed: Vec<usize> = (0..lines.len())
-        .filter(|&row| {
-            previous
-                .as_ref()
-                .is_none_or(|previous| previous.lines[row] != lines[row])
-        })
-        .collect();
     let unchanged = previous.as_ref().is_some_and(|previous| {
         changed.is_empty()
             && previous.cursor == cursor
@@ -165,14 +234,18 @@ pub(crate) fn build<T>(
         let mut styles = Vec::new();
         let mut style_index: HashMap<Style, u16> = HashMap::new();
         let mut frame_lines = Vec::new();
+        let mut remap = Vec::new();
         for row in changed {
             let line = &lines[row];
-            let added = line
-                .styles
-                .iter()
-                .filter(|style| !style_index.contains_key(style))
-                .count();
-            if styles.len() + added > MAX_STYLES {
+            if styles.len() + line.styles.len() > MAX_STYLES
+                && styles.len()
+                    + line
+                        .styles
+                        .iter()
+                        .filter(|style| !style_index.contains_key(style))
+                        .count()
+                    > MAX_STYLES
+            {
                 frames.push(frame(
                     full && frames.is_empty(),
                     mem::take(&mut styles),
@@ -180,16 +253,13 @@ pub(crate) fn build<T>(
                 ));
                 style_index.clear();
             }
-            let remap: Vec<u16> = line
-                .styles
-                .iter()
-                .map(|style| {
-                    *style_index.entry(*style).or_insert_with(|| {
-                        styles.push(*style);
-                        (styles.len() - 1) as u16
-                    })
+            remap.clear();
+            remap.extend(line.styles.iter().map(|style| {
+                *style_index.entry(*style).or_insert_with(|| {
+                    styles.push(*style);
+                    (styles.len() - 1) as u16
                 })
-                .collect();
+            }));
             frame_lines.push(FrameLine {
                 row: row as u16,
                 wrap: line.wrap,
@@ -208,6 +278,7 @@ pub(crate) fn build<T>(
         frames.push(frame(full && frames.is_empty(), styles, frame_lines));
     }
     *sent = Some(Sent {
+        revision: damage.revision,
         cols,
         rows,
         display_offset,
@@ -223,6 +294,7 @@ pub(crate) fn build<T>(
         selection,
         has_selection,
         lines,
+        scratch,
     });
     frames
 }
@@ -272,24 +344,29 @@ fn build_row(
     colors: &Colors,
     theme: &Theme,
     default_background: u32,
-    row_styles: &mut HashMap<Style, u16>,
-    adjusted_text_colors: &mut HashMap<(u32, u32), u32>,
-) -> Row {
+    scratch: &mut RowScratch,
+) {
+    let RowScratch {
+        row: line,
+        styles: row_styles,
+        adjusted_text_colors,
+    } = scratch;
     row_styles.clear();
     let cells = &row[..];
-    let mut line = Row {
-        wrap: match cells.last().map(|cell| cell.flags) {
-            Some(flags) if flags.contains(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER) => {
-                LineWrap::BeforeWideChar
-            }
-            Some(flags) if flags.contains(Flags::WRAPLINE) => LineWrap::AtLastCell,
-            _ => LineWrap::None,
-        },
-        cells: Vec::with_capacity(cells.len()),
-        styles: Vec::new(),
-        zerowidth: Vec::new(),
-        links: Vec::new(),
+    line.wrap = match cells.last().map(|cell| cell.flags) {
+        Some(flags) if flags.contains(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER) => {
+            LineWrap::BeforeWideChar
+        }
+        Some(flags) if flags.contains(Flags::WRAPLINE) => LineWrap::AtLastCell,
+        _ => LineWrap::None,
     };
+    line.cells.clear();
+    line.cells.reserve(cells.len());
+    line.styles.clear();
+    line.zerowidth.clear();
+    line.links.clear();
+    let mut previous_style = None;
+    let mut penultimate_style = None;
     let mut previous_link = None;
     for (column, cell) in cells.iter().enumerate() {
         let column = column as u16;
@@ -304,19 +381,33 @@ fn build_row(
         } else {
             (cell.c, 0)
         };
-        let style = style(
-            cell,
-            colors,
-            width,
-            theme,
-            default_background,
-            adjusted_text_colors,
-        );
-        let style = *row_styles.entry(style).or_insert_with(|| {
-            line.styles.push(style);
-            (line.styles.len() - 1) as u16
-        });
-        line.cells.push(Cell { ch, style });
+        let underline_color = cell.underline_color();
+        let style_key = (cell.fg, cell.bg, cell.flags, underline_color);
+        let index = match (previous_style, penultimate_style) {
+            (Some((previous, index)), _) if previous == style_key => index,
+            (_, Some((previous, index))) if previous == style_key => {
+                mem::swap(&mut previous_style, &mut penultimate_style);
+                index
+            }
+            _ => {
+                let style = style(
+                    cell,
+                    colors,
+                    width,
+                    theme,
+                    default_background,
+                    adjusted_text_colors,
+                    underline_color,
+                );
+                let index = *row_styles.entry(style).or_insert_with(|| {
+                    line.styles.push(style);
+                    (line.styles.len() - 1) as u16
+                });
+                penultimate_style = previous_style.replace((style_key, index));
+                index
+            }
+        };
+        line.cells.push(Cell { ch, style: index });
         if let Some(chars) = cell.zerowidth()
             && !chars.is_empty()
         {
@@ -337,7 +428,6 @@ fn build_row(
         }
         previous_link = link;
     }
-    line
 }
 
 fn style(
@@ -347,6 +437,7 @@ fn style(
     theme: &Theme,
     default_background: u32,
     adjusted_text_colors: &mut HashMap<(u32, u32), u32>,
+    underline_color: Option<Color>,
 ) -> Style {
     let (text_color, bg) = if cell.flags.contains(Flags::INVERSE) {
         (cell.bg, Some(theme.resolve(cell.fg, colors)))
@@ -382,9 +473,7 @@ fn style(
         fg,
         bg,
         flags,
-        underline_color: cell
-            .underline_color()
-            .map(|color| theme.resolve(color, colors)),
+        underline_color: underline_color.map(|color| theme.resolve(color, colors)),
     }
 }
 
@@ -523,7 +612,10 @@ mod tests {
         sent: &mut Option<Sent>,
         theme: &Theme,
     ) -> Vec<Frame> {
-        super::build(term, id, sent, theme, 10_000, 0, None)
+        let mut damage = Damage::default();
+        damage.revision = sent.as_ref().map_or(0, |previous| previous.revision + 1);
+        damage.full = damage.revision;
+        super::build(term, id, sent, theme, 10_000, (0, None), &damage)
     }
 
     fn build<T>(term: &Term<T>, id: &SessionId, sent: &mut Option<Sent>) -> Vec<Frame> {
@@ -1129,6 +1221,32 @@ mod tests {
     }
 
     #[test]
+    fn a_palette_change_updates_existing_runs_with_distinct_underline_colors() {
+        let mut term = terminal(12, 2);
+        let mut sent = None;
+        feed(
+            &mut term,
+            b"\x1b[31;4;58;2;1;2;3mAA\x1b[58;2;4;5;6mBB\x1b[0m",
+        );
+        build(&term, &id(), &mut sent);
+        feed(&mut term, b"\x1b]4;1;rgb:11/22/33\x1b\\");
+        let frames = build(&term, &id(), &mut sent);
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert!(!frame.full);
+        assert_eq!(frame.lines.len(), 1);
+        for (column, underline_color) in [0x010203, 0x010203, 0x040506, 0x040506]
+            .into_iter()
+            .enumerate()
+        {
+            let style = style_of(frame, 0, column);
+            assert_eq!(style.fg, 0x112233);
+            assert_eq!(style.underline_color, Some(underline_color));
+        }
+        assert!(build(&term, &id(), &mut sent).is_empty());
+    }
+
+    #[test]
     fn dim_and_bright_foregrounds_follow_the_active_appearance() {
         let mut term = terminal(8, 2);
         feed(&mut term, b"\x1b[2;38;2;18;52;86mD\x1b[0;1mB\x1b[0m");
@@ -1198,7 +1316,8 @@ mod tests {
     #[test]
     fn link_heavy_screen_fits_the_wire_limit_on_every_attachment() {
         use fief_core::protocol::{
-            HostMessage, MAX_MESSAGE_BYTES, read_host_message, write_frame, write_message,
+            HostMessage, MAX_MESSAGE_BYTES, append_host_message, read_host_message, write_frame,
+            write_message,
         };
         use std::io::Write as _;
 
@@ -1213,9 +1332,12 @@ mod tests {
         for _ in 0..2 {
             let frames = build(&term, &id(), &mut None);
             let mut wire = Vec::new();
+            let mut original_wire = Vec::new();
             for frame in frames {
-                write_frame(&mut wire, frame).unwrap();
+                write_frame(&mut original_wire, frame.clone()).unwrap();
+                append_host_message(&mut wire, &HostMessage::Frame(frame)).unwrap();
             }
+            assert!(wire == original_wire);
             let mut records = wire.as_slice();
             let mut count = 0;
             while !records.is_empty() {
@@ -1227,7 +1349,9 @@ mod tests {
             }
             assert!(count > 1);
             let next = HostMessage::Bell { session: id() };
-            write_message(&mut wire, &next).unwrap();
+            write_message(&mut original_wire, &next).unwrap();
+            append_host_message(&mut wire, &next).unwrap();
+            assert!(wire == original_wire);
             let mut reader = wire.as_slice();
             let HostMessage::Frame(frame) = read_host_message(&mut reader).unwrap() else {
                 panic!("expected a frame");

@@ -93,7 +93,7 @@ impl Session {
                 "Restored from the last session: {}",
                 resume.line
             ));
-            emulator.process(notice.as_bytes(), None, &mut Output::default(), |_| {});
+            emulator.process(notice.as_bytes(), || None, &mut Output::default(), |_| {});
         }
         let restoring = resume
             .clone()
@@ -118,8 +118,10 @@ impl Session {
             pid,
             shell_name,
             emulator: Mutex::new(emulator),
+            interaction_revision: Default::default(),
             info: Mutex::new(info),
             conversation: Mutex::default(),
+            transcript: Mutex::default(),
             master: Mutex::new(Some(master.clone())),
             input: Mutex::new(Some(input)),
             #[cfg(target_os = "macos")]

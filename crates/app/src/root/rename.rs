@@ -91,7 +91,7 @@ impl Root {
                 .workspace
                 .rename_tab(edit.tab, edit.field.read(cx).text())
         {
-            self.save_later();
+            self.save_later(cx);
         }
         if edit.field.focus_handle(cx).is_focused(window) {
             if let Some(pane) = self.workspace.focused() {

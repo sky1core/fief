@@ -2,7 +2,7 @@ use super::{
     appearance::theme,
     geometry::{model_point, model_rect},
     icons::{Icon, icon},
-    root::{Root, SessionTooltipTarget},
+    root::{Root, RootRegion, SessionTooltipTarget},
     widgets::{
         IconButtonStyle, SessionLabelSizing, action_button, badge_mark, button_box, home_dir,
         icon_button, session_labels, status_color,
@@ -15,7 +15,7 @@ use crate::preferences::start_folder;
 use crate::theme::hsla;
 use fief_core::{protocol::ExitInfo, theme::Theme};
 use fief_model::{
-    labels::{badge, tab_label, tilde_path},
+    labels::{Badge, badge, tab_label, tilde_path},
     menu::ContextMenuTarget,
     workspace::{
         ICON_BUTTON_SIZE, PANE_CONTROL_COUNT, TAB_BAR_GAP, TAB_BAR_PADDING, TAB_MIN_WIDTH,
@@ -30,11 +30,14 @@ use fief_model::{
     },
 };
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, ExternalPaths, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
 };
+
+use crate::{text_field::TextField, working_spinner::SpinnerClock};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 const TAB_DROP_BORDER: f32 = 2.0;
 const TAB_FADE_WIDTH: f32 = 14.0;
@@ -119,69 +122,47 @@ fn tab_bar_drop_target(
         }))
 }
 
-impl Root {
-    fn render_floating_controls(
-        &self,
-        id: PaneId,
-        maximized: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let theme = theme(cx);
-        let (zoom_icon, zoom_label) = if maximized {
-            (Icon::Restore, "Restore Floating Pane")
-        } else {
-            (Icon::Maximize, "Maximize Floating Pane")
-        };
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .child(icon_button(
-                theme,
-                "floating-zoom".into(),
-                zoom_icon,
-                IconButtonStyle::Chrome,
-                Some(zoom_label),
-                cx.listener(move |root, _: &ClickEvent, window, cx| {
-                    root.toggle_zoom(id, window, cx)
-                }),
-            ))
-            .child(icon_button(
-                theme,
-                "floating-hide".into(),
-                Icon::Minus,
-                IconButtonStyle::Chrome,
-                (!self.context_menu_open()).then_some("Hide Floating Pane  ⌥⌘A"),
-                cx.listener(move |root, _: &ClickEvent, window, cx| {
-                    root.hide_floating_pane(id, window, cx)
-                }),
-            ))
+#[derive(PartialEq, Eq)]
+struct TabContent {
+    pane: PaneId,
+    tab: TabId,
+    active: bool,
+    focused: bool,
+    label: String,
+    program: Option<String>,
+    status: Option<Badge>,
+    field: Option<Entity<TextField>>,
+    tooltips_shown: bool,
+}
+
+impl TabContent {
+    fn new(root: &Root, pane: &Pane, tab: &Tab, cx: &App) -> Self {
+        let info = root.session_info(&tab.session);
+        let cwd = tab.restore.as_ref().map(|restore| restore.cwd.as_path());
+        Self {
+            pane: pane.id(),
+            tab: tab.id(),
+            active: pane.active_id() == tab.id(),
+            focused: root.pane_is_focused(pane.id()),
+            label: tab_label(cwd, tab.name.as_deref(), home_dir(cx)),
+            program: info.and_then(|info| info.process.clone()),
+            status: info.map(badge),
+            field: root.tab_name_editor(tab.id()).cloned(),
+            tooltips_shown: !root.context_menu_open(),
+        }
     }
 
-    fn render_tab(
-        &self,
-        pane: &Pane,
-        tab: &Tab,
-        min_width: Pixels,
-        compact: bool,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    fn element(&self, compact: bool, cx: &Context<Root>) -> impl IntoElement {
         let theme = theme(cx);
-        let id = pane.id();
-        let tab_id = tab.id();
-        let active = pane.active_id() == tab_id;
-        let focused = self.pane_is_focused(id);
-        let info = self.session_info(&tab.session);
-        let cwd = tab.restore.as_ref().map(|restore| restore.cwd.as_path());
-        let label = tab_label(cwd, tab.name.as_deref(), home_dir(cx));
-        let program = info.and_then(|info| info.process.as_ref());
-        let status = info.map(badge);
-        let field = self.tab_name_editor(tab_id);
-        let editing = field.is_some();
-        let tooltips_shown = !self.context_menu_open();
+        let id = self.pane;
+        let tab_id = self.tab;
+        let active = self.active;
+        let focused = self.focused;
+        let editing = self.field.is_some();
+        let tooltips_shown = self.tooltips_shown;
         let group = SharedString::from(format!("tab-{}", tab_id.0));
-        let preview_label = label.clone();
-        let preview_program = program.cloned();
+        let preview_label = self.label.clone();
+        let preview_program = self.program.clone();
         let title_size = px(if compact { 11. } else { 13. });
         let tab = div()
             .id(group.clone())
@@ -191,7 +172,7 @@ impl Root {
             .h_full()
             .flex()
             .flex_1()
-            .min_w(min_width)
+            .w_full()
             .max_w(px(TAB_MAX_WIDTH))
             .items_center()
             .gap_1()
@@ -232,10 +213,13 @@ impl Root {
                 }
             }))
             .when(tooltips_shown, |tab| {
-                tab.tooltip(Self::session_tooltip(SessionTooltipTarget::Tab(tab_id), cx))
+                tab.tooltip(Root::session_tooltip(SessionTooltipTarget::Tab(tab_id), cx))
             })
-            .children(status.and_then(|state| badge_mark(&state, px(if compact { 12. } else { 14. }), theme)))
-            .child(match field {
+            .children(self.status.as_ref().and_then(|state| {
+                let size = px(if compact { 12. } else { 14. });
+                badge_mark(state, size, theme, RootRegion::TabBar(id))
+            }))
+            .child(match &self.field {
                 Some(field) => div()
                     .key_context("TabRename")
                     .flex_1()
@@ -243,7 +227,7 @@ impl Root {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(field.clone()),
                 None => session_labels(
-                    label, program.cloned(),
+                    self.label.clone(), self.program.clone(),
                     if active { theme.text_secondary } else { theme.text_muted },
                     title_size,
                     SessionLabelSizing::ProgramFirst,
@@ -270,6 +254,171 @@ impl Root {
                     line.bottom_0().bg(hsla(theme.border))
                 }));
         tab_bar_drop_target(TabBarDrop::Before(tab_id), tab, cx)
+    }
+}
+
+struct TabButton {
+    root: WeakEntity<Root>,
+    content: TabContent,
+    compact: Rc<Cell<bool>>,
+}
+
+impl Render for TabButton {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        SpinnerClock::clear_view(cx.entity_id(), window, cx);
+        self.root.upgrade().map_or_else(
+            || div().into_any_element(),
+            |root| {
+                root.update(cx, |_, cx| {
+                    self.content
+                        .element(self.compact.get(), cx)
+                        .into_any_element()
+                })
+            },
+        )
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct TabButtons {
+    views: Rc<Vec<Entity<TabButton>>>,
+    compact: Rc<Cell<bool>>,
+    visible_spinner: Rc<Cell<bool>>,
+    theme: Option<&'static Theme>,
+}
+
+impl TabButtons {
+    pub(crate) fn animated(&self) -> bool {
+        self.visible_spinner.get()
+    }
+
+    pub(crate) fn sync(&mut self, root: &Entity<Root>, pane: PaneId, cx: &mut App) {
+        let contents = {
+            let root = root.read(cx);
+            let pane = root.pane(pane);
+            pane.tabs()
+                .iter()
+                .map(|tab| TabContent::new(root, pane, tab, cx))
+                .collect()
+        };
+        self.update(contents, root.downgrade(), cx);
+    }
+
+    pub(crate) fn initialize(&mut self, root: &Root, pane: PaneId, cx: &mut Context<Root>) {
+        if self.views.is_empty() {
+            let pane = root.pane(pane);
+            let contents = pane
+                .tabs()
+                .iter()
+                .map(|tab| TabContent::new(root, pane, tab, cx))
+                .collect();
+            self.update(contents, cx.weak_entity(), cx);
+        }
+    }
+
+    fn update(&mut self, contents: Vec<TabContent>, root: WeakEntity<Root>, cx: &mut App) {
+        let mut old: HashMap<_, _> = self
+            .views
+            .iter()
+            .map(|view| (view.read(cx).content.tab, view.clone()))
+            .collect();
+        let current_theme = theme(cx);
+        let theme_changed = !self
+            .theme
+            .is_some_and(|previous| std::ptr::eq(previous, current_theme));
+        self.theme = Some(current_theme);
+        self.views = Rc::new(
+            contents
+                .into_iter()
+                .map(|content| {
+                    if let Some(view) = old.remove(&content.tab) {
+                        if theme_changed || view.read(cx).content != content {
+                            view.update(cx, |view, cx| {
+                                view.content = content;
+                                cx.notify();
+                            });
+                        }
+                        view
+                    } else {
+                        cx.new(|_| TabButton {
+                            root: root.clone(),
+                            content,
+                            compact: self.compact.clone(),
+                        })
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    fn elements<'a>(
+        &'a self,
+        width: Pixels,
+        compact: bool,
+        window: &Window,
+        cx: &'a App,
+    ) -> impl Iterator<Item = AnyElement> + 'a {
+        let compact_changed = self.compact.replace(compact) != compact;
+        let mut layout = div()
+            .h_full()
+            .flex_1()
+            .min_w(width)
+            .max_w(px(TAB_MAX_WIDTH));
+        let style = layout.style().clone();
+        let cached_view = SpinnerClock::cache_views(window, cx);
+        self.views.iter().map(move |view| {
+            if compact_changed {
+                div()
+                    .h_full()
+                    .flex_1()
+                    .min_w(width)
+                    .max_w(px(TAB_MAX_WIDTH))
+                    .child(view.clone())
+                    .into_any_element()
+            } else {
+                cached_view(view.clone(), style.clone())
+            }
+        })
+    }
+}
+
+impl Root {
+    fn render_floating_controls(
+        &self,
+        id: PaneId,
+        maximized: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = theme(cx);
+        let (zoom_icon, zoom_label) = if maximized {
+            (Icon::Restore, "Restore Floating Pane")
+        } else {
+            (Icon::Maximize, "Maximize Floating Pane")
+        };
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(icon_button(
+                theme,
+                "floating-zoom".into(),
+                zoom_icon,
+                IconButtonStyle::Chrome,
+                Some(zoom_label),
+                cx.listener(move |root, _: &ClickEvent, window, cx| {
+                    root.toggle_zoom(id, window, cx)
+                }),
+            ))
+            .child(icon_button(
+                theme,
+                "floating-hide".into(),
+                Icon::Minus,
+                IconButtonStyle::Chrome,
+                (!self.context_menu_open()).then_some("Hide Floating Pane  ⌥⌘A"),
+                cx.listener(move |root, _: &ClickEvent, window, cx| {
+                    root.hide_floating_pane(id, window, cx)
+                }),
+            ))
     }
 
     fn tab_overflow_indicators(
@@ -337,7 +486,12 @@ impl Root {
             })
     }
 
-    fn render_tab_bar(&self, pane: &Pane, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_tab_bar(
+        &self,
+        pane: &Pane,
+        buttons: TabButtons,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = theme(cx);
         let id = pane.id();
         let floating = self
@@ -416,6 +570,7 @@ impl Root {
                         let offset = viewport.reveal(start.into(), (start + tab_width).into());
                         tab_scroll.set_offset(point(px(-offset), px(0.)));
                     }
+                    let tabs = buttons.elements(tab_width, layout.compact, window, cx);
                     div()
                         .w(bounds.size.width)
                         .h(bounds.size.height)
@@ -430,9 +585,7 @@ impl Root {
                                 .flex_shrink_0()
                                 .overflow_x_scroll()
                                 .track_scroll(&tab_scroll)
-                                .children(pane.tabs().iter().map(|tab| {
-                                    root.render_tab(pane, tab, tab_width, layout.compact, cx)
-                                })),
+                                .children(tabs),
                         )
                         .when(layout.overflowing, |row| {
                             row.child(
@@ -461,7 +614,16 @@ impl Root {
                         }))
                         .into_any_element()
                 });
+                SpinnerClock::retain_views(window, cx, |region, view| {
+                    region != RootRegion::TabBar(id)
+                        || buttons.views.iter().any(|tab| tab.entity_id() == view)
+                });
                 row.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                buttons.visible_spinner.set(SpinnerClock::has_region(
+                    RootRegion::TabBar(id),
+                    window,
+                    cx,
+                ));
                 let indicators = layout.overflowing.then(|| {
                     let mut indicators = root
                         .read(cx)
@@ -485,6 +647,7 @@ impl Root {
         div()
             .id(("tab-bar", id.0))
             .debug_selector(|| format!("tab-bar-{}", id.0))
+            .w_full()
             .h(px(TAB_BAR_HEIGHT))
             .flex_shrink_0()
             .flex()
@@ -688,7 +851,7 @@ impl Root {
                     }))
                     .overflow_hidden()
             })
-            .child(self.render_tab_bar(pane, cx))
+            .child(self.pane_tab_bar(id, cx))
             .child(
                 div()
                     .relative()
@@ -714,7 +877,11 @@ impl Root {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .child(self.pane_terminal(id).clone())
+                            .child(
+                                self.pane_terminal(id)
+                                    .clone()
+                                    .cached(div().size_full().style().clone()),
+                            )
                             .when_some(placeholder, |body, placeholder| {
                                 body.child(
                                     placeholder

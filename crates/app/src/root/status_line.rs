@@ -5,7 +5,10 @@ use crate::{
     icons::{Icon, icon},
     widgets::{IconButtonStyle, home_dir, icon_button, tooltip, tooltip_body, truncated_label},
 };
-use fief_core::theme::Theme;
+use fief_core::{
+    protocol::{AgentStatus, GitHead},
+    theme::Theme,
+};
 use fief_model::{
     labels::{
         context_label, git_head_label, last_response_elapsed_label, last_response_tooltip,
@@ -14,12 +17,16 @@ use fief_model::{
     workspace::ICON_BUTTON_SIZE,
 };
 use gpui::{
-    AppContext, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels,
-    Render, StatefulInteractiveElement, Styled, Task, TextStyle, WeakEntity, Window, div,
+    App, AppContext, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Render, StatefulInteractiveElement, Styled, Task, TextStyle, WeakEntity, Window, div,
     prelude::FluentBuilder, px,
 };
-use std::time::{Duration, SystemTime};
+use std::{
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 
+pub(super) const STATUS_LINE_HEIGHT: f32 = 28.;
 const STATUS_FONT_FAMILY: &str = ".SystemUIFont";
 const STATUS_FONT_SIZE: Pixels = px(12.);
 const STATUS_ICON_SIZE: Pixels = px(14.);
@@ -30,6 +37,7 @@ const LAST_RESPONSE_REFRESH: Duration = Duration::from_secs(60);
 pub(super) struct LastResponse {
     unix_ms: i64,
     elapsed: String,
+    elapsed_width: Option<Pixels>,
     tooltip: Option<String>,
     refresh_timer: Option<Task<()>>,
 }
@@ -37,9 +45,43 @@ pub(super) struct LastResponse {
 impl LastResponse {
     fn refresh(&mut self) {
         let now = SystemTime::now();
-        self.elapsed = last_response_elapsed_label(self.unix_ms, now);
+        let elapsed = last_response_elapsed_label(self.unix_ms, now);
+        if self.elapsed != elapsed {
+            self.elapsed = elapsed;
+            self.elapsed_width = None;
+        }
         self.tooltip = last_response_tooltip(self.unix_ms, now);
     }
+}
+
+struct MeasuredLabel {
+    text: String,
+    width: Pixels,
+}
+
+impl MeasuredLabel {
+    fn new(text: String, window: &Window) -> Self {
+        let width = status_text_width(window, &text);
+        Self { text, width }
+    }
+
+    fn sync(label: &mut Option<Self>, text: Option<&str>, window: &Window) {
+        if label.as_ref().map(|label| label.text.as_str()) != text {
+            *label = text.map(|text| Self::new(text.to_owned(), window));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StatusLabels {
+    cwd: Option<(PathBuf, String)>,
+    branch: Option<(GitHead, String)>,
+    model: Option<MeasuredLabel>,
+    effort: Option<MeasuredLabel>,
+    context_input: Option<(u64, Option<u64>)>,
+    context: Option<MeasuredLabel>,
+    floating: Option<(usize, MeasuredLabel)>,
+    disk: Option<MeasuredLabel>,
 }
 
 struct LastResponseTooltip(WeakEntity<Root>);
@@ -57,17 +99,31 @@ impl Render for LastResponseTooltip {
 impl Root {
     pub(super) fn render_status_line(
         &mut self,
-        quitting: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = theme(cx);
-        let tooltips = !self.context_menu_open() && !quitting;
+        let tooltips =
+            !self.context_menu_open() && self.quit_state() == fief_model::quit::QuitState::Idle;
         let sidebar_visible = self.sidebar_visible();
         let floating = self.floating_pane();
         let floating_visible = floating.is_some_and(|pane| pane.is_visible());
-        let floating_count = floating.map(|pane| pane.pane().tabs().len().to_string());
+        let floating_count = floating.map(|pane| pane.pane().tabs().len());
+        let mut labels = std::mem::take(&mut self.status_labels);
+        if labels.floating.as_ref().map(|(count, _)| *count) != floating_count {
+            labels.floating =
+                floating_count.map(|count| (count, MeasuredLabel::new(count.to_string(), window)));
+        }
         let session = self.focused_live_session();
+        let cwd = session.and_then(|session| session.cwd.as_ref());
+        let git = session.and_then(|session| session.git.as_ref());
+        let head = git.map(|git| &git.head);
+        if labels.cwd.as_ref().map(|(path, _)| path) != cwd {
+            labels.cwd = cwd.map(|path| (path.clone(), tilde_path(path, home_dir(cx))));
+        }
+        if labels.branch.as_ref().map(|(head, _)| head) != head {
+            labels.branch = head.map(|head| (head.clone(), git_head_label(head)));
+        }
         let gap = window.rem_size() * 0.75;
         let padding = window.rem_size() * 0.25;
         let icon_and_gap = STATUS_ICON_SIZE + STATUS_ICON_GAP;
@@ -86,71 +142,69 @@ impl Root {
             .overflow_hidden()
             .items_center()
             .gap(gap);
-        if let Some(session) = session {
-            if let Some(git) = &session.git {
-                let minimum = px(40.) + icon_and_gap;
-                location = location
-                    .child(location_item(Icon::FolderGit, git.repo.clone(), minimum))
-                    .child(location_item(
-                        Icon::GitBranch,
-                        git_head_label(&git.head),
-                        minimum,
-                    ))
-                    .when_some(git.worktree.clone(), |group, worktree| {
-                        group.child(location_item(Icon::FolderTree, worktree, minimum))
-                    });
-            }
-            if let Some(cwd) = &session.cwd {
-                let minimum = px(60.) + icon_and_gap;
-                location = location.child(
-                    location_item(Icon::Folder, tilde_path(cwd, home_dir(cx)), minimum)
-                        .flex_basis(minimum)
-                        .flex_grow(1.)
-                        .flex_shrink_0(),
-                );
-            }
+        if let Some(git) = git {
+            let minimum = px(40.) + icon_and_gap;
+            location = location
+                .child(location_item(Icon::FolderGit, git.repo.clone(), minimum))
+                .when_some(labels.branch.as_ref(), |group, (_, branch)| {
+                    group.child(location_item(Icon::GitBranch, branch.clone(), minimum))
+                })
+                .when_some(git.worktree.clone(), |group, worktree| {
+                    group.child(location_item(Icon::FolderTree, worktree, minimum))
+                });
+        }
+        if let Some((_, cwd)) = &labels.cwd {
+            let minimum = px(60.) + icon_and_gap;
+            location = location.child(
+                location_item(Icon::Folder, cwd.clone(), minimum)
+                    .flex_basis(minimum)
+                    .flex_grow(1.)
+                    .flex_shrink_0(),
+            );
         }
         let agent = session.and_then(|info| info.agent.as_ref());
         let has_agent = agent.is_some();
-        let model = agent.and_then(|agent| agent.model.clone());
-        let effort = agent.and_then(|agent| agent.effort.clone());
-        let context = agent.and_then(|agent| {
-            agent
-                .context_tokens
-                .map(|tokens| context_label(tokens, agent.context_window))
-        });
         let last_response_unix_ms = agent.and_then(|agent| agent.last_response_unix_ms);
-        let measure_agent = || {
-            [
-                model
-                    .as_deref()
-                    .map(|text| status_text_width(window, &text.replace('\n', " ")) + icon_and_gap),
-                effort
-                    .as_deref()
-                    .map(|text| status_text_width(window, text)),
-                context
-                    .as_deref()
-                    .map(|text| status_text_width(window, text) + icon_and_gap),
-            ]
-            .into_iter()
-            .flatten()
-            .fold(px(0.), |width, item| width + gap + item)
-        };
-        let floating_width = || {
-            floating_count
-                .as_deref()
-                .map_or(px(ICON_BUTTON_SIZE), |count| {
-                    (FLOATING_BUTTON_PADDING * 2.
-                        + STATUS_ICON_SIZE
-                        + padding
-                        + status_text_width(window, count))
+        let model = agent.and_then(|a| a.model.as_deref());
+        if labels.model.as_ref().map(|label| label.text.as_str()) != model {
+            labels.model = model.map(|text| MeasuredLabel {
+                text: text.to_owned(),
+                width: status_text_width(window, &text.replace('\n', " ")),
+            });
+        }
+        MeasuredLabel::sync(
+            &mut labels.effort,
+            agent.and_then(|a| a.effort.as_deref()),
+            window,
+        );
+        let context_input =
+            agent.and_then(|a| a.context_tokens.map(|tokens| (tokens, a.context_window)));
+        if labels.context_input != context_input {
+            labels.context_input = context_input;
+            labels.context = context_input
+                .map(|(tokens, size)| MeasuredLabel::new(context_label(tokens, size), window));
+        }
+        let model = labels.model.as_ref();
+        let effort = labels.effort.as_ref();
+        let context = labels.context.as_ref();
+        let agent_width = [
+            model.map(|label| label.width + icon_and_gap),
+            effort.map(|label| label.width),
+            context.map(|label| label.width + icon_and_gap),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(px(0.), |width, item| width + gap + item);
+        let floating_width = labels
+            .floating
+            .as_ref()
+            .map_or(px(ICON_BUTTON_SIZE), |(_, label)| {
+                (FLOATING_BUTTON_PADDING * 2. + STATUS_ICON_SIZE + padding + label.width)
                     .max(px(ICON_BUTTON_SIZE))
-                })
-        };
-        let chrome_width = || padding * 2. + gap * 2. + px(ICON_BUTTON_SIZE) + floating_width();
+            });
+        let chrome_width = padding * 2. + gap * 2. + px(ICON_BUTTON_SIZE) + floating_width;
         let response = if let Some(unix_ms) = last_response_unix_ms {
-            let agent_width = measure_agent();
-            let available_width = window.viewport_size().width - chrome_width() - agent_width - gap;
+            let available_width = window.viewport_size().width - chrome_width - agent_width - gap;
             self.render_last_response(unix_ms, available_width, icon_and_gap, tooltips, window, cx)
                 .map(|(item, width)| (item, agent_width + gap + width))
         } else {
@@ -161,25 +215,30 @@ impl Root {
         let disk_space = self.disk_space_label();
         #[cfg(not(target_os = "macos"))]
         let disk_space = None::<&fief_model::labels::DiskSpaceLabel>;
+        MeasuredLabel::sync(
+            &mut labels.disk,
+            disk_space.map(|space| space.text.as_str()),
+            window,
+        );
         let disk_space = disk_space
-            .filter(|space| {
+            .zip(labels.disk.as_ref())
+            .filter(|(_, label)| {
                 let agent_width = if has_agent {
                     response
                         .as_ref()
-                        .map_or_else(measure_agent, |(_, width)| *width)
+                        .map_or(agent_width, |(_, width)| *width)
                         .max(gap)
                 } else {
                     px(0.)
                 };
-                let required = chrome_width()
+                let required = chrome_width
                     + gap
                     + location_minimum
                     + agent_width
-                    + (status_text_width(window, &space.text) + padding * 2.)
-                        .max(px(ICON_BUTTON_SIZE));
+                    + (label.width + padding * 2.).max(px(ICON_BUTTON_SIZE));
                 required <= window.viewport_size().width
             })
-            .map(|space| {
+            .map(|(space, _)| {
                 div()
                     .id("status-disk-space")
                     .debug_selector(|| "status-disk-space".into())
@@ -209,9 +268,10 @@ impl Root {
                 .items_center()
                 .gap(gap)
                 .when_some(model, |group, model| {
-                    group.child(status_item(Icon::Bot, model, theme).flex_shrink_0())
+                    group.child(status_item(Icon::Bot, model.text.clone(), theme).flex_shrink_0())
                 })
                 .when_some(effort, |group, effort| {
+                    let effort = effort.text.clone();
                     group.child(
                         div()
                             .debug_selector(|| format!("label-{effort}"))
@@ -219,13 +279,21 @@ impl Root {
                     )
                 })
                 .when_some(context, |group, context| {
-                    group.child(status_item(Icon::Gauge, context, theme).flex_shrink_0())
+                    group.child(
+                        status_item(Icon::Gauge, context.text.clone(), theme).flex_shrink_0(),
+                    )
                 })
                 .children(response.map(|(item, _)| item))
         });
+        let floating_count = labels
+            .floating
+            .as_ref()
+            .map(|(_, label)| label.text.clone());
+        self.status_labels = labels;
         div()
             .debug_selector(|| "status-line".into())
-            .h(px(28.))
+            .w_full()
+            .h(px(STATUS_LINE_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -300,6 +368,7 @@ impl Root {
         let response = self.last_response.get_or_insert_with(|| LastResponse {
             unix_ms,
             elapsed: String::new(),
+            elapsed_width: None,
             tooltip: None,
             refresh_timer: None,
         });
@@ -315,7 +384,7 @@ impl Root {
                         .update(cx, |root, cx| {
                             if let Some(response) = root.last_response.as_mut() {
                                 response.refresh();
-                                cx.notify();
+                                App::notify(cx, root.status_line.entity_id());
                             }
                         })
                         .is_err()
@@ -325,7 +394,10 @@ impl Root {
                 }
             }));
         }
-        let width = status_text_width(window, &response.elapsed) + icon_and_gap;
+        let width = *response
+            .elapsed_width
+            .get_or_insert_with(|| status_text_width(window, &response.elapsed))
+            + icon_and_gap;
         if width > available_width {
             return None;
         }
@@ -338,6 +410,29 @@ impl Root {
                 item.tooltip(move |_, cx| cx.new(|_| LastResponseTooltip(root.clone())).into())
             });
         Some((item, width))
+    }
+}
+
+fn agent_context_label(agent: &AgentStatus) -> Option<String> {
+    agent
+        .context_tokens
+        .map(|tokens| context_label(tokens, agent.context_window))
+}
+
+pub(super) fn agent_display_changed(
+    previous: Option<&AgentStatus>,
+    current: Option<&AgentStatus>,
+) -> bool {
+    match (previous, current) {
+        (Some(previous), Some(current)) => {
+            previous.model != current.model
+                || previous.effort != current.effort
+                || previous.last_response_unix_ms != current.last_response_unix_ms
+                || ((previous.context_tokens, previous.context_window)
+                    != (current.context_tokens, current.context_window)
+                    && agent_context_label(previous) != agent_context_label(current))
+        }
+        _ => previous != current,
     }
 }
 

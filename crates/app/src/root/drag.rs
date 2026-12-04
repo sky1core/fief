@@ -56,7 +56,7 @@ impl Root {
                 })
             })
         {
-            self.save_later();
+            self.save_later(cx);
             cx.notify();
         }
     }
@@ -130,7 +130,9 @@ impl Root {
         let floating = self.dragging.floating_drag.take().is_some();
         let divider = self.dragging.drag.take().is_some();
         if floating || divider {
-            self.save_later();
+            self.save_later(cx);
+        }
+        if divider {
             cx.notify();
         }
     }

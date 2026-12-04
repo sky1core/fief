@@ -48,6 +48,12 @@ pub(super) enum Report {
     Set(Record),
 }
 
+impl Report {
+    pub(super) fn needs_foreground_group(&self) -> bool {
+        matches!(self, Self::Set(record) if is_active(record))
+    }
+}
+
 pub(super) fn parse_report(body: &[u8]) -> Option<Report> {
     let mut fields: Vec<(&[u8], &str)> = Vec::new();
     for pair in body.split(|&byte| byte == b':') {
@@ -165,19 +171,26 @@ pub(super) struct Statuses {
 }
 
 impl Statuses {
-    pub(super) fn apply(&mut self, report: Report, group: Option<i32>) {
+    pub(super) fn apply(&mut self, report: Report, group: Option<i32>) -> bool {
         match report {
-            Report::Clear { id } => self.records.retain(|record| !record.id.starts_with(&id)),
+            Report::Clear { id } => {
+                let before = self.records.len();
+                self.records.retain(|record| !record.id.starts_with(&id));
+                self.records.len() != before
+            }
             Report::Set(mut record) => {
-                if record.state == ProgramState::Blocked {
-                    self.attention = None;
-                }
+                let cleared_attention =
+                    record.state == ProgramState::Blocked && self.attention.take().is_some();
                 record.group = group;
+                if self.records.last() == Some(&record) {
+                    return cleared_attention;
+                }
                 self.records.retain(|existing| existing.id != record.id);
                 self.records.push(record);
                 if self.records.len() > MAX_RECORDS {
                     self.records.remove(0);
                 }
+                true
             }
         }
     }
@@ -226,6 +239,12 @@ impl Statuses {
 
     pub(super) fn has_active(&self) -> bool {
         self.records.iter().any(is_active)
+    }
+
+    pub(super) fn has_active_group(&self) -> bool {
+        self.records
+            .iter()
+            .any(|record| is_active(record) && record.group.is_some())
     }
 
     pub(super) fn drop_active(&mut self) {
@@ -322,7 +341,7 @@ mod tests {
         let mut result = Vec::new();
         for (chunk_index, chunk) in chunks.iter().enumerate() {
             let mut found = Vec::new();
-            scanner.scan(chunk, &mut found);
+            scanner.scan(chunk, &mut found, &mut Vec::new());
             result.extend(
                 found
                     .into_iter()

@@ -91,7 +91,6 @@ pub(super) fn publish_report(report: TrashReport, cx: &mut App) {
     let state = cx.global_mut::<TrashCleanup>();
     if state.report != report {
         state.report = report;
-        cx.refresh_windows();
     }
 }
 
@@ -172,7 +171,6 @@ fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
                     && !report.deletion_errors.is_empty()
                 {
                     state.report.deletion_errors = report.deletion_errors;
-                    cx.refresh_windows();
                 }
                 (!requested && !cancelled).then_some(deadline)
             } else {

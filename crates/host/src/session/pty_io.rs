@@ -1,8 +1,7 @@
 use super::{
     FOREGROUND_POLL_INTERVAL, Session, SessionEvent, SessionEventHandler,
     metadata::StartupShell,
-    restore::{STARTUP_RESTORE_TARGET_TIMEOUT, TYPEAHEAD_POLL, Typeahead},
-    terminal::Emulator,
+    restore::{StartupRestore, TYPEAHEAD_POLL, Typeahead},
 };
 use crate::{
     lock,
@@ -15,14 +14,36 @@ use std::time::SystemTime;
 use std::{
     fs::File,
     io::{self, Read, Write},
+    ops::ControlFlow,
     os::{fd::OwnedFd, unix::net::UnixStream},
     sync::{Arc, mpsc},
+    thread,
     time::{Duration, Instant},
 };
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
+const FINAL_PROBE_RETRY: Duration = Duration::from_millis(10);
 const PROBE_AFTER_OUTPUT: Duration = Duration::from_millis(100);
 const MAX_PENDING_GENERATED_BYTES: usize = 4 * 1024 * 1024;
+
+fn retry_final_probe<T>(
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(Duration),
+    mut sample: impl FnMut() -> ControlFlow<Option<T>>,
+) -> Option<T> {
+    while now() < deadline {
+        if let ControlFlow::Break(result) = sample() {
+            return result;
+        }
+        let delay = FINAL_PROBE_RETRY.min(deadline.saturating_duration_since(now()));
+        if delay.is_zero() {
+            break;
+        }
+        wait(delay);
+    }
+    None
+}
 
 pub(super) enum PtyInput {
     Client(Vec<u8>),
@@ -85,17 +106,12 @@ struct PtyOutputRead {
 impl Session {
     pub(crate) fn input(&self, bytes: Vec<u8>) {
         self.record_input_for_restore(&bytes);
-        let scrolled = {
-            let mut emulator = lock(&self.emulator);
-            let scrolled = emulator.scroll_to_bottom();
-            if !bytes.is_empty() {
-                self.queue_pty(PtyInput::Client(bytes));
-            }
-            scrolled
-        };
-        if scrolled {
-            self.mark_dirty();
+        let mut emulator = lock(&self.emulator);
+        let scrolled = emulator.scroll_to_bottom();
+        if !bytes.is_empty() {
+            self.queue_pty(PtyInput::Client(bytes));
         }
+        self.mark_interactive(scrolled);
     }
 
     pub(super) fn write_pty(&self, bytes: Vec<u8>) {
@@ -170,12 +186,16 @@ impl Session {
         };
         let mut command_reports = false;
         if read != 0 {
-            let foreground = pty::foreground_group(master);
             self.emulate(events, master, |emulator, out| {
-                emulator.process(&buffer[..read], foreground, out, |report| {
-                    command_reports |= !matches!(report, CommandReport::WorkingDirectory(_));
-                    *typeahead_pending |= self.record_shell_report_for_restore(report);
-                })
+                emulator.process(
+                    &buffer[..read],
+                    || pty::foreground_group(master),
+                    out,
+                    |report| {
+                        command_reports |= !matches!(report, CommandReport::WorkingDirectory(_));
+                        *typeahead_pending |= self.record_shell_report_for_restore(report);
+                    },
+                )
             });
             events(SessionEvent::RequestMetadataRefresh);
         }
@@ -223,7 +243,7 @@ impl Session {
         let mut buffer = vec![0; READ_BUFFER_BYTES];
         let mut typeahead_pending = self.restore_needs_typeahead();
         let mut group = None;
-        while Instant::now() < deadline {
+        let probed = retry_final_probe(deadline, Instant::now, thread::sleep, || {
             let sampled = pty::foreground_group(&master);
             let mode = pty::input_mode(&master);
             let exec_pending = lock(&self.emulator).shell_exec_pending();
@@ -231,15 +251,15 @@ impl Session {
                 .drain_readable_output(events, &master, &mut buffer, &mut typeahead_pending)
                 .is_err()
             {
-                break;
+                return ControlFlow::Break(None);
             }
             if exec_pending {
-                if !lock(&self.emulator).shell_replaced(self.pid) {
+                if !self.handle_shell_replacement() {
                     self.cancel_restore_on_shell_exec(typeahead_pending);
                     typeahead_pending = false;
                 }
             } else if lock(&self.emulator).shell_exec_pending() {
-                continue;
+                return ControlFlow::Continue(());
             }
             let target = self.foreground_target(&master, sampled);
             group = target.running_group().filter(|&group| {
@@ -265,8 +285,12 @@ impl Session {
                 )
                 .is_some()
             {
-                return (group, self.info());
+                return ControlFlow::Break(Some(self.info()));
             }
+            ControlFlow::Continue(())
+        });
+        if let Some(info) = probed {
+            return (group, info);
         }
         let mut info = self.info();
         if let Some(cwd) = self
@@ -307,7 +331,7 @@ impl Session {
         let mut output_since_probe = false;
         let mut typeahead_pending = self.restore_needs_typeahead();
         let mut typeahead_due = typeahead_pending.then(Instant::now);
-        let mut startup_target_deadline = None;
+        let mut startup_target = None;
         loop {
             let Some(master) = lock(&self.master).clone() else {
                 return;
@@ -349,13 +373,13 @@ impl Session {
                     }
                 }
                 Ok(Ready::ShellExec) => {
-                    let startup_replaced = lock(&self.emulator).shell_replaced(self.pid);
+                    let startup_replaced = self.handle_shell_replacement();
                     exec_watch = None;
                     shell_hooks.take();
                     shell_replaced = true;
                     if startup_replaced {
                         let now = Instant::now();
-                        startup_target_deadline = Some(now + STARTUP_RESTORE_TARGET_TIMEOUT);
+                        startup_target = Some(StartupRestore::new(now));
                         typeahead_pending = self.prepare_startup_replacement_restore();
                         typeahead_due = typeahead_pending.then_some(now);
                     } else {
@@ -369,20 +393,19 @@ impl Session {
             }
             let now = Instant::now();
             if sync_due.is_some_and(|due| due <= now) {
-                self.emulate(events, &master, Emulator::stop_sync_if_due);
+                self.emulate(events, &master, |emulator, out| {
+                    emulator.stop_sync_if_due(out, now)
+                });
             }
             if typeahead_pending
                 && (typeahead_due.is_some_and(|due| due <= now)
-                    || (read_output
-                        && (startup_target_deadline.is_none() || typeahead_due.is_none())))
+                    || (read_output && (startup_target.is_none() || typeahead_due.is_none())))
             {
-                let result = self.type_restored_line(&master, startup_target_deadline, now);
+                let result = self.type_restored_line(&master, startup_target.as_mut(), now);
                 typeahead_due = (result == Typeahead::Waiting).then_some(now + TYPEAHEAD_POLL);
                 typeahead_pending = result != Typeahead::Ended;
             }
             if shell_replaced || probe_due.is_some_and(|due| due <= now) {
-                let group = pty::foreground_group(&master);
-                let mode = pty::input_mode(&master);
                 let mut drain = || {
                     let output = self.drain_readable_output(
                         events,
@@ -393,7 +416,7 @@ impl Session {
                     if output.bytes != 0 {
                         output_since_probe = true;
                         if typeahead_pending {
-                            if startup_target_deadline.is_none() {
+                            if startup_target.is_none() {
                                 typeahead_due = Some(now);
                             } else {
                                 typeahead_due.get_or_insert(now);
@@ -409,6 +432,8 @@ impl Session {
                         let mut probe = lock(&self.foreground_probe);
                         #[cfg(not(target_os = "macos"))]
                         let _probe = lock(&self.foreground_probe);
+                        let group = pty::foreground_group(&master);
+                        let mode = pty::input_mode(&master);
                         self.probe(
                             events,
                             &master,
@@ -438,10 +463,7 @@ mod tests {
         mem::MaybeUninit,
         os::fd::AsRawFd,
         path::Path,
-        sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     const SIZE: GridSize = GridSize {
@@ -452,28 +474,41 @@ mod tests {
     };
 
     fn session_with_master(pid: i32, master: Arc<File>, stop: UnixStream) -> Arc<Session> {
-        let info = super::super::tests::info();
-        Arc::new(Session {
-            id: info.id.clone(),
-            pid,
-            shell_name: info.shell.clone(),
-            emulator: Mutex::new(Emulator::new(SIZE, 0, Appearance::Dark)),
-            info: Mutex::new(info),
-            conversation: Mutex::default(),
-            master: Mutex::new(Some(master)),
-            input: Mutex::default(),
-            #[cfg(target_os = "macos")]
-            codex_claims: Arc::new(crate::codex_claims::CodexClaims::new(
-                mpsc::sync_channel(1).0,
-            )),
-            shell_exited: Mutex::default(),
-            finalizing_pty: Mutex::default(),
-            foreground_probe: Mutex::default(),
-            restoring: Mutex::default(),
-            typed: Default::default(),
-            stop,
-            subscribers: Mutex::default(),
-        })
+        use crate::session::tests::{info, session};
+        session(info().id, pid, Some(master), stop, SIZE)
+    }
+
+    #[test]
+    fn final_probe_rechecks_after_mismatches_and_stops_at_the_original_deadline() {
+        use std::cell::Cell;
+
+        let start = Instant::now();
+        let current = Cell::new(start);
+        let deadline = start + Duration::from_secs(1);
+        let result = retry_final_probe(
+            deadline,
+            || current.get(),
+            |delay| current.set(current.get() + delay),
+            || {
+                if current.get() < start + FINAL_PROBE_RETRY * 2 {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(Some(42))
+                }
+            },
+        );
+        assert_eq!(result, Some(42));
+        assert_eq!(current.get(), start + FINAL_PROBE_RETRY * 2);
+
+        current.set(deadline - Duration::from_millis(3));
+        let result = retry_final_probe::<i32>(
+            deadline,
+            || current.get(),
+            |delay| current.set(current.get() + delay),
+            || ControlFlow::Continue(()),
+        );
+        assert_eq!(result, None);
+        assert_eq!(current.get(), deadline);
     }
 
     #[test]
@@ -487,7 +522,7 @@ mod tests {
         let color_reply = b"\x1b]11;rgb:1d1d/1f1f/2424\x07";
         session.input(vec![b'x'; MAX_PENDING_GENERATED_BYTES + 1]);
         session.emulate(&|_| {}, &master, |emulator, out| {
-            emulator.process(b"\x1b]11;?\x07", None, out, |_| {});
+            emulator.process(b"\x1b]11;?\x07", || None, out, |_| {});
         });
         session.write_pty(vec![b'y'; MAX_PENDING_GENERATED_BYTES - color_reply.len()]);
         session.write_pty(vec![b'!']);
@@ -647,16 +682,21 @@ mod tests {
         .unwrap();
         let pid = session.pid;
         let master = lock(&session.master).clone().unwrap();
-        session.change_info(|info| info.cwd = Some("/A".into()));
+        lock(&session.info).cwd = Some("/A".into());
         let events = |_: SessionEvent<'_>| {};
         session.emulate(&events, &master, |emulator, out| {
-            emulator.process(b"startup.rs\r\n", Some(pid), out, |_| {});
+            emulator.process(b"startup.rs\r\n", || Some(pid), out, |_| {});
         });
-        let before_report = session.frames(&mut None).remove(0);
+        let before_report = session.frames(&mut None).0.remove(0);
         session.emulate(&events, &master, |emulator, out| {
-            emulator.process(b"\x1b]7;file:///A\x07before.rs\r\n", Some(pid), out, |_| {});
+            emulator.process(
+                b"\x1b]7;file:///A\x07before.rs\r\n",
+                || Some(pid),
+                out,
+                |_| {},
+            );
         });
-        let before_probe = session.frames(&mut None).remove(0);
+        let before_probe = session.frames(&mut None).0.remove(0);
         let probed = session.probe(
             &events,
             &master,
@@ -666,11 +706,11 @@ mod tests {
             #[cfg(target_os = "macos")]
             None,
         );
-        let after_probe = session.frames(&mut None).remove(0);
+        let after_probe = session.frames(&mut None).0.remove(0);
         session.emulate(&events, &master, |emulator, out| {
-            emulator.process(b"\x1b]7;file:///C\x07after.rs", Some(pid), out, |_| {});
+            emulator.process(b"\x1b]7;file:///C\x07after.rs", || Some(pid), out, |_| {});
         });
-        let frame = session.frames(&mut None).remove(0);
+        let frame = session.frames(&mut None).0.remove(0);
         session.write_pty(b"\n".to_vec());
         let shell_exit = exit.recv_timeout(Duration::from_secs(2));
         session.close();

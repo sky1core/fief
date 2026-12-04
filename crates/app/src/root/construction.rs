@@ -1,4 +1,3 @@
-use super::Root;
 use super::clipboard::Clipboard;
 use super::close::CloseRequests;
 use super::context_menu::ContextMenu;
@@ -10,7 +9,9 @@ use super::notifications::Notifications;
 use super::persistence::LayoutPersistence;
 use super::quit::QuitFlow;
 use super::rename::RenameEditor;
+use super::render::RootRegionView;
 use super::title_bar::TitleBar;
+use super::{Root, RootRegion};
 use crate::{
     actions::ReviewCaches,
     appearance::{self, GlobalAppearance},
@@ -21,7 +22,7 @@ use crate::{
 };
 use fief_core::protocol::ClientMessage;
 use fief_model::workspace::{focus::PaneFocus, persistence::Startup};
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
 use std::{collections::HashMap, rc::Rc};
 
 impl Root {
@@ -46,12 +47,16 @@ impl Root {
             shared,
             workspace,
             panes: HashMap::new(),
+            shown_sessions: HashMap::new(),
+            sidebar: crate::sidebar::Sidebar::new(cx),
+            status_line: RootRegionView::new(RootRegion::StatusLine, cx),
             host_sessions: HostSessions::default(),
             notifications: Notifications::default(),
             closing: CloseRequests::default(),
             pane_focus: PaneFocus::default(),
             dragging: DragState::default(),
             last_response: None,
+            status_labels: Default::default(),
             #[cfg(target_os = "macos")]
             disk_space: Default::default(),
             title_bar: TitleBar::default(),
@@ -128,12 +133,25 @@ impl Root {
             root.record_window_frame(window, cx);
         });
         root._subscriptions.push(moved);
-        let settings = cx.observe_global::<SettingsGlobal>(|root, cx| {
-            let terminal_font_family =
-                terminal_font_family(&cx.global::<SettingsGlobal>().0, cx.text_system()).to_owned();
+        let settings = &cx.global::<SettingsGlobal>().0;
+        let mut accent = settings.accent;
+        let mut refresh_rate = settings.refresh_rate;
+        let settings = cx.observe_global::<SettingsGlobal>(move |root, cx| {
+            let settings = &cx.global::<SettingsGlobal>().0;
+            let accent_changed = settings.accent != accent;
+            accent = settings.accent;
+            if refresh_rate != settings.refresh_rate {
+                refresh_rate = settings.refresh_rate;
+                root.shared
+                    .send(ClientMessage::SetRefreshRate(refresh_rate));
+            }
+            let terminal_font_family = terminal_font_family(settings, cx.text_system()).to_owned();
             for pane in root.panes.values() {
                 pane.terminal.update(cx, |pane, cx| {
-                    pane.set_terminal_font_family(&terminal_font_family, cx)
+                    pane.set_terminal_font_family(&terminal_font_family, cx);
+                    if accent_changed {
+                        cx.notify();
+                    }
                 });
             }
             cx.notify();
@@ -145,6 +163,10 @@ impl Root {
             root.shared.send(ClientMessage::SetAppearance(
                 cx.global::<GlobalAppearance>().0,
             ));
+            for pane in root.panes.values() {
+                App::notify(cx, pane.terminal.entity_id());
+            }
+            cx.notify();
         });
         root._subscriptions.push(appearance);
         let quit = cx.on_app_quit(|root, cx| root.system_quit(cx));

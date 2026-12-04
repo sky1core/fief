@@ -11,7 +11,7 @@ use fief_core::{
     protocol::{GridSize, Resume, SessionId, SessionInfo},
     theme::Appearance,
 };
-use fief_external::shell_integration::ShellIntegration;
+use fief_external::{conversation::ConversationReader, shell_integration::ShellIntegration};
 use metadata::{ConversationRead, ForegroundProbe};
 use pty_io::PtyInputQueue;
 use restore::Restoring;
@@ -19,7 +19,10 @@ use std::{
     fs::File,
     os::unix::net::UnixStream,
     path::Path,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use terminal::Emulator;
@@ -59,8 +62,10 @@ pub(crate) struct Session {
     pid: i32,
     shell_name: String,
     emulator: Mutex<Emulator>,
+    interaction_revision: AtomicU64,
     info: Mutex<SessionInfo>,
     conversation: Mutex<Option<ConversationRead>>,
+    transcript: Mutex<ConversationReader>,
     master: Mutex<Option<Arc<File>>>,
     input: Mutex<Option<PtyInputQueue>>,
     #[cfg(target_os = "macos")]
@@ -110,17 +115,59 @@ impl Session {
         }
     }
 
-    fn change_info(&self, change: impl FnOnce(&mut SessionInfo)) -> bool {
-        let mut info = lock(&self.info);
-        let before = info.clone();
-        change(&mut info);
-        *info != before
+    fn mark_interactive(&self, changed: bool) {
+        self.interaction_revision.fetch_add(1, Ordering::Relaxed);
+        for outbox in lock(&self.subscribers).iter() {
+            outbox.mark_interactive(&self.id, changed);
+        }
+    }
+
+    pub(crate) fn interaction_revision(&self) -> u64 {
+        self.interaction_revision.load(Ordering::Relaxed)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn session(
+        id: SessionId,
+        pid: i32,
+        master: Option<Arc<File>>,
+        stop: UnixStream,
+        size: GridSize,
+    ) -> Arc<Session> {
+        let info = SessionInfo { id, ..info() };
+        Arc::new(Session {
+            id: info.id.clone(),
+            pid,
+            shell_name: info.shell.clone(),
+            emulator: Mutex::new(Emulator::new(size, 100, Appearance::Dark)),
+            interaction_revision: AtomicU64::default(),
+            info: Mutex::new(info),
+            conversation: Mutex::default(),
+            transcript: Mutex::default(),
+            master: Mutex::new(master),
+            input: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            codex_claims: Arc::new(CodexClaims::new(std::sync::mpsc::sync_channel(1).0)),
+            shell_exited: Mutex::default(),
+            finalizing_pty: Mutex::default(),
+            foreground_probe: Mutex::default(),
+            restoring: Mutex::default(),
+            typed: Default::default(),
+            stop,
+            subscribers: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn emulate_output(session: &Session, bytes: &[u8]) {
+        let master = File::open("/dev/null").unwrap();
+        session.emulate(&|_| {}, &master, |emulator, out| {
+            emulator.process(bytes, || None, out, |_| {});
+        });
+    }
 
     pub(super) fn info() -> SessionInfo {
         SessionInfo {

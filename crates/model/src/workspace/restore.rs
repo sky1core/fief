@@ -32,16 +32,32 @@ pub fn session_restore(info: &SessionInfo) -> Option<Restore> {
     })
 }
 
-pub fn update_session_restore(workspace: &mut Workspace, info: &SessionInfo) -> bool {
-    if let Some((pane, tab)) = workspace.find_session(&info.id)
-        && let Some(restore) = session_restore(info)
-    {
-        return workspace.set_tab_restore(pane, tab, restore);
-    }
-    false
+#[derive(PartialEq, Eq)]
+pub enum RestoreChange {
+    Unchanged,
+    Resume,
+    Folder,
 }
 
 impl Workspace {
+    pub fn update_session_restore(&mut self, info: &SessionInfo) -> RestoreChange {
+        let Some(cwd) = &info.cwd else {
+            return RestoreChange::Unchanged;
+        };
+        if let Some(tab) = self.find_session_tab_mut(&info.id) {
+            let change = match &tab.restore {
+                Some(restore) if restore.cwd == *cwd && restore.resume == info.resume => {
+                    return RestoreChange::Unchanged;
+                }
+                Some(restore) if restore.cwd == *cwd => RestoreChange::Resume,
+                _ => RestoreChange::Folder,
+            };
+            tab.restore = session_restore(info);
+            return change;
+        }
+        RestoreChange::Unchanged
+    }
+
     pub fn reconcile_sessions(
         &mut self,
         sessions: &BTreeMap<SessionId, SessionInfo>,
@@ -185,7 +201,7 @@ mod tests {
                 program_name: Some("sleep".into()),
             }),
         };
-        assert!(update_session_restore(&mut workspace, &info));
+        assert!(workspace.update_session_restore(&info) == RestoreChange::Folder);
         workspace.reconcile_sessions(&BTreeMap::new(), new_session_id);
         let tab = workspace.focused_tab().unwrap();
         assert_ne!(tab.session, old_session);

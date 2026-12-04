@@ -8,6 +8,8 @@ use fief_external::{
     terminal::{PROGRAM_STATUS_QUERY_REPLY, Sequence},
 };
 use std::{
+    cell::LazyCell,
+    mem,
     os::fd::OwnedFd,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -76,15 +78,18 @@ impl Emulator {
     pub(in crate::session) fn process(
         &mut self,
         bytes: &[u8],
-        foreground: Option<i32>,
+        foreground_group: impl FnOnce() -> Option<i32>,
         out: &mut Output,
         mut on_command_report: impl FnMut(&mut CommandReport),
     ) {
-        let mut found = Vec::new();
-        self.scanner.scan(bytes, &mut found);
+        let foreground = LazyCell::new(foreground_group);
+        let mut found = mem::take(&mut self.sequences);
+        let mut sync_ends = mem::take(&mut self.sync_ends);
+        self.scanner.scan(bytes, &mut found, &mut sync_ends);
+        let mut candidates = sync_ends.as_slice();
         let mut start = 0;
-        for (end, sequence) in found {
-            self.advance_terminal(&bytes[start..end]);
+        for (end, sequence) in found.drain(..) {
+            self.advance_terminal(bytes, start, end, &mut candidates);
             self.flush(out);
             match sequence {
                 Sequence::ProgramStatus(body) if body == b"?" => {
@@ -92,8 +97,11 @@ impl Emulator {
                 }
                 Sequence::ProgramStatus(body) => {
                     if let Some(report) = status::parse_report(&body) {
-                        self.statuses.apply(report, foreground);
-                        out.info_changed = true;
+                        let group = report
+                            .needs_foreground_group()
+                            .then(|| *foreground)
+                            .flatten();
+                        out.info_changed |= self.statuses.apply(report, group);
                     }
                 }
                 Sequence::CommandReport(command) => {
@@ -143,7 +151,10 @@ impl Emulator {
             }
             start = end;
         }
-        self.advance_terminal(&bytes[start..]);
+        self.advance_terminal(bytes, start, bytes.len(), &mut candidates);
+        self.sequences = found;
+        sync_ends.clear();
+        self.sync_ends = sync_ends;
         self.flush(out);
     }
 
@@ -299,24 +310,42 @@ impl Emulator {
 }
 
 impl Session {
+    pub(in crate::session) fn handle_shell_replacement(&self) -> bool {
+        let (replaced, changed) = {
+            let mut emulator = lock(&self.emulator);
+            let replaced = emulator.shell_replaced(self.pid);
+            (replaced, mem::take(&mut emulator.frame_changed))
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        replaced
+    }
+
     pub(crate) fn mark_seen(&self) -> bool {
         let mut emulator = lock(&self.emulator);
         emulator.statuses.mark_seen();
         let status = emulator.statuses.aggregate();
-        self.change_info(|info| info.status = status)
+        let mut info = lock(&self.info);
+        let changed = info.status != status;
+        if changed {
+            info.status = status;
+        }
+        changed
     }
 
     pub(in crate::session) fn record_exit(&self, exit: ExitInfo) -> bool {
         let mut emulator = lock(&self.emulator);
         emulator.statuses.drop_active();
         let status = emulator.statuses.aggregate();
-        self.change_info(|info| {
-            info.exit = Some(exit);
-            info.process = None;
-            info.agent_program = None;
-            info.agent = None;
-            info.status = status;
-        })
+        let mut info = lock(&self.info);
+        let mut changed = info.exit.as_ref() != Some(&exit) || info.status != status;
+        info.exit = Some(exit);
+        info.status = status;
+        changed |= info.process.take().is_some();
+        changed |= info.agent_program.take().is_some();
+        changed |= info.agent.take().is_some();
+        changed
     }
 }
 
@@ -326,7 +355,99 @@ mod tests {
         super::tests::{emulator, process},
         *,
     };
-    use std::thread;
+
+    #[test]
+    fn split_queries_keep_reply_order_and_only_released_output_changes_the_frame() {
+        let mut terminal = emulator();
+        let id = fief_core::protocol::SessionId("split-output".into());
+        let mut sent = None;
+        terminal.frames(&id, &mut sent);
+        let out = process(&mut terminal, b"\x1b[5n\x1b]7501;?");
+        assert_eq!(out.pty, b"\x1b[0n");
+        assert!(!out.frame_changed);
+
+        let out = process(&mut terminal, b"\x07\x1b[5n\x1b[?20");
+        assert_eq!(out.pty, [PROGRAM_STATUS_QUERY_REPLY, b"\x1b[0n"].concat());
+        assert!(!out.frame_changed);
+
+        let out = process(&mut terminal, b"26hhidden\x1b[5n\x1b]7501;?\x07\x1b[?202");
+        assert_eq!(out.pty, PROGRAM_STATUS_QUERY_REPLY);
+        assert!(!out.frame_changed);
+        assert!(terminal.frames(&id, &mut sent).is_empty());
+
+        let out = process(&mut terminal, b"6l\x1b[5n");
+        assert_eq!(out.pty, b"\x1b[0n\x1b[0n");
+        assert!(out.frame_changed);
+        assert_eq!(terminal.frames(&id, &mut sent)[0].lines[0].cells[0].ch, 'h');
+    }
+
+    #[test]
+    fn repeated_title_and_status_preserve_metadata_and_status_recency() {
+        let mut terminal = emulator();
+        let title = b"\x1b]2;work\x07";
+        let first = b"\x1b]7501;state=working:id=first:app=one\x07";
+        let second = b"\x1b]7501;state=working:id=second:app=two\x07";
+        assert!(process(&mut terminal, title).info_changed);
+        assert!(!process(&mut terminal, title).info_changed);
+        assert_eq!(terminal.title.as_deref(), Some("work"));
+        assert!(process(&mut terminal, first).info_changed);
+        assert!(!process(&mut terminal, first).info_changed);
+        assert!(process(&mut terminal, second).info_changed);
+        assert_eq!(
+            terminal.statuses.aggregate().unwrap().app.as_deref(),
+            Some("two")
+        );
+        assert!(process(&mut terminal, first).info_changed);
+        assert_eq!(
+            terminal.statuses.aggregate().unwrap().app.as_deref(),
+            Some("one")
+        );
+    }
+
+    #[test]
+    fn status_samples_the_current_group_when_its_report_completes() {
+        let mut terminal = emulator();
+        let mut out = Output::default();
+        for bytes in [
+            b"\x1b[32mspinner".as_slice(),
+            b"\x1b]7501;?\x07",
+            b"\x1b]7501;state=working",
+        ] {
+            terminal.process(bytes, || panic!("no active report yet"), &mut out, |_| {});
+        }
+        assert!(terminal.statuses.aggregate().is_none());
+
+        let mut lookups = 0;
+        terminal.process(
+            b"\x07\x1b]7501;state=blocked:id=second\x07",
+            || {
+                lookups += 1;
+                Some(42)
+            },
+            &mut out,
+            |_| {},
+        );
+        assert_eq!(lookups, 1);
+        assert!(out.info_changed);
+        assert_eq!(
+            terminal.statuses.aggregate().unwrap().state,
+            ProgramState::Blocked
+        );
+        assert!(!terminal.statuses.drop_active_of_ended(|group| group == 41));
+        assert!(terminal.statuses.drop_active_of_ended(|group| group == 42));
+        assert!(terminal.statuses.aggregate().is_none());
+
+        terminal.process(
+            b"\x1b]7501;state=done\x07",
+            || panic!("finished status has no active group"),
+            &mut out,
+            |_| {},
+        );
+        assert_eq!(
+            terminal.statuses.aggregate().unwrap().state,
+            ProgramState::Done
+        );
+    }
 
     #[test]
     fn a_terminal_bell_creates_attention_only_when_none_exists() {
@@ -512,10 +633,8 @@ mod tests {
         let deadline = emulator
             .sync_deadline()
             .expect("synchronized update pending");
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
-
         let mut out = Output::default();
-        emulator.stop_sync_if_due(&mut out);
+        emulator.stop_sync_if_due(&mut out, deadline);
         assert!(out.info_changed);
         assert_eq!(
             emulator.statuses.aggregate().unwrap().state,

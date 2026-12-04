@@ -53,10 +53,36 @@ pub fn alert_change(
     }
 }
 
+pub fn notification_fields_changed(previous: Option<&SessionInfo>, current: &SessionInfo) -> bool {
+    fn fields(
+        status: &ProgramStatus,
+    ) -> (
+        ProgramState,
+        bool,
+        Option<BlockKind>,
+        Option<&str>,
+        Option<&str>,
+    ) {
+        (
+            status.state,
+            status.seen,
+            status.kind,
+            status.title.as_deref(),
+            status.message.as_deref(),
+        )
+    }
+    previous.and_then(|info| info.status.as_ref()).map(fields)
+        != current.status.as_ref().map(fields)
+}
+
+pub fn has_dock_badge(info: &SessionInfo) -> bool {
+    alert(info).is_some()
+}
+
 pub fn badge_count(sessions: &BTreeMap<SessionId, SessionInfo>) -> usize {
     sessions
         .values()
-        .filter(|info| alert(info).is_some())
+        .filter(|info| has_dock_badge(info))
         .count()
 }
 

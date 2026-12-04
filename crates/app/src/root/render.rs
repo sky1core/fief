@@ -3,18 +3,87 @@ use crate::{
     appearance::theme,
     icons::{Icon, icon},
     widgets::action_button,
-    working_spinner::finish_window_frame,
+    working_spinner::SpinnerClock,
 };
 use fief_model::quit::QuitState;
 use gpui::{
-    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder,
+    px,
 };
 
-use super::Root;
+use super::{Root, RootRegion};
+
+pub(super) struct RootRegionView {
+    root: WeakEntity<Root>,
+    region: RootRegion,
+    tabs: crate::pane_view::TabButtons,
+    _subscription: Subscription,
+}
+
+impl RootRegionView {
+    pub(super) fn new(region: RootRegion, cx: &mut Context<Root>) -> Entity<Self> {
+        let root = cx.entity();
+        cx.new(|cx| Self {
+            root: root.downgrade(),
+            region,
+            tabs: Default::default(),
+            _subscription: cx.observe(&root, |view: &mut Self, root, cx| {
+                if let RootRegion::TabBar(id) = view.region
+                    && root.read(cx).panes.contains_key(&id)
+                {
+                    view.tabs.sync(&root, id, cx);
+                }
+                cx.notify();
+            }),
+        })
+    }
+
+    pub(super) fn animated_tabs(&self) -> bool {
+        self.tabs.animated()
+    }
+}
+
+impl Render for RootRegionView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        SpinnerClock::clear_view(cx.entity_id(), window, cx);
+        self.root.upgrade().map_or_else(
+            || div().into_any_element(),
+            |root| {
+                root.update(cx, |root, cx| match self.region {
+                    RootRegion::Sidebar => unreachable!("sidebar rows own their views"),
+                    RootRegion::TabBar(id) => {
+                        self.tabs.initialize(root, id, cx);
+                        root.render_tab_bar(root.pane(id), self.tabs.clone(), cx)
+                            .into_any_element()
+                    }
+                    RootRegion::TabList => root.tab_list_pane().map_or_else(
+                        || div().into_any_element(),
+                        |id| root.render_tab_list(id, cx).into_any_element(),
+                    ),
+                    RootRegion::StatusLine => {
+                        root.render_status_line(window, cx).into_any_element()
+                    }
+                })
+            },
+        )
+    }
+}
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        SpinnerClock::begin_frame(window, cx);
+        SpinnerClock::retain_views(window, cx, |region, _| match region {
+            RootRegion::Sidebar => self.workspace.sidebar_visible,
+            RootRegion::TabBar(id) => {
+                self.panes.contains_key(&id)
+                    && self.workspace.pane_visible(id)
+                    && (self.workspace.is_floating(id)
+                        || self.workspace.zoomed().is_none_or(|zoomed| zoomed == id))
+            }
+            RootRegion::TabList => self.tab_list_pane().is_some(),
+            RootRegion::StatusLine => false,
+        });
         let theme = theme(cx);
         let quitting = self.quit_state() != QuitState::Idle;
         self.clear_divider_measurements();
@@ -80,7 +149,7 @@ impl Render for Root {
                     .flex_row()
                     .overflow_hidden()
                     .when(self.workspace.sidebar_visible, |row| {
-                        row.child(self.render_sidebar(cx))
+                        row.child(self.sidebar.clone())
                     })
                     .child(
                         div()
@@ -92,11 +161,20 @@ impl Render for Root {
                     )
                     .child(self.render_floating_layer(cx)),
             )
-            .child(self.render_status_line(quitting, window, cx))
+            .child(
+                self.status_line.clone().cached(
+                    div()
+                        .w_full()
+                        .h(px(super::status_line::STATUS_LINE_HEIGHT))
+                        .flex_shrink_0()
+                        .style()
+                        .clone(),
+                ),
+            )
             .children(self.context_menu_overlay(window, cx));
         div()
             .size_full()
-            .on_children_prepainted(|_, window, cx| finish_window_frame(window, cx))
+            .on_children_prepainted(|_, window, cx| SpinnerClock::finish_frame(window, cx))
             .flex()
             .flex_col()
             .bg(hsla(theme.terminal_background))

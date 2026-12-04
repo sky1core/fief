@@ -47,20 +47,15 @@ pub fn submits_a_line(input: &[u8]) -> bool {
     !input.starts_with(PASTE_START) && input.iter().any(|&byte| byte == b'\r' || byte == b'\n')
 }
 
-pub fn possible_sync_start_ends(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    let mut offset = 0;
+fn possible_sync_end(span: &[u8], after_escape: bool) -> Option<usize> {
     let escape_end = |byte: &u8| matches!(*byte, 0x40..=0x7e | CAN | SUB);
-    bytes.split(|&byte| byte == ESC).filter_map(move |span| {
-        let start = offset;
-        offset += span.len() + 1;
-        let first = span.iter().position(escape_end)?;
-        let end = match span[first] {
-            b'[' => first + 1 + span[first + 1..].iter().position(escape_end)?,
-            _ if start == 0 => first,
-            _ => return None,
-        };
-        (span[end] == b'h').then_some(start + end + 1)
-    })
+    let first = span.iter().position(escape_end)?;
+    let end = match span[first] {
+        b'[' => first + 1 + span[first + 1..].iter().position(escape_end)?,
+        _ if !after_escape => first,
+        _ => return None,
+    };
+    (span[end] == b'h').then_some(end + 1)
 }
 
 pub enum SyncUpdate {
@@ -71,23 +66,27 @@ pub enum SyncUpdate {
 }
 
 pub fn buffered_sync_update(bytes: &[u8], appended: usize) -> SyncUpdate {
-    const BEGIN: &[u8; 8] = b"\x1b[?2026h";
     const END: &[u8; 8] = b"\x1b[?2026l";
     let start = (bytes.len() - appended).saturating_sub(END.len() - 1);
-    let tail = &bytes[start..];
-    if !tail.contains(&ESC) {
-        return SyncUpdate::Pending;
-    }
+    let mut end = bytes.len();
     let mut restart = None;
-    for (offset, escape) in tail.windows(END.len()).enumerate().rev() {
-        if escape == BEGIN {
-            restart = Some(start + offset);
-        } else if escape == END {
-            return match restart {
-                Some(offset) => SyncUpdate::RestartedAt(offset),
-                None => SyncUpdate::Finished,
-            };
+    let mut spans = bytes[start..].rsplit(|&byte| byte == ESC).peekable();
+    while let Some(span) = spans.next() {
+        if spans.peek().is_none() {
+            break;
         }
+        let offset = end - span.len() - 1;
+        match span {
+            [b'[', b'?', b'2', b'0', b'2', b'6', b'h', ..] => restart = Some(offset),
+            [b'[', b'?', b'2', b'0', b'2', b'6', b'l', ..] => {
+                return match restart {
+                    Some(offset) => SyncUpdate::RestartedAt(offset),
+                    None => SyncUpdate::Finished,
+                };
+            }
+            _ => {}
+        }
+        end = offset;
     }
     if restart.is_some() {
         SyncUpdate::Extended
@@ -130,38 +129,61 @@ impl Scanner {
         }
     }
 
-    /// Appends each completed sequence with the offset just past its terminator in `bytes`.
-    pub fn scan(&mut self, bytes: &[u8], found: &mut Vec<(usize, Sequence)>) {
-        let mut index = 0;
-        while index < bytes.len() {
-            if let ScanState::Ground = self.state {
-                match bytes[index..].iter().position(|&byte| byte == ESC) {
-                    Some(offset) => index += offset,
-                    None => return,
+    pub fn scan(
+        &mut self,
+        bytes: &[u8],
+        found: &mut Vec<(usize, Sequence)>,
+        sync_ends: &mut Vec<usize>,
+    ) {
+        let mut offset = 0;
+        for span in bytes.split(|&byte| byte == ESC) {
+            let mut after_escape = offset != 0;
+            if after_escape {
+                self.scan_byte(ESC, offset, found);
+            }
+            let mut start = 0;
+            for (index, &byte) in span.iter().enumerate() {
+                if matches!(self.state, ScanState::Ground) {
+                    break;
+                }
+                let count = found.len();
+                self.scan_byte(byte, offset + index + 1, found);
+                if found.len() != count {
+                    let end = index + 1;
+                    if let Some(sync_end) = possible_sync_end(&span[start..end], after_escape) {
+                        sync_ends.push(offset + start + sync_end);
+                    }
+                    start = end;
+                    after_escape = false;
                 }
             }
-            let byte = bytes[index];
-            index += 1;
-            self.state = match self.state {
-                ScanState::Ground => ScanState::Escape,
-                ScanState::Escape => self.escape(byte, index, found),
-                ScanState::Osc => match byte {
-                    BEL => self.finish(1, index, found),
-                    ESC => ScanState::OscEscape,
-                    CAN | SUB => ScanState::Ground,
-                    _ => {
-                        self.body.push(byte);
-                        if self.collecting() {
-                            ScanState::Osc
-                        } else {
-                            ScanState::Ground
-                        }
-                    }
-                },
-                ScanState::OscEscape if byte == b'\\' => self.finish(2, index, found),
-                ScanState::OscEscape => self.escape(byte, index, found),
-            };
+            if let Some(sync_end) = possible_sync_end(&span[start..], after_escape) {
+                sync_ends.push(offset + start + sync_end);
+            }
+            offset += span.len() + 1;
         }
+    }
+
+    fn scan_byte(&mut self, byte: u8, end: usize, found: &mut Vec<(usize, Sequence)>) {
+        self.state = match self.state {
+            ScanState::Ground => ScanState::Escape,
+            ScanState::Escape => self.escape(byte, end, found),
+            ScanState::Osc => match byte {
+                BEL => self.finish(1, end, found),
+                ESC => ScanState::OscEscape,
+                CAN | SUB => ScanState::Ground,
+                _ => {
+                    self.body.push(byte);
+                    if self.collecting() {
+                        ScanState::Osc
+                    } else {
+                        ScanState::Ground
+                    }
+                }
+            },
+            ScanState::OscEscape if byte == b'\\' => self.finish(2, end, found),
+            ScanState::OscEscape => self.escape(byte, end, found),
+        };
     }
 
     fn escape(&mut self, byte: u8, end: usize, found: &mut Vec<(usize, Sequence)>) -> ScanState {
@@ -253,7 +275,7 @@ pub(crate) mod tests {
         let mut result = Vec::new();
         for (chunk_index, chunk) in chunks.iter().enumerate() {
             let mut found = Vec::new();
-            scanner.scan(chunk, &mut found);
+            scanner.scan(chunk, &mut found, &mut Vec::new());
             result.extend(
                 found
                     .into_iter()

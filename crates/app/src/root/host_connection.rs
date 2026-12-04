@@ -5,6 +5,7 @@ use crate::{
     appearance::{GlobalAppearance, theme},
     client::{ConnectError, ConnectHost, HostEvent, HostLink},
     icons::{Icon, icon},
+    preferences::SettingsGlobal,
     widgets::{action_button, home_dir},
 };
 use fief_core::protocol::{ClientMessage, PROTOCOL_VERSION, SessionInfo};
@@ -113,7 +114,7 @@ impl Root {
             return;
         }
         for info in &replaced_sessions {
-            self.record_restore(info);
+            self.record_restore(info, cx);
         }
         match connected {
             Ok((connection, events)) => {
@@ -140,18 +141,27 @@ impl Root {
                 } else {
                     self.connection.host_connect_status = HostConnectStatus::Idle;
                 }
+                connection.send(ClientMessage::SetRefreshRate(
+                    cx.global::<SettingsGlobal>().0.refresh_rate,
+                ));
                 self.shared.install(connection);
                 let incoming = events.clone();
                 let task = cx.spawn_in(window, async move |this, cx| {
                     while let Ok(event) = incoming.recv().await {
-                        let disconnected = matches!(event, HostEvent::Disconnected(_));
-                        if this
-                            .update_in(cx, |root, window, cx| root.handle_host(event, window, cx))
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if disconnected {
+                        let ready = incoming.len();
+                        let stream_open = this.update_in(cx, |root, window, cx| {
+                            for event in std::iter::once(event)
+                                .chain((0..ready).map_while(|_| incoming.try_recv().ok()))
+                            {
+                                let disconnected = matches!(event, HostEvent::Disconnected(_));
+                                root.handle_host(event, window, cx);
+                                if disconnected {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        if !matches!(stream_open, Ok(true)) {
                             return;
                         }
                     }

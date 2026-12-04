@@ -53,7 +53,7 @@ pub enum CopyDecision {
 }
 
 impl CopyDecision {
-    pub(crate) fn menu_enabled(self) -> bool {
+    pub fn menu_enabled(self) -> bool {
         matches!(self, Self::Selection | Self::Program)
     }
 }

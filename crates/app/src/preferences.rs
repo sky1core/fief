@@ -87,16 +87,12 @@ pub(super) fn save_change(change: impl FnOnce(&mut Settings), cx: &mut App) -> R
         .save_change(change)
         .map_err(|error| format!("Could not save the settings: {error}"))?;
     let appearance_changed = settings.0.appearance != saved.0.appearance;
-    let accent_changed = settings.0.accent != saved.0.accent;
     let automatic_cache_changed = settings.0.caches.automatic != saved.0.caches.automatic;
     let trash_changed = settings.0.trash != saved.0.trash;
     let trash_enabled = !settings.0.trash.automatic && saved.0.trash.automatic;
     cx.set_global(saved);
     if appearance_changed {
         crate::appearance::apply(cx);
-    }
-    if accent_changed {
-        cx.refresh_windows();
     }
     if automatic_cache_changed {
         crate::developer_caches::schedule(cx);

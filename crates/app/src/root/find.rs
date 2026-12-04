@@ -22,6 +22,7 @@ use gpui::{
 struct FindBar {
     field: Entity<TextField>,
     state: FindState,
+    refinement: Option<(SessionId, String)>,
     _subscription: Subscription,
 }
 
@@ -31,6 +32,13 @@ pub(super) struct FindSlot(Option<FindBar>);
 impl FindSlot {
     pub(super) fn switch_session(&mut self, session: &SessionId) {
         if let Some(bar) = &mut self.0 {
+            if bar
+                .refinement
+                .as_ref()
+                .is_some_and(|(pending, _)| pending != session)
+            {
+                bar.refinement = None;
+            }
             bar.state.switch_session(session);
         }
     }
@@ -38,6 +46,7 @@ impl FindSlot {
     pub(super) fn reset_result(&mut self) {
         if let Some(bar) = &mut self.0 {
             bar.state.status = FindStatus::Idle;
+            bar.refinement = None;
         }
     }
 
@@ -90,6 +99,7 @@ impl Root {
                         .session
                         .clone(),
                 ),
+                refinement: None,
                 _subscription: subscription,
             }
         });
@@ -119,6 +129,9 @@ impl Root {
         else {
             return;
         };
+        let was_visible = bar.state.visible;
+        let showed_no_match =
+            was_visible && bar.state.status == (FindStatus::Result { found: false });
         let query = bar.field.read(cx).text();
         let live_session = self
             .shared
@@ -129,21 +142,60 @@ impl Root {
             .map(|tab| &tab.session);
         match bar.state.search(query, step, live_session) {
             FindAction::Skip => return,
-            FindAction::Redraw => {}
-            FindAction::ClearSelection { session } => self.shared.send(ClientMessage::Select {
-                session,
-                action: SelectAction::Clear,
-            }),
-            FindAction::Search { session } => {
-                self.find_requests.0.request(session.clone(), id);
-                self.shared.send(ClientMessage::Find {
+            FindAction::Redraw => bar.refinement = None,
+            FindAction::ClearSelection { session } => {
+                bar.refinement = None;
+                self.shared.send(ClientMessage::Select {
                     session,
-                    query: query.to_owned(),
-                    step,
+                    action: SelectAction::Clear,
                 });
             }
+            FindAction::Search { session } if step == FindStep::Refine => {
+                if bar
+                    .refinement
+                    .replace((session, query.to_owned()))
+                    .is_none()
+                {
+                    let root = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = root.update(cx, |root, _| root.send_pending_refinement(id));
+                    });
+                }
+            }
+            FindAction::Search { session } => {
+                let query = query.to_owned();
+                let redraw = was_visible != bar.state.visible || showed_no_match;
+                self.send_pending_refinement(id);
+                self.send_find(id, session, query, step);
+                if redraw {
+                    cx.notify();
+                }
+                return;
+            }
         }
-        cx.notify();
+        if was_visible != bar.state.visible || showed_no_match {
+            cx.notify();
+        }
+    }
+
+    fn send_pending_refinement(&mut self, id: PaneId) {
+        if let Some((session, query)) = self
+            .panes
+            .get_mut(&id)
+            .and_then(|view| view.find.0.as_mut())
+            .and_then(|bar| bar.refinement.take())
+        {
+            self.send_find(id, session, query, FindStep::Refine);
+        }
+    }
+
+    fn send_find(&mut self, id: PaneId, session: SessionId, query: String, step: FindStep) {
+        self.find_requests.0.request(session.clone(), id);
+        self.shared.send(ClientMessage::Find {
+            session,
+            query,
+            step,
+        });
     }
 
     pub(super) fn apply_find_result(
@@ -159,7 +211,10 @@ impl Root {
             .panes
             .get_mut(&id)
             .and_then(|view| view.find.0.as_mut())
+            && bar.refinement.is_none()
             && bar.state.apply_result(session, found)
+            && !found
+            && bar.state.visible
         {
             cx.notify();
         }

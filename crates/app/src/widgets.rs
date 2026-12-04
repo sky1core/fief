@@ -1,6 +1,7 @@
 use super::{
     appearance::theme,
     icons::{Icon, icon},
+    root::RootRegion,
     working_spinner::WorkingSpinner,
 };
 use crate::theme::hsla;
@@ -26,12 +27,18 @@ pub(super) fn home_dir(cx: &App) -> &Path {
     &cx.global::<HomeDirectory>().0
 }
 
-pub(super) fn badge_mark(badge: &Badge, size: Pixels, theme: &Theme) -> Option<AnyElement> {
+pub(super) fn badge_mark(
+    badge: &Badge,
+    size: Pixels,
+    theme: &Theme,
+    region: RootRegion,
+) -> Option<AnyElement> {
     if badge.color_state == Some(ProgramState::Working) {
         return Some(
             WorkingSpinner {
                 size,
                 color: theme.working,
+                region,
             }
             .into_any_element(),
         );

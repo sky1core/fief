@@ -3,23 +3,22 @@ use crate::timestamp::parse_rfc3339_unix_ms;
 #[cfg(target_os = "macos")]
 use crate::{
     cli_options::{Takes, conversation_id, listed, option_groups},
-    conversation::{
-        FileVersion, MAX_TRANSCRIPT_BYTES, ParsedFile, complete_lines, read_transcript_tail,
-    },
+    conversation::{ConversationFile, FileVersion},
     foreground::RestoreLine,
-    git::{read_git_layout, read_metadata, read_worktree_layout},
     macos_process::Invocation,
     unix_command::{env_prefix, path_lookup, spaced, typed_word, typed_words},
 };
 use fief_core::protocol::AgentStatus;
 use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs,
     io::{self, BufRead, BufReader, Read},
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[cfg(target_os = "macos")]
@@ -72,26 +71,45 @@ pub(crate) fn launched_name(invocation: &Invocation) -> Option<OsString> {
     .then(|| name.to_owned())
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn resume(
+#[cfg(all(test, target_os = "macos"))]
+fn resume(
     argv: &[OsString],
     invocation: &Invocation,
     cwd: &Path,
     rollout: Option<&Rollout>,
-    folders: &mut ParsedFile<Option<PathBuf>>,
+    transcripts: &mut crate::conversation::ConversationReader,
+) -> Option<RestoreLine> {
+    let id = rollout.and_then(Rollout::conversation_id);
+    let folder = id
+        .and_then(|_| {
+            transcripts
+                .read(&rollout?.conversation_file(), None)?
+                .1
+                .cwd
+                .clone()
+        })
+        .and_then(|folder| resume_folder(cwd, folder));
+    resume_command(argv, invocation, cwd, id, folder.as_ref())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn resume_folder(cwd: &Path, folder: PathBuf) -> Option<(PathBuf, bool)> {
+    let canonical = folder.canonicalize().ok()?;
+    canonical.is_dir().then(|| {
+        let needs_cd = cwd.canonicalize().is_ok_and(|cwd| cwd != canonical);
+        (folder, needs_cd)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn resume_command(
+    argv: &[OsString],
+    invocation: &Invocation,
+    cwd: &Path,
+    id: Option<&OsString>,
+    folder: Option<&(PathBuf, bool)>,
 ) -> Option<RestoreLine> {
     let prefix = env_prefix(invocation, "CODEX_HOME")?;
-    let conversation = rollout.and_then(|rollout| {
-        let id = rollout.id.as_ref().filter(|id| conversation_id(id))?;
-        Some((rollout, id))
-    });
-    let id = conversation.map(|(_, id)| id);
-    let folder = conversation.and_then(|(rollout, _)| {
-        let (_, folder) = folders.read(&rollout.path, parse_conversation_cwd)?;
-        let folder = folder.as_ref()?.clone();
-        let canonical = folder.canonicalize().ok()?;
-        canonical.is_dir().then_some((folder, canonical))
-    });
     let arguments = codex_resume_arguments(&argv[1..], id, folder.is_some());
     let (arguments, submit) = match (arguments, id) {
         (Some(arguments), _) => (arguments, true),
@@ -105,9 +123,7 @@ pub(crate) fn resume(
         }
     };
     let mut words = typed_words(arguments.into_iter())?;
-    if let Some((folder, canonical)) = folder
-        && cwd.canonicalize().is_ok_and(|cwd| cwd != canonical)
-    {
+    if let Some((folder, true)) = folder {
         words.push("-C".into());
         words.push(typed_word(folder.as_os_str())?);
     }
@@ -166,7 +182,22 @@ fn split_resume(args: &[OsString]) -> (Option<&OsString>, &[OsString]) {
 #[derive(Clone)]
 pub struct Rollout {
     pub path: PathBuf,
+    pub version: Option<FileVersion>,
     pub id: Option<OsString>,
+}
+
+#[cfg(target_os = "macos")]
+impl Rollout {
+    pub(crate) fn conversation_id(&self) -> Option<&OsString> {
+        self.id.as_ref().filter(|id| conversation_id(id))
+    }
+
+    pub fn conversation_file(&self) -> ConversationFile {
+        ConversationFile::Codex {
+            path: self.path.clone(),
+            thread_id: self.id.clone(),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -185,7 +216,7 @@ fn inline_cd_value(arg: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(target_os = "macos")]
-fn terminal_folder(cwd: &Path, argv: &[OsString]) -> Option<PathBuf> {
+fn terminal_cd(argv: &[OsString]) -> Option<Option<&Path>> {
     let mut args = argv.iter().skip(1).take_while(|arg| *arg != "--");
     let mut folder = None;
     while let Some(arg) = args.next() {
@@ -197,30 +228,18 @@ fn terminal_folder(cwd: &Path, argv: &[OsString]) -> Option<PathBuf> {
         }
     }
     match folder {
-        Some(folder) if !folder.is_empty() => fs::canonicalize(cwd.join(folder)).ok(),
-        Some(_) => None,
-        None => fs::canonicalize(cwd).ok(),
+        Some(folder) if folder.is_empty() => None,
+        Some(folder) => Some(Some(Path::new(folder))),
+        None => Some(None),
     }
 }
 
 #[cfg(target_os = "macos")]
-fn verify_linked_worktree(cwd: &Path, id: &str, folder: &Path) -> Option<()> {
-    let worktree = read_worktree_layout(cwd)?;
-    let common = worktree.common_dir.as_deref()?;
-    let terminal = read_git_layout(folder)?;
-    let terminal_common = terminal
-        .common_dir
-        .as_deref()
-        .unwrap_or(&terminal.git_dir)
-        .canonicalize()
-        .ok()?;
-    if common != terminal_common
-        || cwd.strip_prefix(worktree.root).ok()? != folder.strip_prefix(terminal.root).ok()?
-    {
-        return None;
+fn terminal_folder(cwd: &Path, cd: Option<&Path>) -> Option<PathBuf> {
+    match cd {
+        Some(cd) => cwd.join(cd).canonicalize().ok(),
+        None => cwd.canonicalize().ok(),
     }
-    let owner = read_metadata(&worktree.git_dir.join("codex-thread.json"))?;
-    (worktree_owner(&owner)? == id).then_some(())
 }
 
 #[cfg(target_os = "macos")]
@@ -238,7 +257,6 @@ fn worktree_owner(bytes: &[u8]) -> Option<String> {
 #[cfg(target_os = "macos")]
 const SESSION_META_LIMIT: u64 = 1024 * 1024;
 
-#[cfg(target_os = "macos")]
 #[derive(Deserialize)]
 struct SessionMeta {
     id: String,
@@ -247,13 +265,19 @@ struct SessionMeta {
 }
 
 #[cfg(target_os = "macos")]
-fn read_session_meta(reader: impl Read) -> io::Result<Option<SessionMeta>> {
+fn read_session_header(reader: impl Read) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
     BufReader::new(reader.take(SESSION_META_LIMIT)).read_until(b'\n', &mut line)?;
-    Ok(line.strip_suffix(b"\n").and_then(parse_session_meta_line))
+    Ok(line)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
+fn read_session_meta(reader: impl Read) -> io::Result<Option<SessionMeta>> {
+    Ok(read_session_header(reader)?
+        .strip_suffix(b"\n")
+        .and_then(parse_session_meta_line))
+}
+
 fn parse_session_meta_line(line: &[u8]) -> Option<SessionMeta> {
     #[derive(Deserialize)]
     struct Entry {
@@ -272,82 +296,130 @@ fn parse_session_meta_line(line: &[u8]) -> Option<SessionMeta> {
     Some(entry.payload)
 }
 
-#[cfg(target_os = "macos")]
-fn parse_conversation_cwd(file: &mut File, version: FileVersion) -> Option<Option<PathBuf>> {
-    let (bytes, starts_on_line) = read_transcript_tail(file, version.length)?;
-    if let Some(cwd) = complete_lines(&bytes, starts_on_line)
-        .rev()
-        .find_map(parse_cwd_update)
-    {
-        return Some(cwd);
-    }
-    if version.length > MAX_TRANSCRIPT_BYTES {
-        return Some(None);
-    }
-    Some(
-        complete_lines(&bytes, true)
-            .next()
-            .and_then(parse_session_meta_line)
-            .map(|meta| meta.cwd)
-            .filter(|cwd| cwd.is_absolute()),
-    )
+pub(crate) fn session_start_cwd(line: &[u8]) -> Option<PathBuf> {
+    let meta = parse_session_meta_line(line)?;
+    meta.cwd.is_absolute().then_some(meta.cwd)
 }
 
-#[cfg(target_os = "macos")]
-fn parse_cwd_update(line: &[u8]) -> Option<Option<PathBuf>> {
-    use serde_json::Value;
+#[derive(Deserialize)]
+struct TranscriptLine<'a> {
+    #[serde(rename = "type")]
+    kind: RecordKind,
+    #[serde(borrow)]
+    payload: Option<&'a RawValue>,
+    #[serde(borrow)]
+    timestamp: Option<&'a RawValue>,
+}
 
-    #[derive(Deserialize)]
-    struct Record {
-        #[serde(rename = "type")]
-        kind: Kind,
-        #[serde(default)]
-        payload: Value,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Kind {
-        TurnContext,
-        EventMsg,
-    }
-    let record: Record = serde_json::from_slice(line).ok()?;
-    let payload = match record.kind {
-        Kind::TurnContext => &record.payload,
-        Kind::EventMsg if record.payload["type"] == "thread_settings_applied" => {
-            &record.payload["thread_settings"]
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RecordKind {
+    TurnContext,
+    EventMsg,
+    TokenUsageRecord,
+}
+
+#[derive(Default)]
+struct FolderFields<'a> {
+    cwd: Option<&'a RawValue>,
+    kind: Option<&'a RawValue>,
+    thread_settings: Option<&'a RawValue>,
+}
+
+impl<'de> Deserialize<'de> for FolderFields<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+        use std::fmt;
+
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Cwd,
+            Type,
+            ThreadSettings,
+            #[serde(other)]
+            Ignored,
         }
-        Kind::EventMsg => return None,
-    };
-    Some(
-        payload["cwd"]
-            .as_str()
-            .map(PathBuf::from)
-            .filter(|cwd| cwd.is_absolute()),
-    )
+
+        struct Fields;
+
+        impl<'de> Visitor<'de> for Fields {
+            type Value = FolderFields<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Codex payload object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut fields = FolderFields::default();
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        Field::Cwd => fields.cwd = map.next_value()?,
+                        Field::Type => fields.kind = map.next_value()?,
+                        Field::ThreadSettings => fields.thread_settings = map.next_value()?,
+                        Field::Ignored => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(fields)
+            }
+        }
+
+        deserializer.deserialize_map(Fields)
+    }
 }
 
+fn absolute_cwd(raw: Option<&RawValue>) -> Option<PathBuf> {
+    let path: PathBuf = serde_json::from_str(raw?.get()).ok()?;
+    path.is_absolute().then_some(path)
+}
+
+fn parse_cwd_update(kind: &RecordKind, payload: Option<&RawValue>) -> Option<Option<PathBuf>> {
+    match kind {
+        RecordKind::TurnContext => Some(absolute_cwd(
+            payload
+                .and_then(|payload| serde_json::from_str::<FolderFields>(payload.get()).ok())
+                .and_then(|fields| fields.cwd),
+        )),
+        RecordKind::EventMsg => {
+            let fields: FolderFields = serde_json::from_str(payload?.get()).ok()?;
+            let kind = serde_json::from_str::<String>(fields.kind?.get()).ok()?;
+            if kind != "thread_settings_applied" {
+                return None;
+            }
+            let settings = fields
+                .thread_settings
+                .and_then(|settings| serde_json::from_str::<FolderFields>(settings.get()).ok());
+            Some(absolute_cwd(settings.and_then(|settings| settings.cwd)))
+        }
+        RecordKind::TokenUsageRecord => None,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn parse_codex(
     lines: impl DoubleEndedIterator<Item = impl AsRef<[u8]>>,
     thread_id: Option<&str>,
     status: &mut AgentStatus,
 ) {
-    #[derive(Deserialize)]
-    struct Line {
-        #[serde(rename = "type")]
-        kind: Kind,
-        payload: Payload,
-        #[serde(default)]
-        timestamp: serde_json::Value,
-    }
+    parse_codex_records(lines, thread_id, status, |_| 0);
+}
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Kind {
-        TurnContext,
-        EventMsg,
-        TokenUsageRecord,
-    }
+#[derive(Default)]
+pub(crate) struct CodexRecords {
+    pub(crate) turn_at: Option<u64>,
+    pub(crate) context_at: Option<u64>,
+    pub(crate) response_at: Option<u64>,
+    pub(crate) cwd: Option<(u64, Option<PathBuf>)>,
+}
 
+pub(crate) fn parse_codex_records(
+    lines: impl DoubleEndedIterator<Item = impl AsRef<[u8]>>,
+    thread_id: Option<&str>,
+    status: &mut AgentStatus,
+    position: impl Fn(&[u8]) -> u64,
+) -> CodexRecords {
     #[derive(Deserialize)]
     struct Payload {
         thread_id: Option<String>,
@@ -375,55 +447,70 @@ pub(crate) fn parse_codex(
         total_tokens: Option<u64>,
     }
 
-    let (mut turn_found, mut context_found, mut response_found) = (false, false, false);
+    let mut records = CodexRecords::default();
     status.last_response_unix_ms = None;
     for line in lines.rev() {
-        match serde_json::from_slice(line.as_ref()) {
-            Ok(Line {
-                kind: Kind::TurnContext,
-                payload,
-                ..
-            }) if !turn_found => {
-                status.model = valid_label(payload.model);
-                status.effort = valid_label(payload.effort);
-                turn_found = true;
-            }
-            Ok(Line {
-                kind: Kind::EventMsg,
-                payload:
-                    Payload {
-                        kind: Some(EventKind::TokenCount),
-                        info: Some(info),
-                        ..
-                    },
-                ..
-            }) if !context_found => {
-                status.context_tokens = info.last_token_usage.and_then(|usage| usage.total_tokens);
-                status.context_window = info.model_context_window;
-                context_found = true;
-            }
-            Ok(Line {
-                kind: Kind::TokenUsageRecord,
-                payload,
-                timestamp,
-            }) if !response_found
-                && thread_id.is_some_and(|id| payload.thread_id.as_deref() == Some(id)) =>
-            {
-                status.last_response_unix_ms = timestamp.as_str().and_then(parse_rfc3339_unix_ms);
-                response_found = true;
-            }
-            _ => {}
+        let line = line.as_ref();
+        let Ok(record) = serde_json::from_slice::<TranscriptLine>(line) else {
+            continue;
+        };
+        if records.cwd.is_none()
+            && let Some(cwd) = parse_cwd_update(&record.kind, record.payload)
+        {
+            records.cwd = Some((position(line), cwd));
         }
-        if turn_found && context_found && response_found {
+        let needs_status = match record.kind {
+            RecordKind::TurnContext => records.turn_at.is_none(),
+            RecordKind::EventMsg => records.context_at.is_none(),
+            RecordKind::TokenUsageRecord => thread_id.is_some() && records.response_at.is_none(),
+        };
+        if needs_status
+            && let Some(payload) = record.payload
+            && let Ok(payload) = serde_json::from_str::<Payload>(payload.get())
+        {
+            match record.kind {
+                RecordKind::TurnContext => {
+                    status.model = valid_label(payload.model);
+                    status.effort = valid_label(payload.effort);
+                    records.turn_at = Some(position(line));
+                }
+                RecordKind::EventMsg => {
+                    if let (Some(EventKind::TokenCount), Some(info)) = (payload.kind, payload.info)
+                    {
+                        status.context_tokens =
+                            info.last_token_usage.and_then(|usage| usage.total_tokens);
+                        status.context_window = info.model_context_window;
+                        records.context_at = Some(position(line));
+                    }
+                }
+                RecordKind::TokenUsageRecord if thread_id == payload.thread_id.as_deref() => {
+                    status.last_response_unix_ms = record
+                        .timestamp
+                        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+                        .as_deref()
+                        .and_then(parse_rfc3339_unix_ms);
+                    records.response_at = Some(position(line));
+                }
+                RecordKind::TokenUsageRecord => {}
+            }
+        }
+        if records.turn_at.is_some()
+            && records.context_at.is_some()
+            && (thread_id.is_none() || records.response_at.is_some())
+            && records.cwd.is_some()
+        {
             break;
         }
     }
+    records
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::conversation::complete_lines;
+    #[cfg(target_os = "macos")]
+    use crate::conversation::{ConversationReader, MAX_TRANSCRIPT_BYTES};
     #[cfg(target_os = "macos")]
     use std::fs::OpenOptions;
 
@@ -488,14 +575,20 @@ mod tests {
                 .map(OsString::from)
                 .collect();
             assert_eq!(
-                terminal_folder(&cwd, &argv).as_deref(),
+                terminal_cd(&argv)
+                    .and_then(|cd| terminal_folder(&cwd, cd))
+                    .as_deref(),
                 Some(expected),
                 "{argv:?}"
             );
         }
         let missing = format!("--cd={}", uuid::Uuid::new_v4());
         let argv = [OsString::from("codex"), OsString::from(missing)];
-        assert!(terminal_folder(&cwd, &argv).is_none());
+        assert!(
+            terminal_cd(&argv)
+                .and_then(|cd| terminal_folder(&cwd, cd))
+                .is_none()
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -531,6 +624,7 @@ mod tests {
             }),
         ];
         let rollout = Rollout {
+            version: None,
             path: path.clone(),
             id: Some(THREAD_ID.into()),
         };
@@ -679,6 +773,7 @@ mod tests {
     fn resume_keeps_typed_cd_when_the_transcript_cannot_be_read() {
         let scratch = Scratch::new();
         let rollout = Rollout {
+            version: None,
             path: scratch.0.join("missing.jsonl"),
             id: Some(THREAD_ID.into()),
         };
@@ -706,6 +801,7 @@ mod tests {
     fn resume_keeps_typed_cd_when_the_recorded_folder_is_missing() {
         let scratch = Scratch::new();
         let rollout = Rollout {
+            version: None,
             path: scratch.0.join("rollout-worktree.jsonl"),
             id: Some(THREAD_ID.into()),
         };
@@ -743,6 +839,7 @@ mod tests {
         let recorded_folder = scratch.0.join("file");
         fs::write(&recorded_folder, "").unwrap();
         let rollout = Rollout {
+            version: None,
             path: scratch.0.join("rollout-worktree.jsonl"),
             id: Some(THREAD_ID.into()),
         };
@@ -787,12 +884,17 @@ mod tests {
                 serde_json::json!({"type": "message", "payload": "a".repeat(MAX_TRANSCRIPT_BYTES as usize)}),
             ],
         );
-        let mut folders = ParsedFile::default();
+        let file = ConversationFile::Codex {
+            path,
+            thread_id: None,
+        };
         assert_eq!(
-            folders
-                .read(&path, parse_conversation_cwd)
-                .map(|(_, cwd)| cwd),
-            Some(&None)
+            ConversationReader::default()
+                .read(&file, None)
+                .unwrap()
+                .1
+                .cwd,
+            None
         );
     }
 
@@ -896,6 +998,7 @@ mod tests {
         };
         let cwd = Path::new("/work");
         let mut rollout = Rollout {
+            version: None,
             path: "rollout-a.jsonl".into(),
             id: Some(THREAD_ID.into()),
         };

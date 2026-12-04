@@ -7,7 +7,7 @@ use fief_core::protocol::{ClientMessage, HostMessage, QuitProgram, SessionId, Se
 use fief_model::{
     labels::quit_program_label,
     quit::{QuitPhase, QuitState},
-    workspace::{restore::update_session_restore, tabs::TabState},
+    workspace::tabs::TabState,
 };
 use gpui::{Context, PromptLevel, Task, WeakFocusHandle, Window};
 use std::{
@@ -63,9 +63,9 @@ impl Root {
             .map(Vec::as_slice)
     }
 
-    pub(super) fn record_final_restore(&mut self, info: &SessionInfo) {
+    pub(super) fn record_final_restore(&mut self, info: &SessionInfo, cx: &mut Context<Self>) {
         self.quit.final_sessions.insert(info.id.clone());
-        self.record_restore(info);
+        self.record_restore(info, cx);
     }
 
     pub(super) fn record_shutdown_outcome(&mut self, outcome: Result<(), Vec<QuitProgram>>) {
@@ -343,15 +343,15 @@ impl Root {
             self.shared.request_host_shutdown()
         };
         self.quit.phase.set(QuitState::Exiting);
-        let saver = if state == QuitState::Exiting {
-            None
-        } else {
-            self.persistence.saver.clone()
-        };
+        self.persistence.save_timer = None;
+        let saver = (state != QuitState::Exiting).then(|| self.persistence.saver.clone());
         let events = self.take_host_events();
-        let mut workspace = self.workspace.clone();
+        let mut workspace =
+            (saver.is_some() && self.persistence.saving_layout).then(|| self.workspace.clone());
         let mut pending: HashSet<_> = workspace
-            .tabs()
+            .as_ref()
+            .into_iter()
+            .flat_map(|workspace| workspace.tabs())
             .filter(|(_, tab)| matches!(tab.state, TabState::Creating | TabState::Live))
             .map(|(_, tab)| &tab.session)
             .filter(|session| !self.quit.final_sessions.contains(*session))
@@ -361,7 +361,7 @@ impl Root {
         let deadline = clock.now() + (gpui::SHUTDOWN_TIMEOUT - SYSTEM_QUIT_SAVE_BUDGET);
         async move {
             if let Some(saver) = saver {
-                if let Some(events) = events {
+                if let (Some(events), Some(workspace)) = (events, workspace.as_mut()) {
                     let mut timer =
                         pin!(clock.timer(deadline.saturating_duration_since(clock.now())));
                     while !pending.is_empty() {
@@ -377,7 +377,7 @@ impl Root {
                         match event {
                             Some(HostEvent::Message(HostMessage::FinalSessionInfo(info))) => {
                                 if pending.remove(&info.id) {
-                                    update_session_restore(&mut workspace, &info);
+                                    workspace.update_session_restore(&info);
                                 }
                             }
                             None
@@ -392,7 +392,7 @@ impl Root {
                         }
                     }
                 }
-                Self::log_layout_save(Some(workspace_saver::save_now(&saver, workspace))).await;
+                Self::log_layout_save(workspace_saver::save_now(&saver, workspace)).await;
             }
             if let Some(written) = written {
                 match written.recv().await {

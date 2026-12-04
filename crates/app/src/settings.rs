@@ -10,7 +10,10 @@ use crate::{
     cleanup_controls::{TrashControls, automatic_cache_checkbox},
     preferences::{self, SettingsGlobal},
 };
-use fief_core::{protocol, theme::Theme};
+use fief_core::{
+    protocol::{self, RefreshRate},
+    theme::Theme,
+};
 use fief_model::{
     labels::tilde_path,
     settings::{AccentSetting, AppearanceSetting, Settings},
@@ -186,6 +189,8 @@ impl SettingsView {
             }
         });
         cx.observe_global::<SettingsGlobal>(|_, cx| cx.notify())
+            .detach();
+        cx.observe_global::<appearance::GlobalAppearance>(|_, cx| cx.notify())
             .detach();
         Self {
             focus: cx.focus_handle(),
@@ -393,6 +398,42 @@ impl SettingsView {
         )
     }
 
+    fn refresh_rate_choices(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = theme(cx);
+        let current = cx.global::<SettingsGlobal>().0.refresh_rate;
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(RefreshRate::ALL.map(|rate| {
+                let hz = u32::from(rate);
+                let id = format!("refresh-rate-{hz}");
+                let label = format!("{hz} Hz");
+                let selected = rate == current;
+                crate::widgets::button_box(id.clone(), label)
+                    .debug_selector(|| id)
+                    .border_1()
+                    .border_color(hsla(if selected {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    }))
+                    .when(selected, |option| {
+                        option
+                            .bg(hsla(theme.accent))
+                            .text_color(hsla(theme.on_accent))
+                    })
+                    .when(!selected, |option| {
+                        option
+                            .cursor_pointer()
+                            .hover(|style| style.bg(hsla(theme.raised)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.save_change(|settings| settings.refresh_rate = rate, cx);
+                            }))
+                    })
+            }))
+    }
+
     fn accent_choices(&self, cx: &Context<Self>) -> impl IntoElement {
         let appearance = cx.global::<GlobalAppearance>().0;
         let current = cx.global::<SettingsGlobal>().0.accent;
@@ -553,6 +594,7 @@ impl Render for SettingsView {
             .text_size(px(13.))
             .child(section("Appearance").child(self.appearance_choices(cx)))
             .child(section("Accent Color").child(self.accent_choices(cx)))
+            .child(section("Refresh rate").child(self.refresh_rate_choices(cx)))
             .child(
                 section("Start folder")
                     .child(

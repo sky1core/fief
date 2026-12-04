@@ -4,7 +4,7 @@ use std::{
     io,
     mem::MaybeUninit,
     os::{
-        fd::{FromRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     path::PathBuf,
@@ -50,6 +50,36 @@ pub(crate) struct Process {
 impl Process {
     pub(crate) fn started_at(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_micros(self.started_unix_us)
+    }
+}
+
+pub(crate) struct Execution {
+    pid: i32,
+    group: i32,
+    started_at: SystemTime,
+    exec: OwnedFd,
+}
+
+impl Execution {
+    pub(crate) fn watch(pid: i32, group: i32, started_at: SystemTime) -> Option<Self> {
+        Some(Self {
+            pid,
+            group,
+            started_at,
+            exec: watch_exec(pid as u32).ok()?,
+        })
+    }
+
+    pub(crate) fn matches(&self, pid: i32, group: i32, started_at: SystemTime) -> bool {
+        if (pid, group, started_at) != (self.pid, self.group, self.started_at) {
+            return false;
+        }
+        let mut fd = libc::pollfd {
+            fd: self.exec.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut fd, 1, 0) == 0 }
     }
 }
 
@@ -165,16 +195,34 @@ pub(crate) fn session_id(pid: i32) -> Option<i32> {
     (session > 0).then_some(session)
 }
 
-const PROC_UID_ONLY: u32 = 4;
 const PROC_FLAG_CONTROLT: u32 = 0x80;
 
 pub(crate) fn user_processes(euid: u32, command: &str) -> Option<Vec<UserProcess>> {
-    let pids = listed_pids(PROC_UID_ONLY, euid)?;
-    (!pids.is_empty()).then(|| {
-        pids.into_iter()
+    let mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_UID,
+        euid as i32,
+    ];
+    let candidates = kernel_entries(&mib, |entry| {
+        let name = CStr::from_bytes_until_nul(&entry[KINFO_PROC_COMM])
+            .ok()?
+            .to_bytes();
+        let name = &name[..name.len().min(libc::MAXCOMLEN - 1)];
+        (name == command.as_bytes() && entry[KINFO_PROC_STAT] != ZOMBIE).then(|| {
+            i32::from_ne_bytes(
+                entry[KINFO_PROC_PID..KINFO_PROC_PID + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+    })?;
+    Some(
+        candidates
+            .into_iter()
             .filter_map(|pid| user_process(pid, euid, Some(command)))
-            .collect()
-    })
+            .collect(),
+    )
 }
 
 fn listed_pids(kind: u32, argument: u32) -> Option<Vec<i32>> {
@@ -269,11 +317,7 @@ pub(crate) fn writable_files(pid: i32) -> Option<impl Iterator<Item = PathBuf>> 
 fn file_descriptors(pid: i32) -> Option<Vec<libc::proc_fdinfo>> {
     let list =
         |buffer, size| unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, buffer, size) };
-    let bytes = list(ptr::null_mut(), 0);
-    if bytes <= 0 {
-        return None;
-    }
-    let mut capacity = bytes / libc::PROC_PIDLISTFD_SIZE + 16;
+    let mut capacity = 64i32;
     loop {
         let mut fds = Vec::<libc::proc_fdinfo>::with_capacity(capacity as usize);
         let size = capacity.checked_mul(libc::PROC_PIDLISTFD_SIZE)?;

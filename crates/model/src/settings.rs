@@ -1,7 +1,10 @@
 use crate::developer_caches::CacheSettings;
 use crate::stored::{self, Loaded};
 use crate::trash::TrashSettings;
-use fief_core::{protocol, theme::AccentPalette};
+use fief_core::{
+    protocol::{self, RefreshRate},
+    theme::AccentPalette,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -62,6 +65,8 @@ pub struct Settings {
     #[serde(default = "default_audible_bell")]
     pub audible_bell: bool,
     #[serde(default)]
+    pub refresh_rate: RefreshRate,
+    #[serde(default)]
     pub caches: CacheSettings,
     #[serde(default)]
     pub trash: TrashSettings,
@@ -95,6 +100,7 @@ impl Settings {
             option_as_meta: default_option_as_meta(),
             scrollback_lines: default_scrollback_lines(),
             audible_bell: default_audible_bell(),
+            refresh_rate: RefreshRate::default(),
             caches: CacheSettings::default(),
             trash: TrashSettings::default(),
         }
@@ -197,6 +203,7 @@ mod tests {
                 option_as_meta: true,
                 scrollback_lines: 10_000,
                 audible_bell: true,
+                refresh_rate: RefreshRate::Hz10,
                 caches: CacheSettings::default(),
                 trash: TrashSettings::default(),
             },
@@ -284,6 +291,35 @@ mod tests {
             assert!(!fixture.path().exists());
             assert_eq!(fs::read_to_string(moved_to).unwrap(), json);
         }
+    }
+
+    #[test]
+    fn refresh_rates_round_trip_and_default_to_ten_hz() {
+        let fixture = SettingsFixture::new(r#"{"start_folder":"/work"}"#);
+        let path = fixture.path();
+        let defaults = Settings::defaults(Path::new("/work"));
+        assert_eq!(defaults.refresh_rate, RefreshRate::Hz10);
+        for rate in RefreshRate::ALL {
+            let saved = defaults
+                .save_change(Some(&path), |settings| settings.refresh_rate = rate)
+                .unwrap();
+            let Loaded::Saved(reloaded) = Settings::load(&path).unwrap() else {
+                panic!("settings with a supported refresh rate should load");
+            };
+            assert_eq!(reloaded, saved);
+        }
+    }
+
+    #[test]
+    fn an_unsupported_refresh_rate_is_moved_aside() {
+        let json = r#"{"start_folder":"/work","refresh_rate":24}"#;
+        let fixture = SettingsFixture::new(json);
+        let path = fixture.path();
+        let Loaded::Invalid { moved_to, .. } = Settings::load(&path).unwrap() else {
+            panic!("settings with an unsupported refresh rate should be moved aside");
+        };
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(moved_to).unwrap(), json);
     }
 
     #[test]

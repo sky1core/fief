@@ -4,13 +4,51 @@ use std::{
     hash::{DefaultHasher, Hasher},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LINK_BYTES: usize = 4096;
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
 const MESSAGE_CONTINUES: u32 = 1 << 31;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+#[repr(u32)]
+pub enum RefreshRate {
+    Hz60 = 60,
+    Hz30 = 30,
+    Hz15 = 15,
+    #[default]
+    Hz10 = 10,
+    Hz5 = 5,
+}
+
+impl RefreshRate {
+    pub const ALL: [Self; 5] = [Self::Hz60, Self::Hz30, Self::Hz15, Self::Hz10, Self::Hz5];
+
+    pub const fn interval(self) -> Duration {
+        Duration::from_nanos(1_000_000_000_u64.div_ceil(self as u64))
+    }
+}
+
+impl From<RefreshRate> for u32 {
+    fn from(rate: RefreshRate) -> Self {
+        rate as Self
+    }
+}
+
+impl TryFrom<u32> for RefreshRate {
+    type Error = &'static str;
+
+    fn try_from(hz: u32) -> Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|&rate| u32::from(rate) == hz)
+            .ok_or("unsupported refresh rate")
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SessionId(pub String);
@@ -152,6 +190,7 @@ pub enum ClientMessage {
         only_if_empty: bool,
     },
     SetAppearance(Appearance),
+    SetRefreshRate(RefreshRate),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -458,11 +497,76 @@ pub struct Frame {
 }
 
 pub fn write_message<W: Write, T: Serialize>(writer: &mut W, message: &T) -> io::Result<()> {
-    write_records(writer, message, false)
+    write_records(writer, message, false)?;
+    writer.flush()
 }
 
 pub fn write_frame<W: Write>(writer: &mut W, frame: Frame) -> io::Result<()> {
+    write_frame_unflushed(writer, frame)?;
+    writer.flush()
+}
+
+pub fn write_frame_unflushed<W: Write>(writer: &mut W, frame: Frame) -> io::Result<()> {
     write_records(writer, &HostMessage::Frame(frame), true)
+}
+
+struct WireBuffer<'a>(&'a mut Vec<u8>);
+
+impl postcard::ser_flavors::Flavor for WireBuffer<'_> {
+    type Output = ();
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.0.push(byte);
+        Ok(())
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn append_host_message(wire: &mut Vec<u8>, message: &HostMessage) -> io::Result<()> {
+    let start = wire.len();
+    let body_start = start + size_of::<u32>();
+    wire.resize(body_start, 0);
+    if let Err(error) = postcard::serialize_with_flavor(message, WireBuffer(wire)) {
+        wire.truncate(start);
+        return Err(io::Error::other(error));
+    }
+    let len = wire.len() - body_start;
+    if len > MAX_MESSAGE_BYTES && !matches!(message, HostMessage::Frame(_)) {
+        wire.truncate(start);
+        return Err(message_too_large());
+    }
+
+    let records = len.div_ceil(MAX_MESSAGE_BYTES).max(1);
+    wire.resize(wire.len() + (records - 1) * size_of::<u32>(), 0);
+    for record in (0..records).rev() {
+        let offset = record * MAX_MESSAGE_BYTES;
+        let count = (len - offset).min(MAX_MESSAGE_BYTES);
+        let src = body_start + offset;
+        let dest = src + record * size_of::<u32>();
+        if record != 0 {
+            wire.copy_within(src..src + count, dest);
+        }
+        wire[dest - size_of::<u32>()..dest]
+            .copy_from_slice(&record_header(count, record + 1 < records));
+    }
+    Ok(())
+}
+
+fn message_too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "message too large")
+}
+
+fn record_header(len: usize, continues: bool) -> [u8; 4] {
+    let flags = if continues { MESSAGE_CONTINUES } else { 0 };
+    (len as u32 | flags).to_le_bytes()
 }
 
 pub fn write_client_message<W: Write>(writer: &mut W, message: &ClientMessage) -> io::Result<()> {
@@ -470,7 +574,8 @@ pub fn write_client_message<W: Write>(writer: &mut W, message: &ClientMessage) -
         writer,
         message,
         matches!(message, ClientMessage::Input { .. }),
-    )
+    )?;
+    writer.flush()
 }
 
 fn write_records(
@@ -480,25 +585,17 @@ fn write_records(
 ) -> io::Result<()> {
     let body = postcard::to_stdvec(message).map_err(io::Error::other)?;
     if !allow_continuation && body.len() > MAX_MESSAGE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "message too large",
-        ));
+        return Err(message_too_large());
     }
     if body.is_empty() {
         writer.write_all(&0u32.to_le_bytes())?;
     }
     let mut chunks = body.chunks(MAX_MESSAGE_BYTES).peekable();
     while let Some(chunk) = chunks.next() {
-        let flags = if chunks.peek().is_some() {
-            MESSAGE_CONTINUES
-        } else {
-            0
-        };
-        writer.write_all(&(chunk.len() as u32 | flags).to_le_bytes())?;
+        writer.write_all(&record_header(chunk.len(), chunks.peek().is_some()))?;
         writer.write_all(chunk)?;
     }
-    writer.flush()
+    Ok(())
 }
 
 pub fn read_message<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
@@ -618,6 +715,24 @@ mod tests {
         .unwrap();
         assert_eq!(client, current);
         assert_eq!(host, current);
+    }
+
+    #[test]
+    fn client_refresh_rates_round_trip_and_unsupported_values_are_rejected() {
+        for rate in RefreshRate::ALL {
+            let message = ClientMessage::SetRefreshRate(rate);
+            let mut wire = Vec::new();
+            write_client_message(&mut wire, &message).unwrap();
+            assert_eq!(read_client_message(&mut wire.as_slice()).unwrap(), message);
+
+            *wire.last_mut().unwrap() = 24;
+            assert_eq!(
+                read_client_message(&mut wire.as_slice())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+            );
+        }
     }
 
     #[test]

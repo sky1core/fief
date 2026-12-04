@@ -34,6 +34,5 @@ pub(super) fn refresh(cx: &mut App) {
     });
     if cx.try_global::<GlobalAppearance>() != Some(&appearance) {
         cx.set_global(appearance);
-        cx.refresh_windows();
     }
 }

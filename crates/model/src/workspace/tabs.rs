@@ -300,14 +300,9 @@ impl Workspace {
             .find(|entry| entry.id == tab)
     }
 
-    pub(super) fn set_tab_restore(&mut self, pane: PaneId, tab: TabId, restore: Restore) -> bool {
-        if let Some(tab) = self.tab_mut(pane, tab)
-            && tab.restore.as_ref() != Some(&restore)
-        {
-            tab.restore = Some(restore);
-            return true;
-        }
-        false
+    pub(super) fn find_session_tab_mut(&mut self, session: &SessionId) -> Option<&mut Tab> {
+        let (pane, tab) = self.find_session(session)?;
+        self.tab_mut(pane, tab)
     }
 
     pub fn focused_tab(&self) -> Option<&Tab> {

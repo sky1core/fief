@@ -1,8 +1,8 @@
-use super::Session;
+use super::{Session, metadata::ForegroundTarget};
 use crate::{lock, pty};
 use fief_core::protocol::Resume;
 use fief_external::{
-    process_terminal::InputMode,
+    process_terminal::{InputMode, ProcessTerminal},
     shell_integration::{CommandReport, MultilineRestore, RunningCommand},
     terminal::{self, submits_a_line},
 };
@@ -13,7 +13,47 @@ use std::{
 };
 
 pub(super) const TYPEAHEAD_POLL: Duration = Duration::from_millis(50);
-pub(super) const STARTUP_RESTORE_TARGET_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_RESTORE_TARGET_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) struct StartupRestore {
+    deadline: Instant,
+    inner_shell: Option<ProcessTerminal>,
+    checked_at_deadline: bool,
+}
+
+impl StartupRestore {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + STARTUP_RESTORE_TARGET_TIMEOUT,
+            inner_shell: None,
+            checked_at_deadline: false,
+        }
+    }
+
+    fn readiness(
+        &mut self,
+        now: Instant,
+        refresh: impl FnOnce(ProcessTerminal) -> Option<ForegroundTarget>,
+        discover: impl FnOnce() -> ForegroundTarget,
+        ready: impl Fn(ForegroundTarget) -> std::io::Result<Option<bool>>,
+    ) -> std::io::Result<Option<bool>> {
+        if (now < self.deadline || self.checked_at_deadline)
+            && let Some(target) = self.inner_shell.and_then(refresh)
+            && matches!(ready(target), Ok(Some(false)))
+        {
+            return Ok(Some(false));
+        }
+        let target = discover();
+        let readiness = ready(target);
+        self.inner_shell = if matches!(readiness, Ok(Some(false))) {
+            target.inner_shell()
+        } else {
+            None
+        };
+        self.checked_at_deadline |= now >= self.deadline;
+        readiness
+    }
+}
 
 pub(super) struct Restoring {
     resume: Resume,
@@ -186,7 +226,7 @@ impl Session {
     pub(super) fn type_restored_line(
         &self,
         master: &File,
-        startup_target_deadline: Option<Instant>,
+        startup_target: Option<&mut StartupRestore>,
         now: Instant,
     ) -> Typeahead {
         let mut emulator = lock(&self.emulator);
@@ -203,11 +243,16 @@ impl Session {
         let bracketed = emulator.bracketed_paste_enabled();
         let multiline = resume.line.contains(['\n', '\t']);
         let waiting_for_paste = multiline && !bracketed;
-        let startup_ready = if let Some(deadline) = startup_target_deadline {
-            let target = self.startup_foreground_target(master, pty::foreground_group(master));
-            match target.startup_restore_ready(master, waiting_for_paste) {
+        let startup_ready = if let Some(startup) = startup_target {
+            let outer_group = pty::foreground_group(master);
+            match startup.readiness(
+                now,
+                |terminal| ForegroundTarget::refresh_inner_shell(self.pid, terminal, outer_group),
+                || self.startup_foreground_target(master, outer_group),
+                |target| target.startup_restore_ready(master, waiting_for_paste),
+            ) {
                 Ok(Some(ready)) => Some(ready),
-                Ok(None) if now < deadline => return Typeahead::Waiting,
+                Ok(None) if now < startup.deadline => return Typeahead::Waiting,
                 Ok(None) | Err(_) => {
                     *restoring = None;
                     return Typeahead::Ended;
@@ -254,4 +299,90 @@ pub(super) fn shell_line_editor(master: &File, pid: i32) -> bool {
 
 pub(super) fn line_editor_mode(mode: &InputMode) -> bool {
     !mode.canonical && (!mode.cr_to_nl || mode.nl_to_cr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_restore_reuses_a_waiting_shell_and_checks_replacements_before_typing() {
+        let start = Instant::now();
+        let mut startup = StartupRestore::new(start);
+        let listening = ProcessTerminal {
+            pid: 10,
+            device: 5,
+            foreground_group: Some(10),
+        };
+        let busy = ProcessTerminal {
+            foreground_group: Some(11),
+            ..listening
+        };
+        let replacement = ProcessTerminal {
+            pid: 12,
+            device: 6,
+            foreground_group: Some(12),
+        };
+        let target = |terminal| ForegroundTarget::inner_terminal(Some(1), terminal, Some(true));
+        let ready = |target: ForegroundTarget| {
+            Ok(target
+                .inner_shell()
+                .map(|shell| shell.foreground_group == Some(shell.pid)))
+        };
+
+        assert_eq!(
+            startup
+                .readiness(start, |_| None, || target(busy), ready)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            startup
+                .readiness(
+                    start + TYPEAHEAD_POLL,
+                    |previous| {
+                        assert_eq!(previous, busy);
+                        Some(target(busy))
+                    },
+                    || panic!("a known busy shell can be checked by PID"),
+                    ready,
+                )
+                .unwrap(),
+            Some(false),
+        );
+        assert_eq!(
+            startup
+                .readiness(
+                    start + TYPEAHEAD_POLL * 2,
+                    |_| Some(target(listening)),
+                    || target(replacement),
+                    ready,
+                )
+                .unwrap(),
+            Some(true),
+        );
+        assert!(startup.inner_shell.is_none());
+
+        let ambiguous = ForegroundTarget::inner_terminal(Some(1), replacement, None);
+        assert_eq!(
+            startup
+                .readiness(start + TYPEAHEAD_POLL * 3, |_| None, || ambiguous, ready,)
+                .unwrap(),
+            None,
+        );
+        assert!(startup.inner_shell.is_none());
+
+        startup.inner_shell = Some(busy);
+        assert_eq!(
+            startup
+                .readiness(
+                    start + STARTUP_RESTORE_TARGET_TIMEOUT,
+                    |_| panic!("at the deadline check discovery before ending"),
+                    || ambiguous,
+                    ready,
+                )
+                .unwrap(),
+            None,
+        );
+    }
 }

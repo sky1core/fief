@@ -14,11 +14,12 @@ use crate::{
 };
 use fief_core::{
     protocol::{
-        AgentProgram, AgentStatus, BlockKind, Cell as TerminalCell, CellSide, ClientMessage, Frame,
-        FrameLine, GitHead, GitInfo, GridSize, HostMessage, Hyperlink, LineWrap, MAX_LINK_BYTES,
-        ProgramState, ProgramStatus, QuitProgram, Resume, RunningProgram, ScrollRequest,
-        SelectAction, SelectionKind, SelectionSpan, SessionId, SessionInfo, Style,
-        TerminalMode as Mode, ViewPoint, read_host_message, write_frame,
+        AgentProgram, AgentStatus, BlockKind, Cell as TerminalCell, CellSide, ClientMessage,
+        Cursor, CursorShape, FindStep, Frame, FrameLine, GitHead, GitInfo, GridSize, HostMessage,
+        Hyperlink, LineWrap, MAX_LINK_BYTES, ProgramState, ProgramStatus, QuitProgram, RefreshRate,
+        Resume, RunningProgram, ScrollRequest, SelectAction, SelectionKind, SelectionSpan,
+        SessionId, SessionInfo, Style, TerminalMode as Mode, ViewPoint, read_host_message,
+        write_frame,
     },
     theme::Appearance,
 };
@@ -31,7 +32,7 @@ use fief_model::{
         DIVIDER_THICKNESS, Workspace,
         focus::PaneFocus,
         persistence::load_startup,
-        restore::{Restore, update_session_restore},
+        restore::{Restore, RestoreChange},
         split::Axis,
         split::Node,
         tabs::PaneId,
@@ -41,12 +42,13 @@ use fief_model::{
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, AtlasKey, AtlasTile, Bounds, ClipboardItem, DevicePixels,
-    EntityInputHandler, HeadlessAppContext, InputEvent, KeyContext, KeyDownEvent, KeyUpEvent,
-    Keystroke, MenuItem, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    Entity, EntityInputHandler, HeadlessAppContext, InputEvent, KeyContext, KeyDownEvent,
+    KeyUpEvent, Keystroke, MenuItem, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, NoopTextSystem, OsAction, ParentElement, Pixels, PlatformAtlas,
     PlatformHeadlessRenderer, PlatformInput, Point, Quad, Scene, ScrollDelta, ScrollWheelEvent,
     Size, Styled, StyledText, TestAppContext, TouchPhase, VisualTestContext, WindowBounds,
-    WindowHandle, WindowOptions, div, linear_color_stop, linear_gradient, point, px, size,
+    WindowHandle, WindowOptions, WindowVisibility, canvas, div, linear_color_stop, linear_gradient,
+    point, px, size,
 };
 use std::{
     borrow::Cow,
@@ -276,6 +278,23 @@ impl Gui {
         gui
     }
 
+    fn with_split(cx: &mut TestAppContext, first: &SessionInfo, second: &SessionInfo) -> Self {
+        let state = StateDir::new();
+        let mut workspace = state.load_layout();
+        workspace
+            .split(PaneId(1), Axis::Horizontal, START.into())
+            .unwrap();
+        PaneFocus::default().record(&mut workspace, PaneId(1));
+        assign_saved_sessions(
+            &mut workspace,
+            &[(TabId(1), &first.id), (TabId(2), &second.id)],
+        );
+        state.store_layout(&workspace);
+        let mut gui = Self::open(cx, state, false);
+        gui.feed(HostMessage::Sessions(vec![first.clone(), second.clone()]));
+        gui
+    }
+
     fn refresh(&mut self) {
         self.window.run_until_parked();
         self.window.update(|window, cx| {
@@ -326,7 +345,7 @@ impl Gui {
         let bounds = self
             .window
             .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("element {selector} is missing"));
+            .unwrap_or_else(|| panic!("element {selector} is missing from the rendered frame"));
         assert!(
             bounds.size.width > px(0.) && bounds.size.height > px(0.),
             "{selector}: {bounds:?}"
@@ -344,6 +363,10 @@ impl Gui {
 
     fn click(&mut self, selector: &'static str) {
         let position = self.bounds(selector).center();
+        self.click_at(position);
+    }
+
+    fn click_at(&mut self, position: Point<Pixels>) {
         self.window
             .simulate_mouse_move(position, None, Modifiers::none());
         self.window.simulate_click(position, Modifiers::none());
@@ -1041,16 +1064,7 @@ fn captured_link_menu_handles_escape_and_restores_terminal_focus(cx: &mut TestAp
         }]
     );
     gui.window.simulate_keystrokes("enter");
-    assert_eq!(
-        gui.terminal_requests(),
-        [
-            ClientMessage::Select {
-                session: info.id.clone(),
-                action: SelectAction::Clear,
-            },
-            input(&info.id, b"\r"),
-        ]
-    );
+    assert_eq!(gui.terminal_requests(), [input(&info.id, b"\r")]);
 }
 
 #[gpui::test]
@@ -1966,6 +1980,32 @@ fn copy_action_and_menu_follow_selection_and_kitty_mode(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn an_open_terminal_menu_tracks_mode_only_frames(cx: &mut TestAppContext) {
+    let info = session("menu-mode");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let mut frame = Gui::terminal_frame(
+        &info.id,
+        grid,
+        mouse_capture(),
+        false,
+        None,
+        &[("output", &[])],
+    );
+    gui.feed(HostMessage::Frame(frame.clone()));
+    let position = gui.cell(1, 1, grid);
+    gui.secondary_click(position);
+    let copy = gui.bounds("context-menu-Copy").center();
+
+    frame.full = false;
+    frame.lines.clear();
+    frame.mode = frame.mode | Mode::DISAMBIGUATE_ESC_CODES;
+    gui.feed(HostMessage::Frame(frame));
+    gui.window.simulate_click(copy, Modifiers::none());
+    assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1b[99;9u")]);
+}
+
+#[gpui::test]
 fn wheel_routes_to_cursor_keys_mouse_reports_or_scrollback(cx: &mut TestAppContext) {
     let info = session("wheel");
     let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
@@ -1976,10 +2016,7 @@ fn wheel_routes_to_cursor_keys_mouse_reports_or_scrollback(cx: &mut TestAppConte
         (alternate, vec![input(&info.id, b"\x1bOA\x1bOA")]),
         (
             alternate | mouse_capture(),
-            vec![
-                input(&info.id, b"\x1b[<64;2;2M"),
-                input(&info.id, b"\x1b[<64;2;2M"),
-            ],
+            vec![input(&info.id, b"\x1b[<64;2;2M\x1b[<64;2;2M")],
         ),
         (
             Mode::empty(),
@@ -1998,6 +2035,277 @@ fn wheel_routes_to_cursor_keys_mouse_reports_or_scrollback(cx: &mut TestAppConte
         });
         assert_eq!(gui.terminal_requests(), expected);
     }
+}
+
+#[gpui::test]
+fn a_key_clears_visible_and_pending_selections_before_sending_input(cx: &mut TestAppContext) {
+    let info = session("selection-before-key");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(&info.id, grid, Mode::empty(), true);
+    gui.window.simulate_keystrokes("enter");
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            select(&info.id, SelectAction::Clear),
+            input(&info.id, b"\r"),
+        ]
+    );
+
+    gui.frame(&info.id, grid, Mode::empty(), false);
+    gui.window.simulate_keystrokes("enter");
+    assert_eq!(gui.terminal_requests(), [input(&info.id, b"\r")]);
+
+    gui.window.simulate_keystrokes("cmd-a enter");
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            select(&info.id, SelectAction::All),
+            select(&info.id, SelectAction::Clear),
+            input(&info.id, b"\r"),
+        ]
+    );
+}
+
+#[gpui::test]
+fn selection_drag_stops_scrolling_at_the_history_boundary(cx: &mut TestAppContext) {
+    let info = session("drag-history");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let start = gui.cell(2, 2, grid);
+    let above = point(start.x, gui.bounds("pane-body-1").top() - px(2.));
+    let mut frame = Gui::terminal_frame(&info.id, grid, Mode::empty(), false, None, &[]);
+    frame.history_size = 1;
+    gui.feed(HostMessage::Frame(frame.clone()));
+
+    gui.window
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    gui.window
+        .simulate_mouse_move(above, Some(MouseButton::Left), Modifiers::none());
+    assert!(gui.terminal_requests().iter().any(|request| matches!(
+        request,
+        ClientMessage::Select {
+            action: SelectAction::Start { .. },
+            ..
+        }
+    )));
+    let interval = Duration::from_millis(50);
+    gui.advance_clock(interval);
+    let requests = gui.terminal_requests();
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [
+                ClientMessage::Scroll {
+                    scroll: ScrollRequest::Lines(1),
+                    ..
+                },
+                ClientMessage::Select {
+                    action: SelectAction::Extend { .. },
+                    ..
+                },
+            ]
+        ),
+        "{requests:?}"
+    );
+
+    frame.full = false;
+    frame.display_offset = 1;
+    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.advance_clock(3 * interval);
+    assert!(gui.terminal_requests().is_empty());
+
+    frame.history_size += 1;
+    gui.feed(HostMessage::Frame(frame));
+    gui.advance_clock(interval);
+    assert!(gui.terminal_requests().iter().any(|request| matches!(
+        request,
+        ClientMessage::Scroll {
+            scroll: ScrollRequest::Lines(1),
+            ..
+        }
+    )));
+}
+
+#[gpui::test]
+fn ready_host_messages_preserve_order_and_only_publish_badge_count_changes(
+    cx: &mut TestAppContext,
+) {
+    let visible = session("visible");
+    let mut target = session("attention");
+    let mut gui = Gui::with_tabs(cx, &[visible, target.clone()]);
+    let platform = Rc::new(RecordingPlatform::default());
+    cx.update(|cx| cx.set_global(AppPlatform(platform.clone())));
+    target.status = Some(ProgramStatus {
+        state: ProgramState::Blocked,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    gui.host
+        .send(HostMessage::SessionChanged(Box::new(target.clone())));
+    target.pid += 1;
+    gui.host
+        .send(HostMessage::SessionChanged(Box::new(target.clone())));
+    target.status.as_mut().unwrap().state = ProgramState::Error;
+    gui.host
+        .send(HostMessage::SessionChanged(Box::new(target.clone())));
+    gui.host
+        .send(HostMessage::SessionRemoved(target.id.clone()));
+    gui.refresh();
+
+    let calls = platform.0.borrow();
+    let badge_counts: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::Badge(count) => Some(*count),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(badge_counts, [1, 0]);
+    let posted: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::Post(id, _, body) if id == &target.id => Some(body.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(posted.len(), 2, "{calls:?}");
+    assert_ne!(posted[0], posted[1]);
+    assert!(matches!(calls.last(), Some(PlatformCall::Badge(0))));
+}
+
+#[gpui::test]
+fn an_older_find_result_cannot_replace_the_newer_query_or_its_highlight(cx: &mut TestAppContext) {
+    let info = session("find-results");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let match_cell = gui.cell(1, 0, grid);
+    let mut frame = Gui::terminal_frame(&info.id, grid, Mode::empty(), false, None, &[("ab", &[])]);
+    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.window.simulate_keystrokes("cmd-f a");
+    gui.refresh();
+    gui.window.simulate_keystrokes("b");
+    gui.refresh();
+    let queries: Vec<_> = gui
+        .requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientMessage::Find {
+                session,
+                query,
+                step: FindStep::Refine,
+            } if session == info.id => Some(query),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queries, ["a", "ab"]);
+
+    gui.host.send(HostMessage::FindResult {
+        session: info.id.clone(),
+        found: false,
+    });
+    gui.window.run_until_parked();
+    assert_eq!(
+        gui.window
+            .update(|window, cx| window.simulate_next_frame(cx)),
+        0
+    );
+    frame.full = false;
+    frame.lines.clear();
+    frame.selection = Some(SelectionSpan {
+        start: (0, 0),
+        end: (0, 1),
+    });
+    frame.has_selection = true;
+    gui.host.send(HostMessage::FindResult {
+        session: info.id,
+        found: true,
+    });
+    gui.feed(HostMessage::Frame(frame));
+    gui.window.update(|window, _| {
+        let point = match_cell.scale(window.scale_factor());
+        assert!(window.painted_quads().iter().any(|quad| {
+            quad.background == hsla(Appearance::Dark.theme().selection).into()
+                && quad.bounds.contains(&point)
+        }));
+    });
+}
+
+#[gpui::test]
+fn ordered_frames_keep_unchanged_rows_and_update_selection_and_link_hover(cx: &mut TestAppContext) {
+    let info = session("frame-deltas");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let mut initial = Gui::terminal_frame(
+        &info.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("https://example.com", &[]), ("abc", &[]), ("outside", &[])],
+    );
+    let old_color = 0x489063;
+    let new_color = 0x787dda;
+    initial.styles[0].bg = Some(old_color);
+    initial.cursor = Some(Cursor {
+        row: 0,
+        col: 0,
+        visible_shape: Some(CursorShape::Block),
+    });
+    gui.feed(HostMessage::Frame(initial.clone()));
+    let row = [
+        gui.cell(4, 0, grid),
+        gui.cell(2, 1, grid),
+        gui.cell(3, 2, grid),
+    ];
+    let selection = gui.cell(1, 1, grid);
+    let cursor = gui.cell(0, 1, grid);
+    gui.window
+        .simulate_mouse_move(row[0], None, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+
+    let mut metadata = initial;
+    metadata.full = false;
+    let mut changed_row = metadata.lines.remove(1);
+    metadata.lines.clear();
+    metadata.mode = Mode::BRACKETED_PASTE;
+    metadata.history_size += 1;
+    gui.host.send(HostMessage::Frame(metadata.clone()));
+
+    let mut delta = metadata;
+    delta.styles[0].bg = Some(new_color);
+    changed_row.cells[0].ch = 'X';
+    delta.lines.push(changed_row);
+    delta.selection = Some(SelectionSpan {
+        start: (1, 1),
+        end: (1, 1),
+    });
+    delta.has_selection = true;
+    delta.cursor.as_mut().unwrap().row = 1;
+    gui.host.send(HostMessage::Frame(delta));
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+
+    gui.window.update(|window, _| {
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        let painted = |point: Point<Pixels>, color| {
+            quads.iter().any(|quad| {
+                quad.background == hsla(color).into() && quad.bounds.contains(&point.scale(scale))
+            })
+        };
+        let theme = Appearance::Dark.theme();
+        assert!(painted(row[0], old_color));
+        assert!(painted(row[1], new_color));
+        assert!(painted(row[2], old_color));
+        assert!(painted(selection, theme.selection));
+        assert!(painted(cursor, theme.cursor));
+    });
 }
 
 #[gpui::test]
@@ -2205,27 +2513,27 @@ fn floating_pane_blocks_clicks_on_covered_sidebar_rows(cx: &mut TestAppContext) 
         uncovered.clone(),
         covered.clone(),
     ]));
+    let covered_row = gui.bounds("session-b-covered");
+    let uncovered_row = gui.bounds("session-a-uncovered");
     gui.click("status-floating");
-
-    let row = gui.bounds("session-b-covered");
     let frame = gui.bounds("floating-pane");
     let handle = gui.bounds("floating-move-area").center();
     gui.drag(
         handle,
-        handle + point(-frame.left(), row.top() - px(30.) - frame.top()),
+        handle + point(-frame.left(), covered_row.top() - px(30.) - frame.top()),
     );
 
     gui.requests();
-    gui.click("session-b-covered");
+    gui.click_at(covered_row.center());
     assert!(!gui.requests().iter().any(|request| {
         matches!(request, ClientMessage::Attach { session, .. } if session == &covered.id)
     }));
-    assert!(gui.bounds("pane-body-2").contains(&row.center()));
+    assert!(gui.bounds("pane-body-2").contains(&covered_row.center()));
     assert!(
         !gui.bounds("floating-pane")
-            .contains(&gui.bounds("session-a-uncovered").center())
+            .contains(&uncovered_row.center())
     );
-    gui.click("session-a-uncovered");
+    gui.click_at(uncovered_row.center());
     gui.attachment(&uncovered.id);
 }
 
@@ -3381,6 +3689,7 @@ fn seen_done_clears_the_sidebar_and_tab_badges(cx: &mut TestAppContext) {
     let label_inset =
         |gui: &mut Gui| gui.bounds("label-finished").left() - gui.bounds("tab-2").left();
     let bare_inset = label_inset(&mut gui);
+    let location = gui.bounds("sidebar-location-finished-finished");
     finished.status = Some(ProgramStatus {
         state: ProgramState::Done,
         kind: None,
@@ -3393,7 +3702,6 @@ fn seen_done_clears_the_sidebar_and_tab_badges(cx: &mut TestAppContext) {
     gui.feed(HostMessage::SessionChanged(Box::new(finished.clone())));
     let row = gui.bounds("session-finished");
     let status = gui.bounds("sidebar-status-Done");
-    let location = gui.bounds("sidebar-location-finished-finished");
     assert!(row.contains(&status.center()));
     assert!((status.center().y - row.center().y).abs() <= px(1.));
     assert!(location.center().y < row.top());
@@ -3406,9 +3714,14 @@ fn seen_done_clears_the_sidebar_and_tab_badges(cx: &mut TestAppContext) {
     }));
     finished.status.as_mut().unwrap().seen = true;
     gui.feed(HostMessage::SessionChanged(Box::new(finished)));
+    assert_eq!(gui.bounds("session-finished"), row);
     assert!(gui.window.debug_bounds("sidebar-status-Done").is_none());
-    assert_eq!(gui.bounds("sidebar-location-finished-finished"), location);
     assert_eq!(label_inset(&mut gui), bare_inset);
+
+    gui.window
+        .simulate_mouse_move(location.center(), None, Modifiers::none());
+    gui.refresh();
+    assert_eq!(gui.bounds("sidebar-location-finished-finished"), location);
 }
 
 #[gpui::test]
@@ -3566,10 +3879,237 @@ fn open_tab_tooltip_follows_the_restored_session(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn cached_session_chrome_updates_after_output_in_another_pane(cx: &mut TestAppContext) {
+    let first = session("first");
+    let mut second = session("second");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    let requests = gui.requests();
+    let first_grid = requests
+        .iter()
+        .find_map(|request| match request {
+            ClientMessage::Attach { session, size } if *session == first.id => Some(*size),
+            _ => None,
+        })
+        .unwrap();
+    let sidebar = gui.bounds("sidebar-sessions");
+    let second_tab = gui.bounds("tab-2");
+    let status_line = gui.bounds("status-line");
+    let chrome_color = hsla(Appearance::Dark.theme().chrome);
+    let painted_chrome = |gui: &mut Gui| {
+        gui.window.update(|window, _| {
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background == chrome_color.into())
+                .map(|quad| quad.bounds)
+                .collect::<Vec<_>>()
+        })
+    };
+    let before_output = painted_chrome(&mut gui);
+    let mut unchanged_display = second.clone();
+    unchanged_display.pid += 1;
+    gui.host
+        .send(HostMessage::SessionChanged(Box::new(unchanged_display)));
+    gui.host.send(HostMessage::Frame(Gui::terminal_frame(
+        &first.id,
+        first_grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("output", &[])],
+    )));
+    gui.refresh();
+    assert!(!before_output.is_empty());
+    assert_eq!(painted_chrome(&mut gui), before_output);
+    assert!(gui.window.debug_bounds("session-second").is_none());
+    assert!(gui.window.debug_bounds("tab-2").is_none());
+    assert!(gui.window.debug_bounds("status-line").is_none());
+
+    second.title = Some("new conversation".into());
+    gui.host
+        .send(HostMessage::SessionChanged(Box::new(second.clone())));
+    gui.refresh();
+    assert!(sidebar.contains(&gui.bounds("label-new conversation").center()));
+
+    second.cwd = Some(PathBuf::from("/gui/renamed"));
+    gui.host
+        .send(HostMessage::SessionChanged(Box::new(second.clone())));
+    gui.refresh();
+    assert!(second_tab.contains(&gui.bounds("label-renamed").center()));
+
+    second.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: Some(42),
+        seen: false,
+    });
+    gui.host
+        .send(HostMessage::SessionChanged(Box::new(second.clone())));
+    gui.refresh();
+    assert!(second_tab.contains(&gui.bounds("working-spinner-14").center()));
+    assert!(sidebar.contains(&gui.bounds("sidebar-status-Working 42%").center()));
+
+    gui.window.simulate_keystrokes("cmd-]");
+    gui.refresh();
+    assert!(status_line.contains(&gui.bounds("label-/gui/renamed").center()));
+
+    let group = gui.bounds("sidebar-group-second").center();
+    gui.window.simulate_click(group, Modifiers::none());
+    gui.refresh();
+    second.status.as_mut().unwrap().progress = Some(78);
+    gui.host.send(HostMessage::SessionChanged(Box::new(second)));
+    gui.refresh();
+    assert!(sidebar.contains(&gui.bounds("sidebar-summary-Working 78%").center()));
+    assert!(
+        gui.window
+            .debug_bounds("sidebar-status-Working 78%")
+            .is_none()
+    );
+    let collapsed_head = gui.bounds("working-spinner-head-16");
+    gui.advance_clock(Duration::from_millis(100));
+    assert_ne!(gui.bounds("working-spinner-head-16"), collapsed_head);
+}
+
+#[gpui::test]
+fn cached_terminal_repaints_for_focus_font_theme_and_split_size(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    let sidebar = gui.bounds("sidebar-sessions");
+    let tab = gui.bounds("tab-bar-2");
+    let status = gui.bounds("status-line");
+    let left_area = gui.bounds("pane-body-1");
+    let right_area = gui.bounds("pane-body-2");
+    let scale = gui.window.update(|window, _| window.scale_factor());
+    let requests = gui.requests();
+    let mut frames = [&first, &second].map(|info| {
+        let grid = requests
+            .iter()
+            .find_map(|request| match request {
+                ClientMessage::Attach { session, size } if *session == info.id => Some(*size),
+                _ => None,
+            })
+            .unwrap();
+        let mut frame =
+            Gui::terminal_frame(&info.id, grid, Mode::empty(), true, None, &[("abc", &[])]);
+        frame.cursor = Some(Cursor {
+            row: 0,
+            col: 1,
+            visible_shape: Some(CursorShape::Block),
+        });
+        frame
+    });
+    let quads = |gui: &mut Gui| gui.window.update(|window, _| window.painted_quads());
+    let cursors = |gui: &mut Gui| {
+        let color = hsla(Appearance::Dark.theme().cursor);
+        let mut cursors: Vec<_> = quads(gui)
+            .into_iter()
+            .filter(|quad| quad.background == color.into() || quad.border_color == color)
+            .collect();
+        cursors.sort_by_key(|quad| quad.bounds.left());
+        cursors.dedup_by_key(|quad| quad.bounds);
+        let [left, right]: [Quad; 2] = cursors.try_into().unwrap();
+        (left, right)
+    };
+    for frame in &frames {
+        gui.host.send(HostMessage::Frame(frame.clone()));
+    }
+    gui.refresh();
+    let (left, right) = cursors(&mut gui);
+    assert!(left.border_color.is_transparent());
+    assert!(!right.border_color.is_transparent());
+
+    frames[0].cursor.as_mut().unwrap().col += 1;
+    gui.host.send(HostMessage::Frame(frames[0].clone()));
+    gui.refresh();
+    let (updated_left, cached_right) = cursors(&mut gui);
+    assert!(updated_left.bounds.left() > left.bounds.left());
+    assert_eq!(cached_right.bounds, right.bounds);
+    assert_eq!(cached_right.border_color, right.border_color);
+
+    let right_position = right_area.center();
+    gui.window.simulate_click(right_position, Modifiers::none());
+    gui.refresh();
+    let (left, right) = cursors(&mut gui);
+    assert!(!left.border_color.is_transparent());
+    assert!(right.border_color.is_transparent());
+
+    gui.window.simulate_keystrokes("cmd-=");
+    gui.refresh();
+    let (larger_left, larger_right) = cursors(&mut gui);
+    assert!(larger_left.bounds.size.height > left.bounds.size.height);
+    assert!(larger_right.bounds.size.height > right.bounds.size.height);
+
+    cx.update(|cx| {
+        crate::preferences::save_change(
+            |settings| {
+                settings.appearance = fief_model::settings::AppearanceSetting::Light;
+            },
+            cx,
+        )
+        .unwrap()
+    });
+    gui.refresh();
+    let theme = Appearance::Light.theme();
+    let light_quads = quads(&mut gui);
+    for (region, area, color) in [
+        ("sidebar", sidebar, theme.chrome),
+        ("tab bar", tab, theme.tab_strip),
+        ("status line", status, theme.chrome),
+    ] {
+        let center = area.center().scale(scale);
+        assert!(
+            light_quads
+                .iter()
+                .any(|quad| quad.background == hsla(color).into() && quad.bounds.contains(&center)),
+            "{region} did not repaint with the light theme"
+        );
+    }
+    for area in [left_area, right_area] {
+        let area = area.scale(scale);
+        assert!(light_quads.iter().any(|quad| {
+            quad.background == hsla(theme.selection).into() && area.contains(&quad.bounds.center())
+        }));
+    }
+
+    gui.requests();
+    let divider = point(
+        (left_area.right() + right_area.left()) / 2.,
+        left_area.center().y,
+    );
+    gui.window
+        .simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
+    gui.window.simulate_mouse_move(
+        divider + point(px(70.), px(0.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    gui.refresh();
+    let new_left = gui.bounds("pane-body-1");
+    let new_right = gui.bounds("pane-body-2");
+    assert!(new_left.size.width > left_area.size.width);
+    assert!(new_right.left() > right_area.left());
+    let requests = gui.requests();
+    for info in [first, second] {
+        let id = &info.id;
+        assert!(
+            requests.iter().any(
+                |request| matches!(request, ClientMessage::Resize { session, .. } if session == id)
+            ),
+            "{requests:?}"
+        );
+    }
+}
+
+#[gpui::test]
 fn working_badges_rotate_together_and_stop_when_idle(cx: &mut TestAppContext) {
     let mut first = session("first");
     first.cwd = None;
     let mut gui = Gui::with_tabs(cx, &[first.clone()]);
+    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.refresh_rate = RefreshRate::Hz30);
     assert!(!cx.dispatcher.advance_clock_to_next_timer());
     first.status = Some(ProgramStatus {
         state: ProgramState::Working,
@@ -3590,8 +4130,18 @@ fn working_badges_rotate_together_and_stop_when_idle(cx: &mut TestAppContext) {
     assert!(gui.bounds("tab-1").contains(&tab.center()));
 
     let offsets = |gui: &mut Gui| {
-        let sidebar_head = gui.bounds("working-spinner-head-16").center() - sidebar.center();
-        let tab_head = gui.bounds("working-spinner-head-14").center() - tab.center();
+        let sidebar_head = gui
+            .window
+            .debug_bounds("working-spinner-head-16")
+            .unwrap()
+            .center()
+            - sidebar.center();
+        let tab_head = gui
+            .window
+            .debug_bounds("working-spinner-head-14")
+            .unwrap()
+            .center()
+            - tab.center();
         (sidebar_head, tab_head)
     };
     let initial = offsets(&mut gui);
@@ -3606,26 +4156,412 @@ fn working_badges_rotate_together_and_stop_when_idle(cx: &mut TestAppContext) {
     }
     assert!(sidebar_head.x > initial.0.x && tab_head.x > initial.1.x);
 
-    let executor = gui.window.executor();
-    executor.advance_clock(Duration::from_millis(100));
-    gui.window.run_until_parked();
-    assert_eq!(offsets(&mut gui), (sidebar_head, tab_head));
-    assert!(!cx.dispatcher.advance_clock_to_next_timer());
-    gui.refresh();
-    assert_ne!(offsets(&mut gui), (sidebar_head, tab_head));
+    let mut previous = (sidebar_head, tab_head);
+    for _ in 0..11 {
+        gui.advance_clock(Duration::from_millis(100));
+        let current = offsets(&mut gui);
+        assert_ne!(current, previous);
+        previous = current;
+    }
+    assert_eq!(previous, initial);
 
     first.status.as_mut().unwrap().state = ProgramState::Idle;
     gui.feed(HostMessage::SessionChanged(Box::new(first)));
     assert!(gui.window.debug_bounds("working-spinner-16").is_none());
     assert!(gui.window.debug_bounds("working-spinner-14").is_none());
-    executor.advance_clock(Duration::from_millis(100));
-    gui.window.run_until_parked();
+    gui.advance_clock(Duration::from_millis(100));
     assert!(!cx.dispatcher.advance_clock_to_next_timer());
     assert_eq!(
         gui.window
             .update(|window, cx| window.simulate_next_frame(cx)),
         0
     );
+}
+
+struct FrameCounter {
+    root: Entity<Root>,
+    frames: Rc<Cell<usize>>,
+}
+
+impl gpui::Render for FrameCounter {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let frames = self.frames.clone();
+        div().size_full().child(self.root.clone()).child(
+            canvas(
+                |_, _, _| (),
+                move |_, (), _, _| frames.set(frames.get() + 1),
+            )
+            .absolute()
+            .size_full(),
+        )
+    }
+}
+
+#[gpui::test]
+fn settings_apply_the_refresh_rate_to_the_connected_host_and_working_badges(
+    cx: &mut TestAppContext,
+) {
+    let mut info = session("working");
+    info.cwd = None;
+    let mut gui = Gui::with_tabs(cx, &[info.clone()]);
+    assert_eq!(
+        gui.requests().first(),
+        Some(&ClientMessage::SetRefreshRate(RefreshRate::Hz10)),
+    );
+
+    let frames = Rc::new(Cell::new(0));
+    gui.window.update(|window, cx| {
+        let root = window.root::<Root>().unwrap().unwrap();
+        window.replace_root(cx, |_, _| FrameCounter {
+            root,
+            frames: frames.clone(),
+        });
+    });
+    info.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    gui.feed(HostMessage::SessionChanged(Box::new(info)));
+    let spinner = gui.bounds("working-spinner-14").center();
+    let settings_handle = cx.update(|cx| {
+        let main = cx.windows()[0];
+        settings::open(cx);
+        cx.windows()
+            .into_iter()
+            .find(|window| *window != main)
+            .unwrap()
+    });
+    let mut settings = VisualTestContext::from_window(settings_handle, cx);
+    settings.update(|window, cx| window.simulate_next_frame(cx));
+    for selector in [
+        "refresh-rate-60",
+        "refresh-rate-30",
+        "refresh-rate-15",
+        "refresh-rate-10",
+        "refresh-rate-5",
+    ] {
+        assert!(settings.debug_bounds(selector).is_some());
+    }
+    let choose = |settings: &mut VisualTestContext, selector| {
+        let point = settings.debug_bounds(selector).unwrap().center();
+        settings.simulate_mouse_move(point, None, Modifiers::none());
+        settings.simulate_click(point, Modifiers::none());
+        settings.run_until_parked();
+        settings.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    choose(&mut settings, "refresh-rate-5");
+    gui.refresh();
+    assert_eq!(
+        gui.requests(),
+        [ClientMessage::SetRefreshRate(RefreshRate::Hz5)]
+    );
+    let Loaded::Saved(saved) = Settings::load(&gui.state.0.join("settings.json")).unwrap() else {
+        panic!("the refresh rate should be saved");
+    };
+    assert_eq!(saved.refresh_rate, RefreshRate::Hz5);
+
+    let check_phase = |gui: &mut Gui, step| {
+        let angle = std::f32::consts::TAU * step as f32 / 12.;
+        let expected = point(px(4.9 * angle.sin()), px(-4.9 * angle.cos()));
+        let offset = gui.bounds("working-spinner-head-14").center() - spinner;
+        assert!((f32::from(offset.x - expected.x)).abs() < 1.);
+        assert!((f32::from(offset.y - expected.y)).abs() < 1.);
+    };
+    for step in [2, 4] {
+        let before = frames.get();
+        gui.advance_clock(Duration::from_millis(199));
+        assert_eq!(frames.get(), before);
+        gui.advance_clock(Duration::from_millis(1));
+        assert_eq!(frames.get(), before + 1);
+        check_phase(&mut gui, step);
+    }
+
+    choose(&mut settings, "refresh-rate-30");
+    gui.refresh();
+    assert_eq!(
+        gui.requests(),
+        [ClientMessage::SetRefreshRate(RefreshRate::Hz30)]
+    );
+    let before = frames.get();
+    gui.advance_clock(Duration::from_millis(99));
+    assert_eq!(frames.get(), before);
+    gui.advance_clock(Duration::from_millis(1));
+    assert_eq!(frames.get(), before + 1);
+    check_phase(&mut gui, 5);
+}
+
+#[gpui::test]
+fn working_badges_share_frames_with_output_in_another_pane(cx: &mut TestAppContext) {
+    let mut first = session("working");
+    let second = session("output");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.refresh_rate = RefreshRate::Hz30);
+    let grid = gui.attachment(&second.id);
+    let frames = Rc::new(Cell::new(0));
+    gui.window.update(|window, cx| {
+        let root = window.root::<Root>().unwrap().unwrap();
+        window.replace_root(cx, |_, _| FrameCounter {
+            root,
+            frames: frames.clone(),
+        });
+    });
+
+    first.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    gui.feed(HostMessage::SessionChanged(Box::new(first)));
+    let spinner = gui
+        .window
+        .debug_bounds("working-spinner-14")
+        .unwrap()
+        .center();
+    assert!(gui.window.debug_bounds("working-spinner-head-14").is_some());
+
+    let mut step = 0;
+    for elapsed in (20..=1_200).step_by(20) {
+        let previous = frames.get();
+        gui.advance_clock(Duration::from_millis(20));
+        assert_eq!(frames.get(), previous, "extra frame at {elapsed} ms");
+        if elapsed % 40 != 0 {
+            continue;
+        }
+        let line = format!("output at {elapsed} ms");
+        gui.frame_with_text(
+            &second.id,
+            grid,
+            Mode::empty(),
+            false,
+            None,
+            &[(&line, &[])],
+        );
+        assert_eq!(frames.get(), previous + 1, "output at {elapsed} ms");
+        let expected_step = elapsed / 100;
+        let head = gui.window.debug_bounds("working-spinner-head-14");
+        if expected_step != step {
+            let angle = std::f32::consts::TAU * expected_step as f32 / 12.;
+            let offset = head.unwrap().center() - spinner;
+            let expected = point(px(4.9 * angle.sin()), px(-4.9 * angle.cos()));
+            assert!(
+                (f32::from(offset.x - expected.x)).abs() < 1.
+                    && (f32::from(offset.y - expected.y)).abs() < 1.,
+                "spinner at {elapsed} ms: {offset:?}, expected {expected:?}",
+            );
+            step = expected_step;
+        } else {
+            assert!(head.is_none(), "spinner view repainted at {elapsed} ms");
+        }
+    }
+
+    let previous = frames.get();
+    gui.advance_clock(Duration::from_millis(99));
+    assert_eq!(frames.get(), previous);
+    gui.advance_clock(Duration::from_millis(1));
+    assert_eq!(frames.get(), previous + 1);
+    assert!(gui.window.debug_bounds("working-spinner-head-14").is_some());
+}
+
+#[gpui::test]
+fn working_badges_at_five_hertz_keep_their_position_between_updates(cx: &mut TestAppContext) {
+    let mut first = session("working");
+    let second = session("output");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.refresh_rate = RefreshRate::Hz5);
+    let grid = gui.attachment(&second.id);
+    first.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    gui.feed(HostMessage::SessionChanged(Box::new(first)));
+    let center = gui.bounds("working-spinner-14").center();
+    let mut head = gui.bounds("working-spinner-head-14");
+
+    for step in 1..=4 {
+        gui.advance_clock(Duration::from_millis(100));
+        if step % 2 == 0 {
+            head = gui.bounds("working-spinner-head-14");
+            let angle = std::f32::consts::TAU * step as f32 / 12.;
+            let offset = head.center() - center;
+            assert!((f32::from(offset.x) - 4.9 * angle.sin()).abs() < 1.);
+            assert!((f32::from(offset.y) + 4.9 * angle.cos()).abs() < 1.);
+        }
+        let line = format!("output {step}");
+        gui.frame_with_text(
+            &second.id,
+            grid,
+            Mode::empty(),
+            false,
+            None,
+            &[(&line, &[])],
+        );
+        if let Some(repainted) = gui.window.debug_bounds("working-spinner-head-14") {
+            assert_eq!(repainted, head, "spinner moved after {} ms", step * 100);
+        }
+    }
+}
+
+#[gpui::test]
+fn working_badges_leave_unrelated_views_cached_and_accept_updates(cx: &mut TestAppContext) {
+    let mut first = session("first");
+    first.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut second = session("second");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    let grid = gui.attachment(&second.id);
+    let right = gui.bounds("pane-body-2");
+    let sidebar = gui.bounds("sidebar-sessions");
+    let old_head = gui.bounds("working-spinner-head-14");
+
+    let cell_background = 0xc06020;
+    let painted_background = |gui: &mut Gui, color| {
+        gui.window.update(|window, _| {
+            let area = right.scale(window.scale_factor());
+            window.painted_quads().iter().any(|quad| {
+                quad.background == hsla(color).into() && area.contains(&quad.bounds.center())
+            })
+        })
+    };
+    let mut frame = Gui::terminal_frame(
+        &second.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("https://example.com", &[])],
+    );
+    frame.styles[0].bg = Some(cell_background);
+    gui.feed(HostMessage::Frame(frame.clone()));
+    let cell = right.origin + point(px(12.), px(10.));
+    gui.window
+        .simulate_mouse_move(cell, None, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+    assert!(painted_background(&mut gui, cell_background));
+
+    gui.advance_clock(Duration::from_millis(100));
+    let new_head = gui.window.debug_bounds("working-spinner-head-14").unwrap();
+    assert_ne!(new_head, old_head);
+    for selector in [
+        "session-second",
+        "tab-bar-2",
+        "status-line",
+        "terminal-link-hover",
+    ] {
+        assert!(
+            gui.window.debug_bounds(selector).is_none(),
+            "{selector} was rendered"
+        );
+    }
+    assert!(painted_background(&mut gui, cell_background));
+
+    let updated_background = 0x204090;
+    frame.lines[0].cells.truncate(1);
+    frame.styles[0].bg = Some(updated_background);
+    second.title = Some("New title".into());
+    gui.host.send(HostMessage::Frame(frame));
+    gui.host.send(HostMessage::SessionChanged(Box::new(second)));
+    gui.refresh();
+    assert!(sidebar.contains(&gui.bounds("label-New title").center()));
+    assert!(painted_background(&mut gui, updated_background));
+    assert!(!painted_background(&mut gui, cell_background));
+
+    gui.advance_clock(Duration::from_millis(100));
+    assert_ne!(gui.bounds("working-spinner-head-14"), new_head);
+    assert!(painted_background(&mut gui, updated_background));
+}
+
+#[gpui::test]
+fn working_badges_pause_when_window_is_hidden_and_resume_when_visible(cx: &mut TestAppContext) {
+    let mut info = session("working");
+    info.cwd = None;
+    info.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut gui = Gui::with_tabs(cx, &[info]);
+    let head = gui.bounds("working-spinner-head-14");
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Hidden);
+    gui.advance_clock(Duration::from_millis(100));
+    assert_eq!(gui.bounds("working-spinner-head-14"), head);
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Visible);
+    gui.refresh();
+    assert_eq!(gui.bounds("working-spinner-head-14"), head);
+    gui.advance_clock(Duration::from_millis(100));
+    assert_ne!(gui.bounds("working-spinner-head-14"), head);
+}
+
+#[gpui::test]
+fn working_badges_rotate_in_tab_list_when_the_working_tab_is_clipped(cx: &mut TestAppContext) {
+    let mut sessions: [_; 12] = std::array::from_fn(|index| session(&format!("session-{index}")));
+    sessions[0].cwd = None;
+    sessions[11].status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    gui.window.simulate_resize(size(px(640.), px(720.)));
+    gui.refresh();
+    gui.window.simulate_keystrokes("cmd-b");
+    gui.refresh();
+    assert!(gui.bounds("tab-strip-1").right() <= gui.bounds("tab-12").left());
+    gui.advance_clock(Duration::from_millis(100));
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+
+    gui.click("tab-list-1");
+    let head = gui.bounds("working-spinner-head-14");
+    assert!(gui.bounds("tab-list-item-12").contains(&head.center()));
+    gui.advance_clock(Duration::from_millis(100));
+    assert_ne!(gui.bounds("working-spinner-head-14"), head);
+    assert!(gui.window.debug_bounds("tab-bar-1").is_none());
+
+    let body = gui.bounds("pane-body-1").center();
+    gui.window
+        .simulate_mouse_move(body, None, Modifiers::none());
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    gui.advance_clock(Duration::from_millis(600));
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
 }
 
 #[gpui::test]
@@ -3930,11 +4866,11 @@ fn dragging_nested_dividers_resizes_only_the_target_split(cx: &mut TestAppContex
     let pane_bounds = |gui: &mut Gui| -> [Bounds<Pixels>; 3] {
         let border = crate::geometry::PANE_BORDER;
         let inset = point(border, border);
-        std::array::from_fn(|index| {
-            let bar = ["tab-bar-1", "tab-bar-2", "tab-bar-3"][index];
+        pane_bodies.map(|selector| {
+            let body = gui.bounds(selector);
             Bounds::from_corners(
-                gui.bounds(bar).origin - inset,
-                gui.bounds(pane_bodies[index]).bottom_right() + inset,
+                body.origin - inset - point(px(0.), px(crate::geometry::TAB_BAR_HEIGHT)),
+                body.bottom_right() + inset,
             )
         })
     };
@@ -4030,7 +4966,7 @@ fn startup_recreates_missing_sessions_from_the_saved_tabs(cx: &mut TestAppContex
     };
     let mut first = session(&workspace.focused_tab().unwrap().session.0);
     first.cwd = Some(first_cwd.clone());
-    assert!(update_session_restore(&mut workspace, &first));
+    assert!(workspace.update_session_restore(&first) == RestoreChange::Folder);
     workspace.add_tab(
         Some(left),
         SessionId("old-second".into()),
@@ -5224,7 +6160,6 @@ fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppCont
             .expect("the Settings window should open")
     });
     let mut settings = VisualTestContext::from_window(settings_handle, cx);
-    settings.simulate_resize(size(px(560.), px(1200.)));
     let click = |cache: &mut VisualTestContext, selector| {
         let point = cache.debug_bounds(selector).unwrap().center();
         cache.simulate_mouse_move(point, None, Modifiers::none());
@@ -5275,8 +6210,7 @@ fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppCont
     assert_eq!(saved.trash.period.count.get(), 12);
     assert!(!saved.trash.automatic);
 
-    settings.run_until_parked();
-    settings.update(|window, cx| window.simulate_next_frame(cx));
+    scroll_settings_to_bottom(&mut settings);
     click(&mut settings, "trash-period-count");
     settings.simulate_keystrokes("cmd-right");
     settings.simulate_input("3");
@@ -5300,12 +6234,11 @@ fn enabling_automatic_trash_empty_saves_the_visible_period(cx: &mut TestAppConte
             .unwrap()
     });
     let mut settings = VisualTestContext::from_window(handle, cx);
-    settings.simulate_resize(size(px(560.), px(1200.)));
     let frame = |settings: &mut VisualTestContext| {
         settings.run_until_parked();
         settings.update(|window, cx| window.simulate_next_frame(cx));
     };
-    frame(&mut settings);
+    scroll_settings_to_bottom(&mut settings);
     let click = |settings: &mut VisualTestContext, selector| {
         let point = settings.debug_bounds(selector).unwrap().center();
         settings.simulate_mouse_move(point, None, Modifiers::none());
@@ -5453,13 +6386,7 @@ fn trash_permission_denial_offers_full_disk_access_settings_in_both_windows(
     let mut settings = VisualTestContext::from_window(settings_handle, cx);
     cx.run_until_parked();
     assert_eq!(cx.opened_url(), None);
-    settings.update(|window, cx| window.simulate_next_frame(cx));
-    settings.simulate_event(ScrollWheelEvent {
-        position: point(px(10.), px(100.)),
-        delta: ScrollDelta::Lines(point(0., -200.)),
-        modifiers: Modifiers::none(),
-        touch_phase: TouchPhase::Moved,
-    });
+    scroll_settings_to_bottom(&mut settings);
     click_full_disk_access_settings(&mut settings);
     assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
 
@@ -5472,6 +6399,19 @@ fn trash_permission_denial_offers_full_disk_access_settings_in_both_windows(
         .unwrap();
     click_full_disk_access_settings(&mut VisualTestContext::from_window(cache, cx));
     assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
+}
+
+fn scroll_settings_to_bottom(settings: &mut VisualTestContext) {
+    settings.run_until_parked();
+    settings.update(|window, cx| window.simulate_next_frame(cx));
+    settings.simulate_event(ScrollWheelEvent {
+        position: point(px(10.), px(100.)),
+        delta: ScrollDelta::Lines(point(0., -200.)),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
+    settings.run_until_parked();
+    settings.update(|window, cx| window.simulate_next_frame(cx));
 }
 
 #[cfg(target_os = "macos")]

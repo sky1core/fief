@@ -38,21 +38,7 @@ impl Root {
         }
         let folder = folder.map(ToOwned::to_owned);
         self.disk_space.change_folder(folder);
-        if self.disk_space.folder.is_none() {
-            self.disk_space.refresh_timer = None;
-        } else if self.disk_space.refresh_timer.is_none() {
-            self.disk_space.refresh_timer = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(REFRESH_INTERVAL).await;
-                    if this
-                        .update(cx, |root, cx| root.disk_space.start_query(cx))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }));
-        }
+        self.disk_space.refresh_timer = None;
         self.disk_space.start_query(cx);
     }
 }
@@ -83,6 +69,16 @@ impl DiskSpace {
         let Some(folder) = self.begin_query() else {
             return;
         };
+        let timer = cx.background_executor().timer(REFRESH_INTERVAL);
+        self.refresh_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |root, cx| {
+                if let Some(task) = root.disk_space.refresh_timer.take() {
+                    task.detach();
+                }
+                root.disk_space.start_query(cx);
+            });
+        }));
         let query_folder = folder.clone();
         let query = cx
             .background_executor()
@@ -113,6 +109,9 @@ impl DiskSpace {
                 if self.label != label {
                     self.label = label;
                     cx.notify();
+                }
+                if self.refresh_timer.is_none() {
+                    self.start_query(cx);
                 }
             }
             None => {}

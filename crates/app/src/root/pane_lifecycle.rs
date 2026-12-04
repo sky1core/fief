@@ -1,4 +1,5 @@
 use super::find::FindSlot;
+use super::render::RootRegionView;
 use crate::geometry::FLOATING_INNER_RADIUS;
 use crate::{
     preferences::SettingsGlobal,
@@ -11,7 +12,7 @@ use fief_model::{
 };
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Focusable, ScrollHandle, Window, px};
 
-use super::{PaneView, Root};
+use super::{PaneView, Root, RootRegion};
 
 impl Root {
     pub(crate) fn focused_terminal_handle(&self, cx: &App) -> Option<FocusHandle> {
@@ -27,6 +28,23 @@ impl Root {
 
     pub(crate) fn pane_terminal(&self, id: PaneId) -> &Entity<TerminalPane> {
         &self.panes[&id].terminal
+    }
+
+    pub(crate) fn pane_tab_bar(&self, id: PaneId, cx: &App) -> impl gpui::IntoElement {
+        use gpui::{IntoElement, Styled};
+        let view = self.panes[&id].tab_bar.clone();
+        if view.read(cx).animated_tabs() {
+            return view.into_any_element();
+        }
+        view.cached(
+            gpui::div()
+                .w_full()
+                .h(px(crate::geometry::TAB_BAR_HEIGHT))
+                .flex_shrink_0()
+                .style()
+                .clone(),
+        )
+        .into_any_element()
     }
 
     pub(crate) fn tab_strip_scroll(&self, id: PaneId) -> ScrollHandle {
@@ -76,7 +94,7 @@ impl Root {
         let terminal = cx.new(|cx| {
             let mut terminal = TerminalPane::new(
                 shared,
-                session,
+                session.clone(),
                 font_size,
                 occluding_bounds,
                 bottom_radius,
@@ -91,10 +109,7 @@ impl Root {
             window,
             move |root, _terminal, event: &PaneEvent, window, cx| match event {
                 PaneEvent::Focused => root.pane_did_focus(id, window, cx),
-                PaneEvent::GridMeasured => {
-                    root.create_waiting_tabs(id, cx);
-                    cx.notify();
-                }
+                PaneEvent::GridMeasured => root.create_waiting_tabs(id, cx),
                 PaneEvent::LinkMenu {
                     target,
                     row_top,
@@ -102,10 +117,15 @@ impl Root {
                 } => root.open_link_menu(id, target.clone(), *row_top, *row_height, window, cx),
             },
         );
+        if let Some(session) = &session {
+            self.shown_sessions.insert(session.clone(), id);
+        }
         self.panes.insert(
             id,
             PaneView {
                 terminal,
+                shown_session: session,
+                tab_bar: RootRegionView::new(RootRegion::TabBar(id), cx),
                 tab_scroll: ScrollHandle::new(),
                 reveal_active_tab: true,
                 find: FindSlot::default(),
@@ -149,6 +169,17 @@ impl Root {
             .and_then(|session| self.session_info(session))
             .and_then(|info| info.agent_program);
         let view = self.panes.get_mut(&id).expect("pane has a view");
+        if view.shown_session != session {
+            if let Some(previous) = &view.shown_session
+                && self.shown_sessions.get(previous) == Some(&id)
+            {
+                self.shown_sessions.remove(previous);
+            }
+            if let Some(session) = &session {
+                self.shown_sessions.insert(session.clone(), id);
+            }
+            view.shown_session = session.clone();
+        }
         view.find.switch_session(&tab.session);
         view.terminal.update(cx, |terminal, cx| {
             terminal.show_session(session, agent_program, window, cx)
@@ -163,7 +194,12 @@ impl Root {
     }
 
     pub(super) fn remove_pane_view(&mut self, id: PaneId, was_floating: bool) {
-        self.panes.remove(&id);
+        if let Some(view) = self.panes.remove(&id)
+            && let Some(session) = &view.shown_session
+            && self.shown_sessions.get(session) == Some(&id)
+        {
+            self.shown_sessions.remove(session);
+        }
         if was_floating {
             self.cancel_floating_drag();
         } else {
@@ -181,6 +217,6 @@ impl Root {
             pane.terminal
                 .update(cx, |pane, cx| pane.set_font_size(font_size, cx));
         }
-        self.save_later();
+        self.save_later(cx);
     }
 }

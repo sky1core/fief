@@ -1,7 +1,7 @@
 use alacritty_terminal::{
     grid::{Dimensions, GridCell},
-    index::Line,
-    term::{Term, TermMode},
+    index::{Column, Line},
+    term::{Term, TermMode, cell::Flags},
     vte::ansi::{self, Handler},
 };
 use std::path::PathBuf;
@@ -37,9 +37,9 @@ impl LineIndex {
         }
     }
 
-    pub(super) fn set_cwd(&mut self, term: &Term<Listener>, cwd: Option<PathBuf>) {
+    pub(super) fn set_cwd(&mut self, term: &Term<Listener>, cwd: Option<PathBuf>) -> bool {
         if self.cwd == cwd {
-            return;
+            return false;
         }
         self.cwd = cwd;
         self.change = last_written_line(term);
@@ -48,6 +48,7 @@ impl LineIndex {
         } else {
             self.change += self.top;
         }
+        true
     }
 
     pub(super) fn change_in_grid(&self, term: &Term<Listener>) -> u32 {
@@ -126,9 +127,32 @@ fn last_written_line(term: &Term<Listener>) -> i64 {
 pub(super) struct IndexedTerm<'a> {
     pub(super) term: &'a mut Term<Listener>,
     pub(super) index: &'a mut LineIndex,
+    pub(super) damage: &'a mut crate::frame::Damage,
+    pub(super) frame_changed: &'a mut bool,
+    pub(super) input_line: Option<Line>,
 }
 
 impl IndexedTerm<'_> {
+    fn change_frame(&mut self) {
+        *self.frame_changed = true;
+    }
+
+    fn change_rows(&mut self) {
+        self.damage.track_term();
+        self.change_frame();
+    }
+
+    fn change_private_mode(&mut self, mode: ansi::PrivateMode) {
+        use ansi::{NamedPrivateMode as Mode, PrivateMode};
+        match mode {
+            PrivateMode::Named(Mode::SwapScreenAndSetRestoreCursor | Mode::ColumnMode) => {
+                self.change_rows();
+            }
+            PrivateMode::Named(Mode::SyncUpdate) | PrivateMode::Unknown(_) => {}
+            PrivateMode::Named(_) => self.change_frame(),
+        }
+    }
+
     fn count_scroll_up(&mut self, origin: usize, count: usize) {
         if origin != 0 {
             return;
@@ -166,8 +190,9 @@ impl IndexedTerm<'_> {
 }
 
 macro_rules! forward {
-    ($($method:ident($($arg:ident: $ty:ty),*);)*) => {
+    ($($method:ident($($arg:ident: $ty:ty),*) $(=> $change:ident)?;)*) => {
         $(fn $method(&mut self, $($arg: $ty),*) {
+            $(self.$change();)?
             self.term.$method($($arg),*);
         })*
     };
@@ -175,7 +200,22 @@ macro_rules! forward {
 
 impl Handler for IndexedTerm<'_> {
     fn input(&mut self, ch: char) {
-        let cursor = &self.term.grid().cursor;
+        let grid = self.term.grid();
+        let cursor = &grid.cursor;
+        let line = cursor.point.line;
+        if self.input_line != Some(line) {
+            self.damage.track_row(line);
+            self.input_line = Some(line);
+            *self.frame_changed = true;
+        }
+        if cursor.point.column.0 <= 1
+            && line > grid.topmost_line()
+            && grid[line - 1i32][Column(grid.columns() - 1)]
+                .flags
+                .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            self.damage.track_row(line - 1i32);
+        }
         if cursor.point.line.0 as usize + 1 == self.index.scroll_end
             && self.term.mode().contains(TermMode::LINE_WRAP)
             && (cursor.input_needs_wrap || cursor.point.column.0 + 1 == self.term.columns())
@@ -186,19 +226,28 @@ impl Handler for IndexedTerm<'_> {
             self.count_scroll_up(self.index.scroll_top, 1);
         }
         self.term.input(ch);
+        let current = self.term.grid().cursor.point.line;
+        if current != line {
+            self.damage.track_row(current);
+            self.input_line = Some(current);
+        }
     }
 
     fn linefeed(&mut self) {
+        self.change_rows();
         self.count_linefeed();
         self.term.linefeed();
     }
 
     fn newline(&mut self) {
+        self.change_rows();
         self.count_linefeed();
         self.term.newline();
     }
 
     fn put_tab(&mut self, count: u16) {
+        self.damage.track_row(self.term.grid().cursor.point.line);
+        self.change_rows();
         if self.term.grid().cursor.input_needs_wrap
             && self.term.mode().contains(TermMode::LINE_WRAP)
         {
@@ -208,16 +257,19 @@ impl Handler for IndexedTerm<'_> {
     }
 
     fn scroll_up(&mut self, lines: usize) {
+        self.change_rows();
         self.count_scroll_up(self.index.scroll_top, lines);
         self.term.scroll_up(lines);
     }
 
     fn scroll_down(&mut self, lines: usize) {
+        self.change_rows();
         self.extend_cutoff_after_scroll_down(self.index.scroll_top, lines);
         self.term.scroll_down(lines);
     }
 
     fn reverse_index(&mut self) {
+        self.change_rows();
         if self.term.grid().cursor.point.line.0 as usize == self.index.scroll_top {
             self.extend_cutoff_after_scroll_down(self.index.scroll_top, 1);
         }
@@ -225,6 +277,7 @@ impl Handler for IndexedTerm<'_> {
     }
 
     fn insert_blank_lines(&mut self, lines: usize) {
+        self.change_rows();
         let origin = self.term.grid().cursor.point.line.0 as usize;
         if origin >= self.index.scroll_top {
             self.extend_cutoff_after_scroll_down(origin, lines);
@@ -233,6 +286,7 @@ impl Handler for IndexedTerm<'_> {
     }
 
     fn delete_lines(&mut self, lines: usize) {
+        self.change_rows();
         if self.term.grid().cursor.point.line == Line(0) && self.index.scroll_top == 0 {
             self.count_scroll_up(0, lines);
         }
@@ -240,6 +294,7 @@ impl Handler for IndexedTerm<'_> {
     }
 
     fn clear_screen(&mut self, mode: ansi::ClearMode) {
+        self.change_rows();
         if matches!(mode, ansi::ClearMode::All) {
             if self.term.mode().contains(TermMode::ALT_SCREEN) {
                 self.index.change = 0;
@@ -251,6 +306,7 @@ impl Handler for IndexedTerm<'_> {
     }
 
     fn reset_state(&mut self) {
+        self.change_rows();
         self.term.reset_state();
         self.index.primary_cutoff = None;
         self.index.change = self.index.top;
@@ -259,6 +315,7 @@ impl Handler for IndexedTerm<'_> {
     }
 
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        self.change_rows();
         let rows = self.term.screen_lines();
         let end = bottom.unwrap_or(rows);
         if top < end {
@@ -269,6 +326,7 @@ impl Handler for IndexedTerm<'_> {
     }
 
     fn set_private_mode(&mut self, mode: ansi::PrivateMode) {
+        self.change_private_mode(mode);
         if mode == ansi::NamedPrivateMode::SwapScreenAndSetRestoreCursor.into()
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
         {
@@ -288,6 +346,7 @@ impl Handler for IndexedTerm<'_> {
     }
 
     fn unset_private_mode(&mut self, mode: ansi::PrivateMode) {
+        self.change_private_mode(mode);
         self.term.unset_private_mode(mode);
         if mode == ansi::NamedPrivateMode::SwapScreenAndSetRestoreCursor.into()
             && let Some(primary) = self.index.primary_cutoff.take()
@@ -307,49 +366,49 @@ impl Handler for IndexedTerm<'_> {
 
     forward! {
         set_title(title: Option<String>);
-        set_cursor_style(style: Option<ansi::CursorStyle>);
-        set_cursor_shape(shape: ansi::CursorShape);
-        goto(line: i32, col: usize);
-        goto_line(line: i32);
-        goto_col(col: usize);
-        insert_blank(count: usize);
-        move_up(count: usize);
-        move_down(count: usize);
+        set_cursor_style(style: Option<ansi::CursorStyle>) => change_frame;
+        set_cursor_shape(shape: ansi::CursorShape) => change_frame;
+        goto(line: i32, col: usize) => change_frame;
+        goto_line(line: i32) => change_frame;
+        goto_col(col: usize) => change_frame;
+        insert_blank(count: usize) => change_rows;
+        move_up(count: usize) => change_frame;
+        move_down(count: usize) => change_frame;
         identify_terminal(intermediate: Option<char>);
         device_status(status: usize);
-        move_forward(count: usize);
-        move_backward(count: usize);
-        move_down_and_cr(count: usize);
-        move_up_and_cr(count: usize);
-        backspace();
-        carriage_return();
+        move_forward(count: usize) => change_frame;
+        move_backward(count: usize) => change_frame;
+        move_down_and_cr(count: usize) => change_frame;
+        move_up_and_cr(count: usize) => change_frame;
+        backspace() => change_frame;
+        carriage_return() => change_frame;
         bell();
         substitute();
         set_horizontal_tabstop();
-        erase_chars(count: usize);
-        delete_chars(count: usize);
-        move_backward_tabs(count: u16);
-        move_forward_tabs(count: u16);
+        erase_chars(count: usize) => change_rows;
+        delete_chars(count: usize) => change_rows;
+        move_backward_tabs(count: u16) => change_frame;
+        move_forward_tabs(count: u16) => change_frame;
         save_cursor_position();
-        restore_cursor_position();
-        clear_line(mode: ansi::LineClearMode);
+        restore_cursor_position() => change_frame;
+        clear_line(mode: ansi::LineClearMode) => change_rows;
         clear_tabs(mode: ansi::TabulationClearMode);
         set_tabs(interval: u16);
         terminal_attribute(attr: ansi::Attr);
-        set_mode(mode: ansi::Mode);
-        unset_mode(mode: ansi::Mode);
+        set_mode(mode: ansi::Mode) => change_frame;
+        unset_mode(mode: ansi::Mode) => change_frame;
         report_mode(mode: ansi::Mode);
         report_private_mode(mode: ansi::PrivateMode);
-        set_keypad_application_mode();
-        unset_keypad_application_mode();
+        set_keypad_application_mode() => change_frame;
+        unset_keypad_application_mode() => change_frame;
         set_active_charset(index: ansi::CharsetIndex);
         configure_charset(index: ansi::CharsetIndex, charset: ansi::StandardCharset);
-        set_color(index: usize, color: ansi::Rgb);
+        set_color(index: usize, color: ansi::Rgb) => change_rows;
         dynamic_color_sequence(prefix: String, index: usize, terminator: &str);
-        reset_color(index: usize);
+        reset_color(index: usize) => change_rows;
         clipboard_store(clipboard: u8, data: &[u8]);
         clipboard_load(clipboard: u8, terminator: &str);
-        decaln();
+        decaln() => change_rows;
         push_title();
         pop_title();
         text_area_size_pixels();
@@ -357,9 +416,9 @@ impl Handler for IndexedTerm<'_> {
         set_hyperlink(link: Option<ansi::Hyperlink>);
         set_mouse_cursor_icon(icon: ansi::cursor_icon::CursorIcon);
         report_keyboard_mode();
-        push_keyboard_mode(mode: ansi::KeyboardModes);
-        pop_keyboard_modes(count: u16);
-        set_keyboard_mode(mode: ansi::KeyboardModes, behavior: ansi::KeyboardModesApplyBehavior);
+        push_keyboard_mode(mode: ansi::KeyboardModes) => change_frame;
+        pop_keyboard_modes(count: u16) => change_frame;
+        set_keyboard_mode(mode: ansi::KeyboardModes, behavior: ansi::KeyboardModesApplyBehavior) => change_frame;
         set_modify_other_keys(mode: ansi::ModifyOtherKeys);
         report_modify_other_keys();
         set_scp(path: ansi::ScpCharPath, update: ansi::ScpUpdateMode);

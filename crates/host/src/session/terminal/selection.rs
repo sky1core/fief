@@ -278,7 +278,7 @@ impl Emulator {
             (rows / 2 - first.line.0).clamp(0, grid.history_size() as i32) - offset
         };
         if scroll != 0 {
-            self.term.scroll_display(Scroll::Delta(scroll));
+            self.scroll_display(Scroll::Delta(scroll));
         }
         self.term.selection = Some(selection);
         FindOutcome {
@@ -401,10 +401,8 @@ impl Emulator {
 
 impl Session {
     pub(crate) fn select(&self, action: SelectAction) {
-        let changed = lock(&self.emulator).select(action);
-        if changed {
-            self.mark_dirty();
-        }
+        let mut emulator = lock(&self.emulator);
+        self.mark_interactive(emulator.select(action));
     }
 
     pub(crate) fn find(&self, query: &str, step: FindStep) -> bool {

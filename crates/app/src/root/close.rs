@@ -190,12 +190,12 @@ impl Root {
                             if let Some((pane, current_tab)) = root.workspace.find_session(&session)
                                 && current_tab == tab
                             {
-                                root.end_session(&session);
+                                root.end_session(&session, cx);
                                 root.close_tab(pane, tab, window, cx);
                             }
                         }
                         CloseOrigin::Session => {
-                            root.end_session(&session);
+                            root.end_session(&session, cx);
                             cx.notify();
                         }
                     }

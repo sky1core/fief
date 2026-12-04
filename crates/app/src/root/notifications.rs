@@ -5,20 +5,15 @@ use fief_model::{
     workspace::{tabs::TabState, tabs::has_alert_cleared_on_view},
 };
 use gpui::{App, Context, Task, Window};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use super::Root;
 use crate::preferences::SettingsGlobal;
-use fief_model::notify::badge_count;
-use std::collections::BTreeMap;
-
-pub(super) fn update_dock_badge(sessions: &BTreeMap<SessionId, SessionInfo>, cx: &App) {
-    platform::get(cx).set_badge_count(badge_count(sessions));
-}
 
 #[derive(Default)]
 pub(super) struct Notifications {
-    deferred_notification_posts: HashMap<SessionId, Task<()>>,
+    deferred_notification_posts: Vec<SessionId>,
+    post_timer: Option<Task<()>>,
     pending_notification_session: Option<SessionId>,
 }
 
@@ -57,13 +52,12 @@ impl Root {
 
     pub(super) fn withdraw_all_notifications(&mut self, cx: &App) {
         self.notifications.deferred_notification_posts.clear();
+        self.notifications.post_timer = None;
         platform::get(cx).withdraw_all_notifications();
     }
 
     pub(super) fn withdraw_removed_session_notification(&mut self, session: &SessionId, cx: &App) {
-        self.notifications
-            .deferred_notification_posts
-            .remove(session);
+        self.cancel_notification_post(session);
         platform::get(cx).withdraw_notification(session);
     }
 
@@ -79,9 +73,7 @@ impl Root {
             self.viewed_session(window),
         );
         if change.withdraw || change.post {
-            self.notifications
-                .deferred_notification_posts
-                .remove(&info.id);
+            self.cancel_notification_post(&info.id);
         }
         if change.withdraw
             && (!change.post || platform::get(cx).notification_post_delay().is_some())
@@ -114,6 +106,15 @@ impl Root {
         }
     }
 
+    fn cancel_notification_post(&mut self, session: &SessionId) {
+        self.notifications
+            .deferred_notification_posts
+            .retain(|pending| pending != session);
+        if self.notifications.deferred_notification_posts.is_empty() {
+            self.notifications.post_timer = None;
+        }
+    }
+
     fn defer_notification_post(
         &mut self,
         session: SessionId,
@@ -121,22 +122,29 @@ impl Root {
         window: &Window,
         cx: &Context<Self>,
     ) {
-        let id = session.clone();
-        let post = cx.spawn_in(window, async move |this, cx| {
+        self.notifications.deferred_notification_posts.push(session);
+        if self.notifications.post_timer.is_some() {
+            return;
+        }
+        self.notifications.post_timer = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(delay).await;
                 let next_delay = this.update_in(cx, |root, window, cx| {
-                    if let Some(info) = root.session_info(&session)
-                        && alert_change(None, info, root.viewed_session(window)).post
-                    {
-                        if let Some(delay) = platform::get(cx).notification_post_delay() {
-                            return Some(delay);
-                        }
-                        root.post_session_notification(info, cx);
+                    if let Some(delay) = platform::get(cx).notification_post_delay() {
+                        return Some(delay);
                     }
-                    root.notifications
-                        .deferred_notification_posts
-                        .remove(&session);
+                    if let Some(task) = root.notifications.post_timer.take() {
+                        task.detach();
+                    }
+                    for session in
+                        std::mem::take(&mut root.notifications.deferred_notification_posts)
+                    {
+                        if let Some(info) = root.session_info(&session)
+                            && alert_change(None, info, root.viewed_session(window)).post
+                        {
+                            root.post_session_notification(info, cx);
+                        }
+                    }
                     None
                 });
                 match next_delay {
@@ -144,10 +152,7 @@ impl Root {
                     _ => break,
                 }
             }
-        });
-        self.notifications
-            .deferred_notification_posts
-            .insert(id, post);
+        }));
     }
 
     pub(super) fn viewed_session(&self, window: &Window) -> Option<&SessionId> {

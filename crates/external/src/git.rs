@@ -1,8 +1,9 @@
+use crate::conversation::ParsedFile;
 use fief_core::protocol::{GitHead, GitInfo};
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
     os::unix::{
         ffi::OsStrExt,
@@ -14,20 +15,54 @@ use std::{
 const MAX_METADATA_BYTES: usize = 4096;
 
 #[derive(Default)]
-pub struct GitHeads(HashMap<(u64, u64), Option<GitHead>>);
+pub struct GitHeads {
+    heads: HashMap<(u64, u64), Option<GitHead>>,
+    head_files: HashMap<(u64, u64), ParsedFile<Option<GitHead>>>,
+    workdirs: HashMap<PathBuf, Option<GitInfo>>,
+}
 
 impl GitHeads {
+    pub fn begin_round(&mut self) {
+        self.head_files.retain(|id, _| self.heads.contains_key(id));
+        self.heads.clear();
+        self.workdirs.clear();
+    }
+
     pub fn read_git_info(&mut self, cwd: &Path) -> Option<GitInfo> {
+        if let Some(info) = self.workdirs.get(cwd) {
+            return info.clone();
+        }
+        let info = self.read_workdir(cwd);
+        self.workdirs.insert(cwd.to_owned(), info.clone());
+        info
+    }
+
+    fn read_workdir(&mut self, cwd: &Path) -> Option<GitInfo> {
         let GitLayout {
             root,
             git_dir,
             common_dir,
+            git_dir_id,
         } = read_git_layout(cwd)?;
-        let metadata = fs::metadata(&git_dir).ok()?;
+        let git_dir_id = match git_dir_id {
+            Some(id) => id,
+            None => {
+                let metadata = fs::metadata(&git_dir).ok()?;
+                (metadata.dev(), metadata.ino())
+            }
+        };
         let head = self
-            .0
-            .entry((metadata.dev(), metadata.ino()))
-            .or_insert_with(|| parse_head(&read_metadata(&git_dir.join("HEAD"))?))
+            .heads
+            .entry(git_dir_id)
+            .or_insert_with(|| {
+                self.head_files
+                    .entry(git_dir_id)
+                    .or_default()
+                    .read(&git_dir.join("HEAD"), |file, version| {
+                        Some(parse_head(&read_metadata_bytes(file, version.length)?))
+                    })
+                    .and_then(|(_, head)| head.clone())
+            })
             .clone()?;
         let name = |path: &Path| Some(path.file_name()?.to_str()?.to_owned());
         let (repo, worktree) = match common_dir.as_deref() {
@@ -37,12 +72,12 @@ impl GitHeads {
                 } else {
                     common
                 };
-                (name(repo)?, Some(name(root)?))
+                (name(repo)?, Some(name(&root)?))
             }
-            None => (name(root)?, None),
+            None => (name(&root)?, None),
         };
         Some(GitInfo {
-            root: root.to_owned(),
+            root,
             repo,
             worktree,
             head,
@@ -50,22 +85,23 @@ impl GitHeads {
     }
 }
 
-pub(crate) struct GitLayout<'a> {
-    pub(crate) root: &'a Path,
+pub(crate) struct GitLayout {
+    pub(crate) root: PathBuf,
     pub(crate) git_dir: PathBuf,
     pub(crate) common_dir: Option<PathBuf>,
+    git_dir_id: Option<(u64, u64)>,
 }
 
-pub(crate) fn read_git_layout(cwd: &Path) -> Option<GitLayout<'_>> {
+pub(crate) fn read_git_layout(cwd: &Path) -> Option<GitLayout> {
     find_git_layout(cwd, false)
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn read_worktree_layout(cwd: &Path) -> Option<GitLayout<'_>> {
+pub(crate) fn read_worktree_layout(cwd: &Path) -> Option<GitLayout> {
     find_git_layout(cwd, true)
 }
 
-fn find_git_layout(cwd: &Path, git_file_only: bool) -> Option<GitLayout<'_>> {
+fn find_git_layout(cwd: &Path, git_file_only: bool) -> Option<GitLayout> {
     for root in cwd.ancestors() {
         let entry = root.join(".git");
         let metadata = match fs::symlink_metadata(&entry) {
@@ -106,9 +142,10 @@ fn find_git_layout(cwd: &Path, git_file_only: bool) -> Option<GitLayout<'_>> {
             None
         };
         return Some(GitLayout {
-            root,
+            root: root.to_owned(),
             git_dir,
             common_dir,
+            git_dir_id: metadata.is_dir().then(|| (metadata.dev(), metadata.ino())),
         });
     }
     None
@@ -121,7 +158,14 @@ pub(crate) fn read_metadata(path: &Path) -> Option<Vec<u8>> {
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_METADATA_BYTES as u64 {
+    if !metadata.is_file() {
+        return None;
+    }
+    read_metadata_bytes(&file, metadata.len())
+}
+
+pub(crate) fn read_metadata_bytes(file: &File, length: u64) -> Option<Vec<u8>> {
+    if length > MAX_METADATA_BYTES as u64 {
         return None;
     }
     let mut bytes = Vec::new();

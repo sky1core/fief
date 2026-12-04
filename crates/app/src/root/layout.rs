@@ -1,4 +1,4 @@
-use crate::preferences::start_folder;
+use crate::{preferences::start_folder, terminal_view::TerminalPane};
 use fief_core::protocol::SessionId;
 use fief_model::workspace::{
     drop_target::{TabBarDrop, pane_drop_destination},
@@ -94,10 +94,10 @@ impl Root {
 
     pub(super) fn pane_did_focus(&mut self, id: PaneId, window: &Window, cx: &mut Context<Self>) {
         if self.pane_focus.record(&mut self.workspace, id) {
-            self.save_later();
+            self.save_later(cx);
+            cx.notify();
         }
         self.mark_focused_seen(window);
-        cx.notify();
     }
 
     pub(crate) fn focus_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
@@ -115,7 +115,7 @@ impl Root {
         }
         window.focus(&focus, cx);
         self.mark_focused_seen(window);
-        self.save_later();
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -155,7 +155,7 @@ impl Root {
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.workspace.sidebar_visible = !self.workspace.sidebar_visible;
-        self.save_later();
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -186,14 +186,14 @@ impl Root {
             }
             window.focus(&self.focus, cx);
         }
-        self.save_later();
+        self.save_later(cx);
         cx.notify();
     }
 
     fn sync_floating_visibility(&mut self, id: PaneId, window: &Window, cx: &mut Context<Self>) {
         self.panes[&id]
             .terminal
-            .update(cx, |terminal, _| terminal.invalidate_grid_size());
+            .update(cx, TerminalPane::invalidate_grid_size);
         self.show_active_tab(id, window, cx);
     }
 
@@ -350,8 +350,7 @@ impl Root {
                 self.remove_pane_view(source, floating == Some(source));
             }
             if let Some(view) = self.panes.get(&target) {
-                view.terminal
-                    .update(cx, |terminal, _| terminal.invalidate_grid_size());
+                view.terminal.update(cx, TerminalPane::invalidate_grid_size);
             } else {
                 self.add_pane_view(target, window, cx);
             }
@@ -426,7 +425,7 @@ impl Root {
             self.request_active_tab_reveal(id);
         }
         self.mark_focused_seen(window);
-        self.save_later();
+        self.save_later(cx);
         cx.notify();
     }
 
