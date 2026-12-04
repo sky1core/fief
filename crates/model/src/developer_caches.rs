@@ -120,7 +120,7 @@ impl CacheScan {
             .collect::<Vec<_>>();
 
         progress(CacheKind::Rust);
-        rust_caches(&roots, RUST_SEARCH_DEPTH, |path| {
+        rust_caches(self.tools.home(), &roots, RUST_SEARCH_DEPTH, |path| {
             candidates.extend(Self::directory_candidate(DirectoryKind::Rust, path, cutoff));
         });
 

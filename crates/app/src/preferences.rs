@@ -90,6 +90,7 @@ pub(super) fn save_change(change: impl FnOnce(&mut Settings), cx: &mut App) -> R
     let accent_changed = settings.0.accent != saved.0.accent;
     let automatic_cache_changed = settings.0.caches.automatic != saved.0.caches.automatic;
     let trash_changed = settings.0.trash != saved.0.trash;
+    let trash_enabled = !settings.0.trash.automatic && saved.0.trash.automatic;
     cx.set_global(saved);
     if appearance_changed {
         crate::appearance::apply(cx);
@@ -101,7 +102,7 @@ pub(super) fn save_change(change: impl FnOnce(&mut Settings), cx: &mut App) -> R
         crate::developer_caches::schedule(cx);
     }
     if trash_changed {
-        crate::trash_cleanup::settings_changed(cx);
+        crate::trash_cleanup::settings_changed(trash_enabled, cx);
     }
     Ok(())
 }

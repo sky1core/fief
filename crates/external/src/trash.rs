@@ -26,16 +26,16 @@ const SEARCH_DIRECTORY: OFlags = OFlags::from_bits_retain(libc::O_SEARCH as u32)
 
 #[derive(Default, PartialEq, Eq)]
 pub struct TrashReport {
-    pub permission_denied: bool,
+    pub full_disk_access_denied: bool,
     pub deletion_errors: Vec<String>,
     pub scan_error: Option<String>,
 }
 
 impl TrashReport {
     fn record_read_error(&mut self, error: io::Error) {
-        match error.kind() {
-            io::ErrorKind::PermissionDenied => self.permission_denied = true,
-            io::ErrorKind::NotFound => {}
+        match error.raw_os_error() {
+            Some(libc::EPERM) => self.full_disk_access_denied = true,
+            _ if error.kind() == io::ErrorKind::NotFound => {}
             _ => {
                 self.scan_error.get_or_insert_with(|| error.to_string());
             }
@@ -167,7 +167,6 @@ fn empty_folder(
         return Ok(());
     }
     let mut due = Vec::new();
-    let mut denied = false;
     for entry in Dir::read_from(&folder)? {
         if cancelled() {
             return Ok(());
@@ -181,7 +180,7 @@ fn empty_folder(
             Ok(Some(expected @ (added, _))) if is_due(added) => {
                 due.push((name.to_owned(), expected));
             }
-            Err(_) => denied = true,
+            Err(error) => report.record_read_error(error),
             _ => {}
         }
     }
@@ -195,11 +194,7 @@ fn empty_folder(
                 .push(format!("“{}”: {error}", name.to_string_lossy()));
         }
     }
-    if denied {
-        Err(io::ErrorKind::PermissionDenied.into())
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
 fn remove_item(
@@ -385,6 +380,26 @@ mod tests {
     }
 
     #[test]
+    fn eperm_reports_full_disk_access_denial() {
+        let mut report = TrashReport::default();
+        report.record_read_error(io::Error::from_raw_os_error(libc::EPERM));
+
+        assert!(report.full_disk_access_denied);
+        assert!(report.scan_error.is_none());
+    }
+
+    #[test]
+    fn eacces_reports_a_scan_error() {
+        let mut report = TrashReport::default();
+        let error = io::Error::from_raw_os_error(libc::EACCES);
+        let message = error.to_string();
+        report.record_read_error(error);
+
+        assert!(!report.full_disk_access_denied);
+        assert_eq!(report.scan_error.as_deref(), Some(message.as_str()));
+    }
+
+    #[test]
     fn deletion_failure_restores_a_directory_with_a_locked_child() {
         let (directory, parent, trash) = fixture();
         let path = directory.path().join("Trash");
@@ -406,7 +421,7 @@ mod tests {
         assert_eq!(entries, [path.join("item")]);
         assert_eq!(fs::read(path.join("item/locked")).unwrap(), b"keep");
         result.unwrap();
-        assert!(!report.permission_denied);
+        assert!(!report.full_disk_access_denied);
         assert_eq!(report.deletion_errors.len(), 1);
         assert!(report.deletion_errors[0].contains("“item”"));
     }
@@ -630,7 +645,13 @@ mod tests {
             &mut TrashReport::default(),
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let error = denied.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        let message = error.to_string();
+        let mut report = TrashReport::default();
+        report.record_read_error(error);
+        assert!(!report.full_disk_access_denied);
+        assert_eq!(report.scan_error.as_deref(), Some(message.as_str()));
         assert!(path.join("keep").exists());
     }
 
@@ -647,6 +668,7 @@ mod tests {
             set_added_time(&trash, file, 1_700_000_000, 0);
         }
         let mut dates_read = 0;
+        let mut report = TrashReport::default();
         let result = empty_folder(
             &parent,
             c"Trash",
@@ -656,12 +678,17 @@ mod tests {
                 true
             },
             &|| false,
-            &mut TrashReport::default(),
+            &mut report,
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
 
         assert_eq!(dates_read, 1);
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        result.unwrap();
+        assert!(!report.full_disk_access_denied);
+        assert_eq!(
+            report.scan_error,
+            Some(io::Error::from_raw_os_error(libc::EACCES).to_string())
+        );
         assert!(path.join("first").exists());
         assert!(path.join("second").exists());
     }

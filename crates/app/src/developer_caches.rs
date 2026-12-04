@@ -232,10 +232,13 @@ pub(crate) fn open(cx: &mut App) {
         return;
     }
     if let Some(handle) = cx.try_global::<CacheWindow>().map(|window| window.0)
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
+        && cx.windows().contains(&handle.into())
     {
+        cx.defer(move |cx| {
+            if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                eprintln!("Fief: could not activate the cache cleanup window: {error}");
+            }
+        });
         return;
     }
     let bounds = Bounds::centered(None, size(px(660.), px(480.)), cx);

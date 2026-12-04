@@ -101,10 +101,13 @@ pub(crate) fn open(cx: &mut App) {
     if let Some(handle) = cx
         .try_global::<SettingsWindow>()
         .map(|SettingsWindow(handle)| *handle)
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
+        && cx.windows().contains(&handle.into())
     {
+        cx.defer(move |cx| {
+            if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                eprintln!("Fief: could not activate the settings window: {error}");
+            }
+        });
         return;
     }
     let bounds = Bounds::centered(None, size(px(560.0), px(700.0)), cx);

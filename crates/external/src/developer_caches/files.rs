@@ -456,11 +456,15 @@ fn cargo_locks(path: &Path) -> Option<Vec<File>> {
     Some(locks)
 }
 
-pub fn rust_caches(roots: &[PathBuf], max_depth: usize, mut visit: impl FnMut(&Path)) {
+pub fn rust_caches(home: &Path, roots: &[PathBuf], max_depth: usize, mut visit: impl FnMut(&Path)) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = home;
     let mut seen = HashSet::new();
     fn walk(
+        #[cfg(target_os = "macos")] home: &Path,
         path: &Path,
         remaining: usize,
+        device: u64,
         seen: &mut HashSet<PathBuf>,
         visit: &mut impl FnMut(&Path),
     ) {
@@ -474,26 +478,120 @@ pub fn rust_caches(roots: &[PathBuf], max_depth: usize, mut visit: impl FnMut(&P
             return;
         }
         if let Ok(entries) = fs::read_dir(path) {
+            #[cfg(target_os = "macos")]
+            let home_relative = path.strip_prefix(home).ok();
             for entry in entries.flatten() {
-                if searchable(&entry.file_name())
-                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                let name = entry.file_name();
+                if !searchable(&name) {
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                if protected_home_child(home_relative, &name)
+                    || protected_subtree_child(home_relative, &name)
                 {
-                    walk(&entry.path(), remaining - 1, seen, visit);
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && entry
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_dir() && meta.dev() == device)
+                {
+                    walk(
+                        #[cfg(target_os = "macos")]
+                        home,
+                        &entry.path(),
+                        remaining - 1,
+                        device,
+                        seen,
+                        visit,
+                    );
                 }
             }
         }
     }
     for root in roots {
+        #[cfg(target_os = "macos")]
+        if within_protected_subtree(home, root) {
+            continue;
+        }
         if !root
             .ancestors()
+            .skip(1)
             .all(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
         {
             continue;
         }
-        if let Some(root) = directory(root) {
-            walk(&root, max_depth, &mut seen, &mut visit);
+        if let Some(root) = directory(root)
+            && let Ok(metadata) = fs::symlink_metadata(&root)
+            && metadata.is_dir()
+        {
+            walk(
+                #[cfg(target_os = "macos")]
+                home,
+                &root,
+                max_depth,
+                metadata.dev(),
+                &mut seen,
+                &mut visit,
+            );
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn protected_home_child(home_relative: Option<&Path>, name: &OsStr) -> bool {
+    home_relative == Some(Path::new(""))
+        && [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Library",
+            "Movies",
+            "Music",
+            "Pictures",
+        ]
+        .iter()
+        .any(|folder| name.eq_ignore_ascii_case(OsStr::new(folder)))
+}
+
+#[cfg(target_os = "macos")]
+fn protected_subtree_child(home_relative: Option<&Path>, name: &OsStr) -> bool {
+    const PHOTOS_SUFFIX: &[u8] = b".photoslibrary";
+    name.as_encoded_bytes()
+        .last_chunk::<{ PHOTOS_SUFFIX.len() }>()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(PHOTOS_SUFFIX))
+        || home_relative.is_some_and(|parent| {
+            let parent = parent.as_os_str();
+            (parent.eq_ignore_ascii_case(OsStr::new("Music"))
+                && (name.eq_ignore_ascii_case(OsStr::new("Music"))
+                    || name.eq_ignore_ascii_case(OsStr::new("iTunes"))))
+                || (parent.eq_ignore_ascii_case(OsStr::new("Movies"))
+                    && name.eq_ignore_ascii_case(OsStr::new("TV")))
+                || (parent.eq_ignore_ascii_case(OsStr::new("Library"))
+                    && (name.eq_ignore_ascii_case(OsStr::new("Containers"))
+                        || name.eq_ignore_ascii_case(OsStr::new("Group Containers"))))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn within_protected_subtree(home: &Path, root: &Path) -> bool {
+    use std::path::Component;
+
+    let mut parent = PathBuf::new();
+    for component in root.components() {
+        match component {
+            Component::Normal(name)
+                if protected_subtree_child(parent.strip_prefix(home).ok(), name) =>
+            {
+                return true;
+            }
+            Component::ParentDir => {
+                parent.pop();
+            }
+            _ => parent.push(component),
+        }
+    }
+    false
 }
 
 fn searchable(name: &OsStr) -> bool {
@@ -522,7 +620,9 @@ fn xcode_info(path: &Path) -> Option<(PathBuf, SystemTime)> {
     let field = |key, kind| {
         let output = run(
             Command::new("/usr/bin/plutil")
-                .args(["-extract", key, "raw", "-expect", kind, "-o", "-", "--"])
+                .args([
+                    "-extract", key, "raw", "-expect", kind, "-n", "-o", "-", "--",
+                ])
                 .arg(&plist),
             QUERY_TIMEOUT,
         )
@@ -531,11 +631,10 @@ fn xcode_info(path: &Path) -> Option<(PathBuf, SystemTime)> {
         .ok()?;
         String::from_utf8(output).ok()
     };
-    let workspace = PathBuf::from(field("WorkspacePath", "string")?.trim_end_matches('\n'));
+    let workspace = PathBuf::from(field("WorkspacePath", "string")?);
     if !workspace.is_absolute() {
         return None;
     }
-    let workspace = workspace.canonicalize().unwrap_or(workspace);
     Some((
         workspace,
         timestamp(field("LastAccessedDate", "date")?.trim())?,
@@ -778,11 +877,66 @@ mod tests {
         .unwrap();
         let mut candidates = Vec::new();
         rust_caches(
+            &root,
             &[root.clone(), root.join("a"), root.join("linked")],
             2,
             |path| candidates.push(path.to_owned()),
         );
         assert_eq!(candidates, [root.join("a/target")]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rust_scan_keeps_protected_home_folders_and_media_libraries_out_of_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let tag = format!("{CARGO_TAG}\n{CARGO_COMMENT}\n");
+        for path in [
+            "Desktop/target",
+            "Documents/z/target",
+            "Downloads/target",
+            "Library/Containers/x/target",
+            "Library/Group Containers/y/target",
+            "Library/z/target",
+            "Movies/TV/target",
+            "Movies/TV/project/target",
+            "Music/x/target",
+            "Music/Music/target",
+            "Music/iTunes/target",
+            "Pictures/Photos Library.photoslibrary/target",
+            "Pictures/project/target",
+            "proj/target",
+        ] {
+            let target = home.join(path);
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("CACHEDIR.TAG"), &tag).unwrap();
+        }
+
+        for (root, expected) in [
+            ("", Some("proj/target")),
+            ("Documents", Some("Documents/z/target")),
+            ("Documents/z", Some("Documents/z/target")),
+            ("Library", Some("Library/z/target")),
+            ("Library/Containers/x", None),
+            ("Library/Group Containers/y", None),
+            ("Music", Some("Music/x/target")),
+            ("Music/Music", None),
+            ("Music/iTunes", None),
+            ("Movies", None),
+            ("Movies/TV/project", None),
+            ("Pictures", Some("Pictures/project/target")),
+            ("Pictures/Photos Library.photoslibrary", None),
+        ] {
+            let mut candidates = Vec::new();
+            rust_caches(&home, &[home.join(root)], 4, |path| {
+                candidates.push(path.to_owned())
+            });
+            assert_eq!(
+                candidates,
+                expected.map(|path| home.join(path)).as_slice(),
+                "{root:?}"
+            );
+        }
     }
 
     #[test]
@@ -1062,16 +1216,29 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn xcode_uses_the_plist_date_and_workspace_instead_of_directory_access_time() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().canonicalize().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("DerivedData");
+        fs::create_dir(&path).unwrap();
+        let actual_workspace = root.join("Project.xcworkspace");
+        fs::create_dir(&actual_workspace).unwrap();
+        let workspace = root.join("Example.xcworkspace");
+        symlink(&actual_workspace, &workspace).unwrap();
         let plist = path.join("info.plist");
         let date = timestamp("2025-01-01T12:00:00Z").unwrap();
         let old = date - Duration::from_secs(1);
-        let contents = r#"<?xml version="1.0" encoding="UTF-8"?>
+        let contents = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>LastAccessedDate</key><date>2025-01-01T12:00:00Z</date>
-<key>WorkspacePath</key><string>/projects/Example.xcworkspace</string>
-</dict></plist>"#;
-        old_file(&plist, contents, old);
+<key>WorkspacePath</key><string>{}</string>
+</dict></plist>"#,
+            workspace
+                .to_str()
+                .unwrap()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+        );
+        old_file(&plist, &contents, old);
         old_directory(&path, old);
         let cache = DirectoryCache::identify(DirectoryKind::Xcode, &path).unwrap();
         let mut visited = 0;
@@ -1085,9 +1252,6 @@ mod tests {
         );
         assert_eq!(visited, 2);
         assert_eq!(cache.measure(|_| true).unwrap().last_used, Some(date));
-        assert_eq!(
-            cache.project.as_deref(),
-            Some(Path::new("/projects/Example.xcworkspace"))
-        );
+        assert_eq!(cache.project, Some(workspace));
     }
 }

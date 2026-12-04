@@ -202,14 +202,36 @@ impl Render for TrashControls {
                 }),
             )
             .when(settings.automatic, |controls| {
+                #[cfg(target_os = "macos")]
+                let controls = controls.when(trash_cleanup::full_disk_access_denied(cx), |controls| {
+                    controls.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .debug_selector(|| "trash-full-disk-access-denied".into())
+                                    .flex_basis(px(220.))
+                                    .flex_grow(1.)
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(hsla(theme.error))
+                                    .child("Fief cannot read the Trash. Turn on Fief in System Settings > Privacy & Security > Full Disk Access. If Fief is not in the list, add it with the + button."),
+                            )
+                            .child(
+                                action_button(
+                                    theme,
+                                    "open-full-disk-access-settings".into(),
+                                    "Open Full Disk Access Settings",
+                                    |_, _, cx| trash_cleanup::open_full_disk_access_settings(cx),
+                                )
+                                .debug_selector(|| "open-full-disk-access-settings".into()),
+                            ),
+                    )
+                });
                 controls
-                    .when(trash_cleanup::permission_denied(cx), |controls| {
-                        controls.child(div()
-                            .debug_selector(|| "trash-permission-denied".into())
-                            .text_size(px(12.))
-                            .text_color(hsla(theme.error))
-                            .child("Fief cannot read the Trash. Allow Full Disk Access for Fief in System Settings > Privacy & Security."))
-                    })
                     .when_some(trash_cleanup::failure_message(cx), |controls, message| {
                         controls.child(div()
                             .debug_selector(|| "trash-cleanup-failure".into())

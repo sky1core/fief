@@ -1,5 +1,5 @@
 use crate::{
-    actions::{Copy, Paste, RenameTab},
+    actions::{CloseWindow, Copy, OpenSettings, Paste, RenameTab, ReviewCaches},
     appearance, bootstrap,
     client::{ConnectHost, HostChannel, HostEvent, memory::MemoryHost},
     platform::{AppPlatform, NotificationResponse, Platform},
@@ -2139,29 +2139,110 @@ fn floating_tab_bar_controls_share_the_top_row(cx: &mut TestAppContext) {
     assert!(zoom.right() <= hide.left());
     gui.click("new-tab-2");
     assert!(bar.contains(&gui.bounds("tab-3").center()));
+    gui.click("floating-hide");
+    assert!(gui.window.debug_bounds("floating-pane").is_none());
+}
 
-    let pane = gui.bounds("pane-body-1");
+#[gpui::test]
+fn floating_pane_moves_and_resizes_to_the_window_body_edges(cx: &mut TestAppContext) {
+    let mut gui = Gui::with_tabs(cx, &[session("main")]);
+    let sidebar = gui.bounds("sidebar-sessions");
+    let top = gui.bounds("tab-bar-1").top() - crate::geometry::PANE_BORDER;
+    let status = gui.bounds("status-line");
+    gui.click("status-floating");
+    let frame = gui.bounds("floating-pane");
+    let handle = gui.bounds("floating-move-area").center();
+    gui.drag(handle, point(status.left() - px(40.), top - px(40.)));
+    let moved = gui.bounds("floating-pane");
+    assert_eq!(moved.origin, point(status.left(), top));
+    assert_eq!(moved.size, frame.size);
+    assert!(moved.right() <= status.right() && moved.bottom() <= status.top());
+    assert!(moved.contains(&point(sidebar.center().x, sidebar.top() + px(20.))));
+
+    let handle = gui.bounds("floating-move-area").center();
+    gui.drag(handle, handle + point(px(300.), px(0.)));
+    let frame = gui.bounds("floating-pane");
+    let left_edge = point(frame.left() + px(2.), frame.center().y);
+    gui.drag(left_edge, point(status.left() - px(40.), left_edge.y));
+    let resized = gui.bounds("floating-pane");
+    assert_eq!(resized.left(), status.left());
+    assert_eq!(resized.right(), frame.right());
+}
+
+#[gpui::test]
+fn floating_pane_maximizes_over_the_sidebar(cx: &mut TestAppContext) {
+    let mut gui = Gui::with_tabs(cx, &[session("main")]);
+    gui.bounds("sidebar-sessions");
+    let top = gui.bounds("tab-bar-1").top() - crate::geometry::PANE_BORDER;
+    let status = gui.bounds("status-line");
+    gui.click("status-floating");
+    let frame = gui.bounds("floating-pane");
     gui.click("floating-zoom");
     let maximized = gui.bounds("floating-pane");
-    assert_eq!(maximized.left(), pane.left() - crate::geometry::PANE_BORDER);
     assert_eq!(
-        maximized.right(),
-        pane.right() + crate::geometry::PANE_BORDER
+        maximized,
+        Bounds::from_corners(
+            point(status.left(), top),
+            point(status.right(), status.top())
+        )
     );
-    assert_eq!(
-        maximized.bottom(),
-        pane.bottom() + crate::geometry::PANE_BORDER
-    );
-    assert!(maximized.top() < pane.top());
 
     let from = gui.bounds("floating-move-area").center();
     gui.drag(from, from + point(px(40.), px(30.)));
     assert_eq!(gui.bounds("floating-pane"), maximized);
     gui.click("floating-zoom");
     assert_eq!(gui.bounds("floating-pane"), frame);
+}
 
-    gui.click("floating-hide");
-    assert!(gui.window.debug_bounds("floating-pane").is_none());
+#[gpui::test]
+fn floating_pane_blocks_clicks_on_covered_sidebar_rows(cx: &mut TestAppContext) {
+    let main = session("main");
+    let uncovered = session("a-uncovered");
+    let covered = session("b-covered");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
+    gui.feed(HostMessage::Sessions(vec![
+        main,
+        uncovered.clone(),
+        covered.clone(),
+    ]));
+    gui.click("status-floating");
+
+    let row = gui.bounds("session-b-covered");
+    let frame = gui.bounds("floating-pane");
+    let handle = gui.bounds("floating-move-area").center();
+    gui.drag(
+        handle,
+        handle + point(-frame.left(), row.top() - px(30.) - frame.top()),
+    );
+
+    gui.requests();
+    gui.click("session-b-covered");
+    assert!(!gui.requests().iter().any(|request| {
+        matches!(request, ClientMessage::Attach { session, .. } if session == &covered.id)
+    }));
+    assert!(gui.bounds("pane-body-2").contains(&row.center()));
+    assert!(
+        !gui.bounds("floating-pane")
+            .contains(&gui.bounds("session-a-uncovered").center())
+    );
+    gui.click("session-a-uncovered");
+    gui.attachment(&uncovered.id);
+}
+
+#[gpui::test]
+fn floating_pane_bounds_stay_the_same_when_the_sidebar_is_toggled(cx: &mut TestAppContext) {
+    let mut gui = Gui::with_tabs(cx, &[session("main")]);
+    gui.bounds("sidebar-sessions");
+    gui.click("status-floating");
+    let frame = gui.bounds("floating-pane");
+
+    gui.click("status-sidebar");
+    assert!(gui.window.debug_bounds("sidebar-sessions").is_none());
+    assert_eq!(gui.bounds("floating-pane"), frame);
+
+    gui.click("status-sidebar");
+    gui.bounds("sidebar-sessions");
+    assert_eq!(gui.bounds("floating-pane"), frame);
 }
 
 #[gpui::test]
@@ -2444,7 +2525,7 @@ fn floating_active_tab_fits_with_the_sidebar_at_minimum_window_width(cx: &mut Te
     gui.refresh();
     gui.bounds("sidebar-sessions");
     gui.click("status-floating");
-    assert_eq!(gui.bounds("floating-pane").size.width, px(240.));
+    assert_eq!(gui.bounds("floating-pane").size.width, px(360.));
 
     gui.assert_tab_revealed("tab-strip-2", "tab-2");
     gui.assert_tab_revealed("tab-strip-2", "close-tab-2");
@@ -2513,13 +2594,13 @@ fn overflowing_floating_tab_preserves_the_program_name_with_status(cx: &mut Test
     gui.window.simulate_resize(size(px(480.), px(720.)));
     gui.refresh();
     gui.bounds("sidebar-sessions");
-    assert_eq!(gui.bounds("floating-pane").size.width, px(240.));
+    assert_eq!(gui.bounds("floating-pane").size.width, px(360.));
     gui.bounds("tab-list-2");
     gui.assert_tab_revealed("tab-strip-2", "tab-3");
     gui.assert_tab_revealed("tab-strip-2", "close-tab-3");
     gui.assert_tab_revealed("tab-3", "label-codex");
     let program = gui.bounds("label-codex");
-    assert!(gui.bounds("working-spinner-12").right() <= program.left());
+    assert!(gui.bounds("working-spinner-14").right() <= program.left());
     assert!(program.right() <= gui.bounds("close-tab-3").left());
     let shortened = [
         "label-a…",
@@ -3911,6 +3992,25 @@ fn dragging_nested_dividers_resizes_only_the_target_split(cx: &mut TestAppContex
     let (outer_after, inner) = saved_ratios(&mut gui);
     assert_eq!(outer_after, outer);
     assert!((inner - inner_ratio).abs() < 0.0001, "inner ratio {inner}");
+    let [_, top, bottom] = check_panes(&mut gui, outer_ratio, inner_ratio);
+
+    gui.click("status-floating");
+    let handle = gui.bounds("floating-move-area").center();
+    gui.drag(handle, point(area.left() - px(120.), area.top() - px(20.)));
+    let from = point(top.center().x, (top.bottom() + bottom.top()) / 2.);
+    let sidebar = gui.bounds("sidebar-sessions");
+    let inner_ratio = 0.45;
+    let to = point(
+        sidebar.center().x,
+        area.top() + area.size.height * inner_ratio,
+    );
+    assert!(gui.bounds("floating-pane").contains(&to));
+    gui.drag(from, to);
+    assert_eq!(
+        gui.terminal_requests(),
+        [],
+        "inner divider input over the sidebar"
+    );
     check_panes(&mut gui, outer_ratio, inner_ratio);
 }
 
@@ -5050,6 +5150,57 @@ fn cache_window(cx: &mut TestAppContext, main: AnyWindowHandle) -> VisualTestCon
 }
 
 #[gpui::test]
+fn settings_window_stays_single_when_it_receives_open_settings(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let main = cx.update(|cx| {
+        cx.on_action(|_: &OpenSettings, cx| settings::open(cx));
+        open_main_window(cx, &state, false, connect_host).into()
+    });
+
+    cx.dispatch_action(main, OpenSettings);
+    let windows = cx.windows();
+    assert_eq!(windows.len(), 2);
+    let settings = windows.into_iter().find(|window| *window != main).unwrap();
+
+    cx.dispatch_action(main, OpenSettings);
+    assert_eq!(cx.windows().len(), 2);
+    cx.dispatch_action(settings, OpenSettings);
+    assert_eq!(cx.windows().len(), 2);
+
+    cx.dispatch_action(settings, CloseWindow);
+    assert_eq!(cx.windows(), vec![main]);
+}
+
+#[gpui::test]
+fn cache_window_stays_single_when_it_receives_review_caches(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let main = cx.update(|cx| {
+        let main = open_main_window(cx, &state, false, connect_host);
+        crate::developer_caches::initialize(
+            main,
+            fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
+            cx,
+        );
+        main.into()
+    });
+
+    cx.dispatch_action(main, ReviewCaches);
+    let windows = cx.windows();
+    assert_eq!(windows.len(), 2);
+    let cache = windows.into_iter().find(|window| *window != main).unwrap();
+
+    cx.dispatch_action(main, ReviewCaches);
+    assert_eq!(cx.windows().len(), 2);
+    cx.dispatch_action(cache, ReviewCaches);
+    assert_eq!(cx.windows().len(), 2);
+
+    cx.dispatch_action(cache, CloseWindow);
+    assert_eq!(cx.windows(), vec![main]);
+}
+
+#[gpui::test]
 fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppContext) {
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
@@ -5199,14 +5350,16 @@ fn enabling_automatic_trash_empty_saves_the_visible_period(cx: &mut TestAppConte
 fn trash_deletion_failure_and_read_permission_have_distinct_settings_messages(
     cx: &mut TestAppContext,
 ) {
-    use crate::trash_cleanup;
+    use crate::trash_cleanup::{self, TrashCleanup};
     use fief_external::trash::TrashReport;
 
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
     let handle = cx.update(|cx| {
         let main = open_main_window(cx, &state, false, connect_host).into();
-        trash_cleanup::initialize(cx);
+        cx.set_global(TrashCleanup::new(Arc::new(|_, _, _| {
+            TrashReport::default()
+        })));
         settings::open(cx);
         cx.global_mut::<SettingsGlobal>().0.trash.automatic = true;
         cx.windows()
@@ -5216,7 +5369,7 @@ fn trash_deletion_failure_and_read_permission_have_distinct_settings_messages(
     });
     let mut view = VisualTestContext::from_window(handle, cx);
     view.simulate_resize(size(px(560.), px(1200.)));
-    for (report, failure, permission_denied) in [
+    for (report, failure, full_disk_access_denied) in [
         (
             TrashReport {
                 deletion_errors: vec!["item: Operation not permitted".into()],
@@ -5227,7 +5380,15 @@ fn trash_deletion_failure_and_read_permission_have_distinct_settings_messages(
         ),
         (
             TrashReport {
-                permission_denied: true,
+                scan_error: Some("Permission denied".into()),
+                ..TrashReport::default()
+            },
+            true,
+            false,
+        ),
+        (
+            TrashReport {
+                full_disk_access_denied: true,
                 ..TrashReport::default()
             },
             false,
@@ -5243,10 +5404,186 @@ fn trash_deletion_failure_and_read_permission_have_distinct_settings_messages(
             failure
         );
         assert_eq!(
-            view.debug_bounds("trash-permission-denied").is_some(),
-            permission_denied
+            view.debug_bounds("trash-full-disk-access-denied").is_some(),
+            full_disk_access_denied
+        );
+        assert_eq!(
+            view.debug_bounds("open-full-disk-access-settings")
+                .is_some(),
+            full_disk_access_denied
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+const FULL_DISK_ACCESS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn trash_permission_denial_offers_full_disk_access_settings_in_both_windows(
+    cx: &mut TestAppContext,
+) {
+    use crate::trash_cleanup::TrashCleanup;
+    use fief_external::trash::TrashReport;
+
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let (main, settings_handle) = cx.update(|cx| {
+        let main = open_main_window(cx, &state, false, connect_host);
+        crate::developer_caches::initialize(
+            main,
+            fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
+            cx,
+        );
+        cx.set_global(TrashCleanup::new(Arc::new(|_, _, _| TrashReport {
+            full_disk_access_denied: true,
+            ..TrashReport::default()
+        })));
+        cx.global_mut::<SettingsGlobal>().0.trash.automatic = true;
+        settings::open(cx);
+        let main = main.into();
+        let settings = cx
+            .windows()
+            .into_iter()
+            .find(|window| *window != main)
+            .unwrap();
+        (main, settings)
+    });
+    let mut settings = VisualTestContext::from_window(settings_handle, cx);
+    settings.simulate_resize(size(px(560.), px(1200.)));
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url(), None);
+    click_full_disk_access_settings(&mut settings);
+    assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
+
+    cx.update(|cx| cx.open_url("about:blank"));
+    cx.dispatch_action(main, crate::actions::ReviewCaches);
+    let cache = cx
+        .windows()
+        .into_iter()
+        .find(|window| *window != main && *window != settings_handle)
+        .unwrap();
+    click_full_disk_access_settings(&mut VisualTestContext::from_window(cache, cx));
+    assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
+}
+
+#[cfg(target_os = "macos")]
+fn click_full_disk_access_settings(view: &mut VisualTestContext) {
+    view.run_until_parked();
+    view.update(|window, cx| window.simulate_next_frame(cx));
+    assert!(view.debug_bounds("trash-full-disk-access-denied").is_some());
+    let point = view
+        .debug_bounds("open-full-disk-access-settings")
+        .expect("the permission notice should offer to open System Settings")
+        .center();
+    view.simulate_mouse_move(point, None, Modifiers::none());
+    view.simulate_click(point, Modifiers::none());
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        preferences,
+        trash_cleanup::{self, TrashCleanup},
+    };
+    use fief_external::trash::TrashReport;
+    use std::{
+        num::NonZeroU32,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let scans = Arc::new(AtomicUsize::new(0));
+    let full_disk_access_denied = Arc::new(AtomicBool::new(true));
+    let (main, handle) = cx.update(|cx| {
+        let main = open_main_window(cx, &state, false, connect_host).into();
+        let scans = scans.clone();
+        let full_disk_access_denied = full_disk_access_denied.clone();
+        cx.set_global(TrashCleanup::new(Arc::new(move |_, _, _| {
+            scans.fetch_add(1, Ordering::Relaxed);
+            let full_disk_access_denied = full_disk_access_denied.load(Ordering::Relaxed);
+            TrashReport {
+                full_disk_access_denied,
+                scan_error: (!full_disk_access_denied).then(|| "Permission denied".into()),
+                ..TrashReport::default()
+            }
+        })));
+        settings::open(cx);
+        let handle = cx
+            .windows()
+            .into_iter()
+            .find(|window| *window != main)
+            .unwrap();
+        (main, handle)
+    });
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.simulate_resize(size(px(560.), px(1200.)));
+    view.run_until_parked();
+    view.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(scans.load(Ordering::Relaxed), 0);
+    assert_eq!(cx.opened_url(), None);
+
+    let point = view.debug_bounds("automatic-trash-empty").unwrap().center();
+    view.simulate_mouse_move(point, None, Modifiers::none());
+    view.simulate_click(point, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(scans.load(Ordering::Relaxed), 1);
+    assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
+
+    cx.update(|cx| cx.open_url("about:blank"));
+    view.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), vec![main]);
+    cx.update(settings::open);
+    cx.run_until_parked();
+    assert_eq!(scans.load(Ordering::Relaxed), 2);
+    assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+
+    cx.background_executor
+        .advance_clock(Duration::from_secs(3_600));
+    cx.run_until_parked();
+    assert_eq!(scans.load(Ordering::Relaxed), 3);
+    assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+
+    let restart_automatic = |cx: &mut App| {
+        preferences::save_change(|settings| settings.trash.automatic = false, cx).unwrap();
+        preferences::save_change(|settings| settings.trash.automatic = true, cx).unwrap();
+    };
+    cx.update(restart_automatic);
+    while cx.dispatcher.tick(true) {}
+    assert_eq!(scans.load(Ordering::Relaxed), 4);
+    assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+
+    cx.update(|cx| {
+        preferences::save_change(|settings| settings.trash.period.count = NonZeroU32::MIN, cx)
+            .unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(scans.load(Ordering::Relaxed), 5);
+    assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+
+    full_disk_access_denied.store(false, Ordering::Relaxed);
+    cx.update(restart_automatic);
+    cx.run_until_parked();
+    assert_eq!(scans.load(Ordering::Relaxed), 6);
+    assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+    assert_eq!(
+        cx.update(|cx| trash_cleanup::failure_message(cx))
+            .as_deref(),
+        Some("Could not check the Trash. Permission denied")
+    );
+
+    full_disk_access_denied.store(true, Ordering::Relaxed);
+    cx.background_executor
+        .advance_clock(Duration::from_secs(3_600));
+    cx.run_until_parked();
+    assert_eq!(scans.load(Ordering::Relaxed), 7);
+    assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
 }
 
 #[gpui::test]

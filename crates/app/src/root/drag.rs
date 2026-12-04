@@ -41,7 +41,7 @@ pub(super) struct DragState {
     floating_drag: Option<FloatingDrag>,
     split_bounds: Rc<RefCell<HashMap<NodePath, Bounds<Pixels>>>>,
     floating_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    workspace_size: Rc<Cell<Size<Pixels>>>,
+    body_size: Rc<Cell<Size<Pixels>>>,
 }
 
 impl Root {
@@ -74,7 +74,7 @@ impl Root {
     }
 
     pub(super) fn floating_area_size(&self) -> fief_model::geometry::Size {
-        model_size(self.dragging.workspace_size.get())
+        model_size(self.dragging.body_size.get())
     }
 
     pub(super) fn terminal_occlusion(&self, floating: bool) -> Option<FloatingOcclusion> {
@@ -91,12 +91,23 @@ impl Root {
         cx.stop_propagation();
     }
 
-    pub(super) fn on_drag_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_drag_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = &self.dragging.floating_drag {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.on_drag_end(cx);
+                return;
+            }
+            let frame = drag.frame.dragged(
+                self.floating_area_size(),
+                model_point(event.position - drag.start),
+                drag.edge.map(model_edge),
+            );
+            if self.workspace.update_floating_frame(frame) {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         let Some(drag) = &self.dragging.drag else {
             return;
         };
@@ -122,30 +133,6 @@ impl Root {
             self.save_later();
             cx.notify();
         }
-    }
-
-    fn on_floating_drag_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(drag) = &self.dragging.floating_drag else {
-            return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.on_drag_end(cx);
-            return;
-        }
-        let frame = drag.frame.dragged(
-            model_size(self.dragging.workspace_size.get()),
-            model_point(event.position - drag.start),
-            drag.edge.map(model_edge),
-        );
-        if self.workspace.update_floating_frame(frame) {
-            cx.notify();
-        }
-        cx.stop_propagation();
     }
 
     pub(crate) fn start_floating_drag(
@@ -286,13 +273,13 @@ impl Root {
             .filter(|floating| !floating.is_visible())
             .map(|floating| self.panes[&floating.pane().id()].terminal.clone());
         let frame = floating.map(|floating| floating.frame());
-        let workspace_size = self.dragging.workspace_size.clone();
+        let body_size = self.dragging.body_size.clone();
         let floating_bounds = self.dragging.floating_bounds.clone();
-        let drag_move = cx.listener(Self::on_floating_drag_move);
+        let drag_move = cx.listener(Self::on_drag_move);
         let drag_end = cx.listener(|root, _: &MouseUpEvent, _, cx| root.on_drag_end(cx));
         canvas(
             move |area, window, cx| {
-                workspace_size.set(area.size);
+                body_size.set(area.size);
                 let Some(frame) = frame else {
                     floating_bounds.set(None);
                     return None;
@@ -324,12 +311,12 @@ impl Root {
             move |_, pane, window, cx| {
                 if let Some(mut pane) = pane {
                     pane.paint(window, cx);
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture {
-                            drag_move(event, window, cx);
-                        }
-                    });
                 }
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        drag_move(event, window, cx);
+                    }
+                });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                         drag_end(event, window, cx);

@@ -7,6 +7,7 @@ use {
     fief_model::trash::TrashCheck,
     gpui::{Global, Priority, Task},
     std::{
+        path::Path,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -16,12 +17,30 @@ use {
 };
 
 #[cfg(target_os = "macos")]
-#[derive(Default)]
+type ScanTrash = dyn Fn(&Path, &mut TrashCheck, &AtomicBool) -> TrashReport + Send + Sync;
+
+#[cfg(target_os = "macos")]
 pub(super) struct TrashCleanup {
+    scan: Arc<ScanTrash>,
     timer: Option<Task<()>>,
     active: Option<Arc<AtomicBool>>,
     requested: bool,
+    open_settings_on_denial: bool,
     report: TrashReport,
+}
+
+#[cfg(target_os = "macos")]
+impl TrashCleanup {
+    pub(super) fn new(scan: Arc<ScanTrash>) -> Self {
+        Self {
+            scan,
+            timer: None,
+            active: None,
+            requested: false,
+            open_settings_on_denial: false,
+            report: TrashReport::default(),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -29,17 +48,25 @@ impl Global for TrashCleanup {}
 
 pub(super) fn initialize(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.set_global(TrashCleanup::default());
+    cx.set_global(TrashCleanup::new(Arc::new(|home, check, cancelled| {
+        empty_trash(
+            home,
+            |added| check.is_due(Some(added)),
+            || cancelled.load(Ordering::Relaxed),
+        )
+    })));
     check_now(cx);
 }
 
-pub(super) fn permission_denied(_cx: &App) -> bool {
-    #[cfg(target_os = "macos")]
-    return _cx
-        .try_global::<TrashCleanup>()
-        .is_some_and(|state| state.report.permission_denied);
-    #[cfg(not(target_os = "macos"))]
-    false
+#[cfg(target_os = "macos")]
+pub(super) fn full_disk_access_denied(cx: &App) -> bool {
+    cx.try_global::<TrashCleanup>()
+        .is_some_and(|state| state.report.full_disk_access_denied)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn open_full_disk_access_settings(cx: &App) {
+    cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
 }
 
 pub(super) fn failure_message(_cx: &App) -> Option<String> {
@@ -68,13 +95,14 @@ pub(super) fn publish_report(report: TrashReport, cx: &mut App) {
     }
 }
 
-pub(super) fn settings_changed(cx: &mut App) {
+pub(super) fn settings_changed(_automatic_enabled: bool, cx: &mut App) {
     #[cfg(target_os = "macos")]
-    if let Some(active) = cx
-        .try_global::<TrashCleanup>()
-        .and_then(|state| state.active.as_ref())
-    {
-        active.store(true, Ordering::Relaxed);
+    if cx.has_global::<TrashCleanup>() {
+        let state = cx.global_mut::<TrashCleanup>();
+        if let Some(active) = &state.active {
+            active.store(true, Ordering::Relaxed);
+        }
+        state.open_settings_on_denial = _automatic_enabled;
     }
     check_now(cx);
 }
@@ -110,8 +138,10 @@ fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
     }
 
     let cancelled = Arc::new(AtomicBool::new(false));
-    cx.global_mut::<TrashCleanup>().active = Some(cancelled.clone());
-    cx.global_mut::<TrashCleanup>().requested = false;
+    state.active = Some(cancelled.clone());
+    state.requested = false;
+    let open_settings_on_denial = std::mem::take(&mut state.open_settings_on_denial);
+    let scan = state.scan.clone();
     let home = home_dir(cx).to_owned();
     let work = cx
         .background_executor()
@@ -120,11 +150,7 @@ fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
                 return None;
             }
             let mut check = TrashCheck::new(policy.period, SystemTime::now());
-            let report = empty_trash(
-                &home,
-                |added| check.is_due(Some(added)),
-                || cancelled.load(Ordering::Relaxed),
-            );
+            let report = scan(&home, &mut check, &cancelled);
             Some((report, check.next_check()))
         });
     cx.spawn(async move |cx| {
@@ -138,6 +164,9 @@ fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
             let requested = state.requested;
             let deadline = if let Some((report, deadline)) = report {
                 if !cancelled {
+                    if open_settings_on_denial && report.full_disk_access_denied {
+                        open_full_disk_access_settings(cx);
+                    }
                     publish_report(report, cx);
                 } else if state.report.deletion_errors != report.deletion_errors
                     && !report.deletion_errors.is_empty()

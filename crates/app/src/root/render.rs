@@ -70,27 +70,27 @@ impl Render for Root {
                     }
                 },
             ))
-            .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_drag_move(Self::on_tab_drag_move)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_row()
+                    .overflow_hidden()
                     .when(self.workspace.sidebar_visible, |row| {
                         row.child(self.render_sidebar(cx))
                     })
                     .child(
                         div()
-                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            .child(main)
-                            .child(self.render_floating_layer(cx)),
-                    ),
+                            .child(main),
+                    )
+                    .child(self.render_floating_layer(cx)),
             )
             .child(self.render_status_line(quitting, window, cx))
             .children(self.context_menu_overlay(window, cx));
