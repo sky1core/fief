@@ -1,0 +1,38 @@
+Sources for crate licence files.
+Each entry lists a crate-version, repository URL and commit or branch, and any file-specific source.
+
+accesskit-0.24.1 https://github.com/AccessKit/accesskit a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969
+accesskit_consumer-0.38.0 https://github.com/AccessKit/accesskit c88605b96d04431f9c3c792464a0f2f253480e94
+accesskit_macos-0.26.3 https://github.com/AccessKit/accesskit c88605b96d04431f9c3c792464a0f2f253480e94
+block-0.1.6 https://github.com/SSheldon/rust-block master (no licence file)
+block2-0.6.2 https://github.com/madsmtm/objc2 b4167b582b2f75f9a1be75495c41b765344fd03c
+dispatch2-0.3.1 https://github.com/madsmtm/objc2 8852b424193ca41602281b3d7540d7c8ed51e49a
+leak-0.1.2 https://github.com/codyps/leak master (no licence file)
+leaky-cow-0.1.1 https://github.com/notriddle/rust-leaky-cow master (no licence file)
+lyon-1.0.19 https://github.com/nical/lyon 56219c95c658d4f39de7b190d98e57d5773ba241
+lyon_algorithms-1.0.22 https://github.com/nical/lyon db98d26a1a90076a7a894262dcb51117eef643c8
+lyon_geom-1.0.20 https://github.com/nical/lyon db98d26a1a90076a7a894262dcb51117eef643c8
+lyon_path-1.0.19 https://github.com/nical/lyon 56219c95c658d4f39de7b190d98e57d5773ba241
+lyon_tessellation-1.0.23 https://github.com/nical/lyon db98d26a1a90076a7a894262dcb51117eef643c8
+malloc_buf-0.0.6 https://github.com/SSheldon/malloc_buf master
+objc-sys-0.3.5 https://github.com/madsmtm/objc2 4fc083f1c6d6784577e38b0ee8dbd344481e2fd2
+objc2-0.5.3 https://github.com/madsmtm/objc2 5237cbf081d04ef75a1f6a207b4018e7c1ae7438
+objc2-0.6.5 https://github.com/madsmtm/objc2 d7d2fa23ceaa5e6096c923b081040e5d81b3b9df
+objc2-app-kit-0.2.2 https://github.com/madsmtm/objc2 e282618be4c3a3b9542957e0c8540e9588472ce8
+objc2-app-kit-0.3.2 https://github.com/madsmtm/objc2 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b
+objc2-core-foundation-0.3.2 https://github.com/madsmtm/objc2 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b
+objc2-core-graphics-0.3.2 https://github.com/madsmtm/objc2 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b
+objc2-core-location-0.3.2 https://github.com/madsmtm/objc2 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b
+objc2-encode-4.1.0 https://github.com/madsmtm/objc2 8d214f5477365ffcbcbb7de058c86ed9a518efb7
+objc2-foundation-0.2.2 https://github.com/madsmtm/objc2 e282618be4c3a3b9542957e0c8540e9588472ce8
+objc2-foundation-0.3.2 https://github.com/madsmtm/objc2 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b
+objc2-screen-capture-kit-0.3.2 https://github.com/madsmtm/objc2 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b
+objc2-user-notifications-0.3.2 https://github.com/madsmtm/objc2 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b
+pathfinder_geometry-0.5.1 https://github.com/servo/pathfinder main
+pathfinder_simd-0.5.6 https://github.com/servo/pathfinder 6c3c0466f451c5bd2007087728cd168798cd64e8
+profiling-1.0.18 https://github.com/aclysma/profiling 8271551172eb6fa4cba47369aedd93790c623df9
+seahash-4.1.0 https://gitlab.redox-os.org/redox-os/seahash 94b632aeac099031c373599313d5b5f0acbbaec0 (no licence file)
+svg_fmt-0.4.5 https://github.com/nical/rust_debug 93f414cd572b5c2781df93dbdc068ed13443d05a
+taffy-0.13.0 https://github.com/DioxusLabs/taffy 45a56299d366ddb383e593a1f0372158d00e8530
+unicode-properties-0.1.3 https://github.com/unicode-rs/unicode-properties b5594806088d6492327228a74d05c881b9b3c042; LICENSE-UNICODE: https://crates.io/crates/unicode-properties/0.1.5
+zune-inflate-0.2.54 https://github.com/etemesi254/zune-image 69502ce83fdfecdd0beefd677e2abb3781b29d98

@@ -1,0 +1,7 @@
+if [[ -r ~/.bash_profile && ! -d ~/.bash_profile ]]; then
+    \builtin source ~/.bash_profile
+elif [[ -r ~/.bash_login && ! -d ~/.bash_login ]]; then
+    \builtin source ~/.bash_login
+elif [[ -r ~/.profile && ! -d ~/.profile ]]; then
+    \builtin source ~/.profile
+fi

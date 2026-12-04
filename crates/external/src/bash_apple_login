@@ -1,0 +1,10 @@
+\builtin unset HISTFILE PROMPT_COMMAND
+if [[ ${FIEF_BASH_ORIGINAL_HISTFILE+x} ]]; then
+    \builtin export HISTFILE="$FIEF_BASH_ORIGINAL_HISTFILE"
+else
+    \builtin export -n HISTFILE=~/.bash_history
+fi
+if [[ ${FIEF_BASH_ORIGINAL_PROMPT_COMMAND+x} ]]; then
+    \builtin export PROMPT_COMMAND="$FIEF_BASH_ORIGINAL_PROMPT_COMMAND"
+fi
+\builtin unset FIEF_BASH_ENV FIEF_BASH_ORIGINAL_HISTFILE FIEF_BASH_ORIGINAL_PROMPT_COMMAND

@@ -1,0 +1,658 @@
+use super::{
+    FOREGROUND_POLL_INTERVAL, Session, SessionEvent, SessionEventHandler,
+    restore::{TYPEAHEAD_POLL, Typeahead},
+    terminal::Emulator,
+};
+use crate::{
+    lock,
+    pty::{self, Ready},
+};
+use fief_core::protocol::SessionInfo;
+use fief_external::shell_integration::{CommandReport, ShellHooks};
+#[cfg(target_os = "macos")]
+use std::time::SystemTime;
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+const READ_BUFFER_BYTES: usize = 64 * 1024;
+const PROBE_AFTER_OUTPUT: Duration = Duration::from_millis(100);
+const MAX_PENDING_GENERATED_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) enum PtyInput {
+    Client(Vec<u8>),
+    Generated(Vec<u8>),
+}
+
+impl PtyInput {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Client(bytes) | Self::Generated(bytes) => bytes,
+        }
+    }
+}
+
+pub(super) struct PtyInputQueue {
+    sender: mpsc::Sender<PtyInput>,
+    pending_generated_bytes: usize,
+    stop: UnixStream,
+}
+
+impl PtyInputQueue {
+    pub(super) fn channel() -> io::Result<(Self, mpsc::Receiver<PtyInput>, UnixStream)> {
+        let (sender, receiver) = mpsc::channel();
+        let (stop, stopped) = UnixStream::pair()?;
+        Ok((
+            Self {
+                sender,
+                pending_generated_bytes: 0,
+                stop,
+            },
+            receiver,
+            stopped,
+        ))
+    }
+
+    fn push(&mut self, input: PtyInput) {
+        let generated_bytes = match &input {
+            PtyInput::Client(_) => 0,
+            PtyInput::Generated(bytes) => bytes.len(),
+        };
+        if generated_bytes > MAX_PENDING_GENERATED_BYTES - self.pending_generated_bytes {
+            return;
+        }
+        if self.sender.send(input).is_ok() {
+            self.pending_generated_bytes += generated_bytes;
+        }
+    }
+
+    fn generated_written(&mut self, bytes: usize) {
+        self.pending_generated_bytes -= bytes;
+    }
+}
+
+#[derive(Default)]
+struct PtyOutputRead {
+    bytes: usize,
+    command_reports: bool,
+}
+
+impl Session {
+    pub(crate) fn input(&self, bytes: Vec<u8>) {
+        self.record_input_for_restore(&bytes);
+        let scrolled = {
+            let mut emulator = lock(&self.emulator);
+            let scrolled = emulator.scroll_to_bottom();
+            if !bytes.is_empty() {
+                self.queue_pty(PtyInput::Client(bytes));
+            }
+            scrolled
+        };
+        if scrolled {
+            self.mark_dirty();
+        }
+    }
+
+    pub(super) fn write_pty(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.queue_pty(PtyInput::Generated(bytes));
+        }
+    }
+
+    fn queue_pty(&self, bytes: PtyInput) {
+        if let Some(input) = &mut *lock(&self.input) {
+            input.push(bytes);
+        }
+    }
+
+    pub(super) fn stop_pty_input(&self) {
+        if let Some(input) = lock(&self.input).take() {
+            drop(input.stop);
+        }
+    }
+
+    pub(super) fn write_loop(
+        &self,
+        mut master: &File,
+        stopped: &UnixStream,
+        inputs: mpsc::Receiver<PtyInput>,
+    ) {
+        'writer: for input in inputs {
+            let mut bytes = input.bytes();
+            while !bytes.is_empty() {
+                if !matches!(pty::wait_writable(master, stopped), Ok(true)) {
+                    break 'writer;
+                }
+                #[cfg(target_os = "macos")]
+                if matches!(input, PtyInput::Client(_)) {
+                    self.codex_claims
+                        .record_input(self.pid, &self.id, SystemTime::now());
+                }
+                match master.write(bytes) {
+                    Ok(0) => break 'writer,
+                    Ok(written) => {
+                        bytes = &bytes[written..];
+                        if matches!(input, PtyInput::Generated(_))
+                            && let Some(queue) = &mut *lock(&self.input)
+                        {
+                            queue.generated_written(written);
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => break 'writer,
+                }
+            }
+        }
+        lock(&self.input).take();
+    }
+
+    fn read_output(
+        &self,
+        events: &SessionEventHandler<'_>,
+        master: &File,
+        buffer: &mut [u8],
+        typeahead_pending: &mut bool,
+    ) -> io::Result<PtyOutputRead> {
+        let read = loop {
+            match (&*master).read(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => break result?,
+            }
+        };
+        let mut command_reports = false;
+        if read != 0 {
+            let foreground = pty::foreground_group(master);
+            self.emulate(events, master, |emulator, out| {
+                emulator.process(&buffer[..read], foreground, out, |report| {
+                    command_reports |= !matches!(report, CommandReport::WorkingDirectory(_));
+                    *typeahead_pending |= self.record_shell_report_for_restore(report);
+                })
+            });
+            events(SessionEvent::RequestMetadataRefresh);
+        }
+        Ok(PtyOutputRead {
+            bytes: read,
+            command_reports,
+        })
+    }
+
+    fn drain_readable_output(
+        &self,
+        events: &SessionEventHandler<'_>,
+        master: &File,
+        buffer: &mut [u8],
+        typeahead_pending: &mut bool,
+    ) -> io::Result<PtyOutputRead> {
+        let pending = pty::pending_output_bytes(master)?;
+        let mut drained = PtyOutputRead::default();
+        while drained.bytes < pending {
+            if !pty::read_pending(master) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let count = (pending - drained.bytes).min(buffer.len());
+            let read = self.read_output(events, master, &mut buffer[..count], typeahead_pending)?;
+            if read.bytes == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            drained.bytes += read.bytes;
+            drained.command_reports |= read.command_reports;
+        }
+        Ok(drained)
+    }
+
+    pub(crate) fn probe_final_info(
+        self: &Arc<Self>,
+        events: &SessionEventHandler<'_>,
+        deadline: Instant,
+    ) -> (Option<libc::pid_t>, SessionInfo) {
+        let mut finalizing = lock(&self.finalizing_pty);
+        *finalizing = true;
+        let _probe = lock(&self.foreground_probe);
+        let Some(master) = lock(&self.master).clone() else {
+            return (None, self.info());
+        };
+        let mut buffer = vec![0; READ_BUFFER_BYTES];
+        let mut typeahead_pending = self.restore_needs_typeahead();
+        let mut group = None;
+        while Instant::now() < deadline {
+            let sampled = pty::foreground_group(&master);
+            let mode = pty::input_mode(&master);
+            let exec_pending = lock(&self.emulator).shell_exec_pending();
+            if self
+                .drain_readable_output(events, &master, &mut buffer, &mut typeahead_pending)
+                .is_err()
+            {
+                break;
+            }
+            if exec_pending {
+                lock(&self.emulator).shell_replaced();
+                self.cancel_restore_on_shell_exec(typeahead_pending);
+                typeahead_pending = false;
+            } else if lock(&self.emulator).shell_exec_pending() {
+                continue;
+            }
+            group = sampled.filter(|&group| {
+                group != self.pid || lock(&self.emulator).active_shell_reference_at().is_none()
+            });
+            if self
+                .probe(
+                    events,
+                    &master,
+                    sampled,
+                    mode,
+                    || {
+                        self.drain_readable_output(
+                            events,
+                            &master,
+                            &mut buffer,
+                            &mut typeahead_pending,
+                        )
+                        .is_ok_and(|output| !output.command_reports)
+                    },
+                    #[cfg(target_os = "macos")]
+                    None,
+                )
+                .is_some()
+            {
+                return (group, self.info());
+            }
+        }
+        let mut info = self.info();
+        if let Some(cwd) = self.current_cwd() {
+            info.cwd = Some(cwd);
+        }
+        info.process = None;
+        info.agent_program = None;
+        info.resume = None;
+        info.agent = None;
+        (group, info)
+    }
+
+    /// Output schedules a foreground/cwd probe at most every `FOREGROUND_POLL_INTERVAL` and no
+    /// sooner than `PROBE_AFTER_OUTPUT` after it. Another probe follows if output arrived since
+    /// the previous one or the shell runs a command away from its line editor, so a program
+    /// started without output is still seen.
+    pub(super) fn read_loop(
+        self: &Arc<Self>,
+        events: &SessionEventHandler<'_>,
+        stopped: &UnixStream,
+        mut exec_watch: Option<Arc<OwnedFd>>,
+        mut shell_hooks: Option<ShellHooks>,
+    ) {
+        let mut buffer = vec![0; READ_BUFFER_BYTES];
+        let mut last_probe = Instant::now();
+        let mut probe_due = None;
+        let mut output_since_probe = false;
+        let mut typeahead_pending = self.restore_needs_typeahead();
+        let mut typeahead_due = typeahead_pending.then(Instant::now);
+        loop {
+            let Some(master) = lock(&self.master).clone() else {
+                return;
+            };
+            let sync_due = lock(&self.emulator).sync_deadline();
+            let due = [sync_due, probe_due, typeahead_due];
+            let mut shell_replaced = false;
+            let mut read_output = false;
+            let ready = pty::wait(
+                &master,
+                stopped,
+                exec_watch.as_deref(),
+                due.into_iter().flatten().min(),
+            );
+            let finalizing = lock(&self.finalizing_pty);
+            if *finalizing {
+                return;
+            }
+            match ready {
+                Ok(Ready::Output) => {
+                    match self.read_output(events, &master, &mut buffer, &mut typeahead_pending) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Ok(PtyOutputRead { bytes: 0, .. }) | Err(_) => return,
+                        Ok(_) => {
+                            output_since_probe = true;
+                            read_output = true;
+                            probe_due.get_or_insert(
+                                (last_probe + FOREGROUND_POLL_INTERVAL)
+                                    .max(Instant::now() + PROBE_AFTER_OUTPUT),
+                            );
+                        }
+                    }
+                }
+                Ok(Ready::ShellExec) => {
+                    lock(&self.emulator).shell_replaced();
+                    exec_watch = None;
+                    shell_hooks.take();
+                    shell_replaced = true;
+                }
+                Ok(Ready::Timeout) => {}
+                Ok(Ready::Stopped) | Err(_) => return,
+            }
+            let now = Instant::now();
+            if sync_due.is_some_and(|due| due <= now) {
+                self.emulate(events, &master, Emulator::stop_sync_if_due);
+            }
+            if shell_replaced {
+                self.cancel_restore_on_shell_exec(typeahead_pending);
+                typeahead_pending = false;
+                typeahead_due = None;
+            } else if typeahead_pending
+                && (read_output || typeahead_due.is_some_and(|due| due <= now))
+            {
+                let result = self.type_restored_line(&master);
+                typeahead_due = (result == Typeahead::Waiting).then_some(now + TYPEAHEAD_POLL);
+                typeahead_pending = result != Typeahead::Ended;
+            }
+            if shell_replaced || probe_due.is_some_and(|due| due <= now) {
+                let group = pty::foreground_group(&master);
+                let mode = pty::input_mode(&master);
+                let mut drain = || {
+                    let output = self.drain_readable_output(
+                        events,
+                        &master,
+                        &mut buffer,
+                        &mut typeahead_pending,
+                    )?;
+                    if output.bytes != 0 {
+                        output_since_probe = true;
+                        if typeahead_pending {
+                            typeahead_due = Some(now);
+                        }
+                    }
+                    Ok::<_, io::Error>(output)
+                };
+                let probe_again = drain()
+                    .ok()
+                    .and_then(|_| {
+                        #[cfg(target_os = "macos")]
+                        let mut probe = lock(&self.foreground_probe);
+                        #[cfg(not(target_os = "macos"))]
+                        let _probe = lock(&self.foreground_probe);
+                        self.probe(
+                            events,
+                            &master,
+                            group,
+                            mode,
+                            || drain().is_ok_and(|output| !output.command_reports),
+                            #[cfg(target_os = "macos")]
+                            Some((&mut probe, now)),
+                        )
+                    })
+                    .unwrap_or(true);
+                probe_due =
+                    (output_since_probe || probe_again).then_some(now + FOREGROUND_POLL_INTERVAL);
+                output_since_probe = false;
+                last_probe = now;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::Shell;
+    use fief_core::{protocol::GridSize, theme::Appearance};
+    use std::{
+        mem::MaybeUninit,
+        os::fd::AsRawFd,
+        path::Path,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    const SIZE: GridSize = GridSize {
+        cols: 20,
+        rows: 5,
+        cell_width: 8,
+        cell_height: 16,
+    };
+
+    fn session_with_master(pid: i32, master: Arc<File>, stop: UnixStream) -> Arc<Session> {
+        let info = super::super::tests::info();
+        Arc::new(Session {
+            id: info.id.clone(),
+            pid,
+            shell_name: info.shell.clone(),
+            emulator: Mutex::new(Emulator::new(SIZE, 0, Appearance::Dark)),
+            info: Mutex::new(info),
+            conversation: Mutex::default(),
+            master: Mutex::new(Some(master)),
+            input: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            codex_claims: Arc::new(crate::codex_claims::CodexClaims::new(
+                mpsc::sync_channel(1).0,
+            )),
+            shell_exited: Mutex::default(),
+            finalizing_pty: Mutex::default(),
+            foreground_probe: Mutex::default(),
+            restoring: Mutex::default(),
+            typed: Default::default(),
+            stop,
+            subscribers: Mutex::default(),
+        })
+    }
+
+    #[test]
+    fn pending_client_input_does_not_consume_the_generated_input_limit() {
+        let (master, _peer) = UnixStream::pair().unwrap();
+        let (stop, _stopped) = UnixStream::pair().unwrap();
+        let master = Arc::new(File::from(OwnedFd::from(master)));
+        let session = session_with_master(-1, master.clone(), stop);
+        let (input, inputs, _writer_stopped) = PtyInputQueue::channel().unwrap();
+        *lock(&session.input) = Some(input);
+        let color_reply = b"\x1b]11;rgb:1d1d/1f1f/2424\x07";
+        session.input(vec![b'x'; MAX_PENDING_GENERATED_BYTES + 1]);
+        session.emulate(&|_| {}, &master, |emulator, out| {
+            emulator.process(b"\x1b]11;?\x07", None, out, |_| {});
+        });
+        session.write_pty(vec![b'y'; MAX_PENDING_GENERATED_BYTES - color_reply.len()]);
+        session.write_pty(vec![b'!']);
+        session.input(vec![0x03]);
+
+        assert!(matches!(inputs.try_recv(), Ok(PtyInput::Client(bytes))
+            if bytes.len() == MAX_PENDING_GENERATED_BYTES + 1 && bytes.iter().all(|&byte| byte == b'x')));
+        assert!(
+            matches!(inputs.try_recv(), Ok(PtyInput::Generated(bytes)) if bytes == color_reply)
+        );
+        assert!(matches!(inputs.try_recv(), Ok(PtyInput::Generated(bytes))
+            if bytes.len() == MAX_PENDING_GENERATED_BYTES - color_reply.len()));
+        assert!(matches!(inputs.try_recv(), Ok(PtyInput::Client(bytes)) if bytes == [0x03]));
+        assert!(matches!(inputs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn written_generated_bytes_make_room_for_new_generated_input() {
+        let (master, mut peer) = UnixStream::pair().unwrap();
+        master.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (stop, _stopped) = UnixStream::pair().unwrap();
+        let master = Arc::new(File::from(OwnedFd::from(master)));
+        let session = session_with_master(-1, master.clone(), stop);
+        *lock(&session.shell_exited) = true;
+        let (input, inputs, writer_stopped) = PtyInputQueue::channel().unwrap();
+        *lock(&session.input) = Some(input);
+        session.write_pty(vec![b'g']);
+        session.input(vec![b'x'; MAX_PENDING_GENERATED_BYTES + 1]);
+        session.write_pty(vec![b'g'; MAX_PENDING_GENERATED_BYTES - 1]);
+        let writer = {
+            let session = session.clone();
+            std::thread::spawn(move || session.write_loop(&master, &writer_stopped, inputs))
+        };
+        let mut first = [0; 2];
+        let mut last = [0; 2];
+        let result = (|| {
+            peer.read_exact(&mut first)?;
+            session.write_pty(vec![b'y']);
+            session.write_pty(vec![b'!']);
+            session.input(vec![b'z']);
+            let remaining = (2 * MAX_PENDING_GENERATED_BYTES - 1) as u64;
+            io::copy(&mut (&mut peer).take(remaining), &mut io::sink())?;
+            peer.read_exact(&mut last)
+        })();
+        session.close();
+        writer.join().unwrap();
+        result.unwrap();
+        assert_eq!(first, *b"gx");
+        assert_eq!(last, *b"yz");
+    }
+
+    #[test]
+    fn close_releases_a_blocked_writer_with_the_slave_still_open() {
+        let (master, slave) = pty::open(SIZE).unwrap();
+        let mut mode = MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), mode.as_mut_ptr()) },
+            0
+        );
+        let mut mode = unsafe { mode.assume_init() };
+        unsafe { libc::cfmakeraw(&mut mode) };
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &mode) },
+            0
+        );
+        let master = Arc::new(File::from(master));
+        let mut pending = 0;
+        loop {
+            match (&*master).write(&[0; 4096]) {
+                Ok(written) => {
+                    assert!(written > 0);
+                    pending += written;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("could not fill the PTY: {error}"),
+            }
+        }
+        assert!(pending > 0);
+        let weak_master = Arc::downgrade(&master);
+        let (stop, _stopped) = UnixStream::pair().unwrap();
+        let session = session_with_master(-1, master.clone(), stop);
+        *lock(&session.shell_exited) = true;
+        let (input, inputs, writer_stopped) = PtyInputQueue::channel().unwrap();
+        *lock(&session.input) = Some(input);
+        session.write_pty(vec![b'x'; MAX_PENDING_GENERATED_BYTES]);
+        let (finished, done) = mpsc::channel();
+        let writer = {
+            let session = session.clone();
+            std::thread::spawn(move || {
+                session.write_loop(&master, &writer_stopped, inputs);
+                finished.send(()).unwrap();
+            })
+        };
+        let while_full = done.recv_timeout(Duration::from_millis(50));
+        session.close();
+        let result = done.recv_timeout(Duration::from_secs(1));
+        drop(slave);
+        writer.join().unwrap();
+        assert_eq!(while_full, Err(mpsc::RecvTimeoutError::Timeout));
+        result.unwrap();
+        assert!(weak_master.upgrade().is_none());
+    }
+
+    #[test]
+    fn pty_output_requests_metadata_even_before_a_foreground_probe() {
+        for (bytes, expected) in [(b"".as_slice(), 0), (b"output".as_slice(), 1)] {
+            let (master, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(bytes).unwrap();
+            drop(writer);
+            let (stop, stopped) = UnixStream::pair().unwrap();
+            let session =
+                session_with_master(-1, Arc::new(File::from(OwnedFd::from(master))), stop);
+            let requests = AtomicUsize::new(0);
+            session.read_loop(
+                &|event| {
+                    if matches!(event, SessionEvent::RequestMetadataRefresh) {
+                        requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                &stopped,
+                None,
+                None,
+            );
+            assert_eq!(requests.load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
+    fn only_shell_reports_change_the_directory_for_relative_file_links() {
+        let shell = Shell::new("/bin/sh", vec!["-c".into(), "read -r line".into()], vec![]);
+        let (exited, exit) = mpsc::channel();
+        let session = Session::spawn(
+            super::super::SpawnOptions {
+                shell: &shell,
+                shell_integration: None,
+                #[cfg(target_os = "macos")]
+                codex_claims: Arc::new(crate::codex_claims::CodexClaims::new(
+                    mpsc::sync_channel(1).0,
+                )),
+                appearance: Appearance::Dark,
+                id: super::super::tests::info().id,
+                cwd: Path::new("/"),
+                size: SIZE,
+                scrollback_lines: 0,
+                resume: None,
+            },
+            &|| {
+                let exited = exited.clone();
+                Box::new(move |event| {
+                    if matches!(event, SessionEvent::Remove(_)) {
+                        let _ = exited.send(());
+                    }
+                })
+            },
+        )
+        .unwrap();
+        let pid = session.pid;
+        let master = lock(&session.master).clone().unwrap();
+        session.change_info(|info| info.cwd = Some("/A".into()));
+        let events = |_: SessionEvent<'_>| {};
+        session.emulate(&events, &master, |emulator, out| {
+            emulator.process(b"startup.rs\r\n", Some(pid), out, |_| {});
+        });
+        let before_report = session.frames(&mut None).remove(0);
+        session.emulate(&events, &master, |emulator, out| {
+            emulator.process(b"\x1b]7;file:///A\x07before.rs\r\n", Some(pid), out, |_| {});
+        });
+        let before_probe = session.frames(&mut None).remove(0);
+        let probed = session.probe(
+            &events,
+            &master,
+            Some(pid),
+            pty::input_mode(&master),
+            || true,
+            #[cfg(target_os = "macos")]
+            None,
+        );
+        let after_probe = session.frames(&mut None).remove(0);
+        session.emulate(&events, &master, |emulator, out| {
+            emulator.process(b"\x1b]7;file:///C\x07after.rs", Some(pid), out, |_| {});
+        });
+        let frame = session.frames(&mut None).remove(0);
+        session.write_pty(b"\n".to_vec());
+        let shell_exit = exit.recv_timeout(Duration::from_secs(2));
+        session.close();
+        shell_exit.unwrap();
+
+        assert_eq!(before_report.cwd, None);
+        assert!(probed.is_some());
+        assert_eq!(session.info().cwd.as_deref(), Some(Path::new("/")));
+        assert_eq!(before_probe.cwd.as_deref(), Some(Path::new("/A")));
+        assert_eq!(before_probe.cwd_change_line, 1);
+        assert_eq!(
+            (after_probe.cwd, after_probe.cwd_change_line),
+            (before_probe.cwd, before_probe.cwd_change_line),
+        );
+
+        assert_eq!(frame.cwd.as_deref(), Some(Path::new("/C")));
+        assert_eq!(frame.cwd_change_line, 2);
+    }
+}

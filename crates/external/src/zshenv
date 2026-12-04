@@ -1,0 +1,227 @@
+if [[ -v FIEF_ZSH_ZDOTDIR ]]; then
+    ZDOTDIR=${FIEF_ZSH_ZDOTDIR}
+else
+    \builtin unset ZDOTDIR
+fi
+\builtin typeset -g +x _fief_nonce=${FIEF_SHELL_NONCE}
+if [[ -v FIEF_ZSH_RESTORE_LINE ]]; then
+    \builtin typeset -g +x _fief_restore_line="$FIEF_ZSH_RESTORE_LINE"
+fi
+\builtin unset FIEF_ZSH_ZDOTDIR FIEF_SHELL_NONCE FIEF_ZSH_RESTORE_LINE
+
+function _fief_encode_hex {
+    \builtin setopt localoptions no_multibyte
+    \builtin local -a bytes
+    bytes=("${(@s::)2}")
+    \builtin printf -v "$1" '%02x' "${(@)bytes/#/'}"
+}
+
+function _fief_command_name {
+    \builtin emulate -LR zsh
+    \builtin setopt extendedglob
+    \builtin local -a words
+    \builtin local word candidate='' expect=1
+    words=("${(@Z+C+)1}")
+    for word in "${words[@]}"; do
+        case $word in
+            (';'|'&&'|'||'|'|'|'|&'|'&'|'&!'|'&|') expect=1; \builtin continue ;;
+        esac
+        (( expect )) || \builtin continue
+        [[ $word == [a-zA-Z_][a-zA-Z0-9_]#(|+)=* ]] && \builtin continue
+        expect=0
+        word=${(Q)word}
+        [[ $word == fg ]] && \builtin return 1
+        if [[ $word != */* ]]; then
+            if (( ! $+aliases[$word] )); then
+                (( $reswords[(Ie)$word] )) && \builtin return 1
+                if (( ! $+functions[$word] )); then
+                    (( $+builtins[$word] )) && \builtin continue
+                    \builtin whence -p -- "$word" >/dev/null || \builtin return 1
+                fi
+            fi
+        fi
+        [[ -z $candidate ]] || \builtin return 1
+        candidate=${word##*/}
+    done
+    [[ -n $candidate ]] || \builtin return 1
+    \builtin printf -v "$2" '%s' "$candidate"
+}
+
+function _fief_is_history_command {
+    \builtin setopt localoptions extendedglob
+    \builtin local expanded=${1#builtin } name
+    case $expanded in
+        (history|history\ *|r|r\ *|fc\ -[[:alpha:]]#l*)
+            name=${expanded%% *}
+            [[ $expanded != "$1" ]] || (( ! $+functions[$name] ))
+            ;;
+        (*) \builtin return 1 ;;
+    esac
+}
+
+function _fief_history_entry_status {
+    \builtin local probe_output
+    probe_output=$(
+        {
+            \builtin local -i event=$HISTCMD || \builtin return 2
+            \builtin print -s -- '# fief history probe' || \builtin return 2
+            case $HISTCMD in
+                ($((event + 1))) \builtin return 0 ;;
+                ($event) \builtin return 1 ;;
+                (*) \builtin return 2 ;;
+            esac
+        } 2>/dev/null
+    )
+}
+
+function _fief_job_pids {
+    \builtin local job processes last_pid=$!
+    \builtin local -a result
+    for job in "${jobstates[@]}"; do
+        processes=${job#*:*:}
+        result+=("${processes%%=*}")
+    done
+    if [[ -n $last_pid ]] && (( ! ${result[(Ie)$last_pid]} )); then
+        result+=("$last_pid")
+    fi
+    \builtin set -A "$1" "${result[@]}"
+}
+
+function _fief_preexec {
+    \builtin local -i omit_line=0 hist_ignore_space=0 hist_no_functions=0 hist_no_store=0
+    if [[ -o hist_ignore_space ]]; then
+        hist_ignore_space=1
+        if [[ $1 == ' '* || $2 == ' '* || $3 == ' '* ]]; then
+            omit_line=1
+        fi
+    fi
+    if [[ -o hist_no_functions ]]; then
+        hist_no_functions=1
+    fi
+    if [[ -o hist_no_store ]]; then
+        hist_no_store=1
+    fi
+    \builtin emulate -LR zsh
+    if (( ! omit_line && (hist_ignore_space || hist_no_functions ||
+        $+functions[zshaddhistory] || ${#zshaddhistory_functions[@]}) )) &&
+        ! _fief_history_entry_status; then
+        omit_line=1
+    fi
+    \builtin local -a words
+    words=("${(@z)2}")
+    if (( ! omit_line )); then
+        case $words[1] in
+            (fg|%*) \builtin return 0 ;;
+        esac
+    fi
+    \builtin unsetopt multibyte
+    \builtin local cwd='' cmd name name_field='' line=$1 job_state job_processes
+    _fief_suspended_jobs=()
+    for job_state in "${(@M)jobstates:#suspended:*}"; do
+        job_processes=${job_state#*:*:}
+        _fief_suspended_jobs[$job_processes]=1
+    done
+    if [[ -n $PWD ]]; then
+        _fief_encode_hex cwd "$PWD"
+    fi
+    if (( hist_no_store )) && _fief_is_history_command "$2"; then
+        omit_line=1
+    fi
+    if (( omit_line )); then
+        _fief_history_excluded=1
+        _fief_job_pids _fief_jobs_before
+        \builtin printf '\e]7502;event=excluded:nonce=%s:cwd=%s\e\\' "$_fief_nonce" "$cwd" >/dev/tty
+    elif [[ -n $line && ${#line} -le 16384 ]]; then
+        if _fief_command_name "$line" name; then
+            _fief_encode_hex name "$name"
+            name_field=":name=$name"
+        fi
+        _fief_encode_hex cmd "$line"
+        \builtin printf '\e]7502;event=start:nonce=%s:cwd=%s:cmd=%s%s\e\\' "$_fief_nonce" "$cwd" "$cmd" "$name_field" >/dev/tty
+    else
+        \builtin printf '\e]7502;event=start:nonce=%s:cwd=%s\e\\' "$_fief_nonce" "$cwd" >/dev/tty
+    fi
+    _fief_running=1
+    \builtin return 0
+}
+
+function _fief_place_restore_line {
+    \builtin emulate -LR zsh
+    if [[ $CONTEXT == start && -v _fief_restore_line ]]; then
+        if (( ! PENDING && ! KEYS_QUEUED_COUNT )) && [[ -z $BUFFER ]]; then
+            BUFFER=$_fief_restore_line
+            CURSOR=${#BUFFER}
+        fi
+        \builtin unset _fief_restore_line
+    fi
+}
+
+function _fief_precmd {
+    \builtin local -i 10 exit_status=$?
+    \builtin emulate -LR zsh
+    if [[ ${_fief_reported_cwd-} != "$PWD" ]]; then
+        \builtin local cwd
+        _fief_encode_hex cwd "$PWD"
+        \builtin typeset -g +x _fief_reported_cwd=$PWD _fief_reported_cwd_hex=$cwd
+    fi
+    \builtin printf '\e]7502;event=cwd:nonce=%s:cwd=%s\e\\' "$_fief_nonce" "$_fief_reported_cwd_hex" >/dev/tty
+    if [[ -v _fief_restore_line ]]; then
+        if [[ -o zle && -t 0 ]] && ! \builtin zle -l _fief_place_restore_line; then
+            \builtin autoload -Uz add-zle-hook-widget
+            \builtin zle -N _fief_place_restore_line
+            \add-zle-hook-widget line-init _fief_place_restore_line
+        else
+            \builtin unset _fief_restore_line
+        fi
+    fi
+    if (( _fief_running )); then
+        \builtin local status_field=":status=$exit_status" job_state job_processes
+        if (( exit_status > 128 )) && [[ ${signals[exit_status - 127]} == (TSTP|STOP|TTIN|TTOU) ]]; then
+            for job_state in "${(@M)jobstates:#suspended:*}"; do
+                job_processes=${job_state#*:*:}
+                if (( ! ${+_fief_suspended_jobs[$job_processes]} )); then
+                    status_field=''
+                    \builtin break
+                fi
+            done
+        fi
+        if (( _fief_history_excluded )); then
+            \builtin local pid
+            \builtin local -a pids
+            _fief_job_pids pids
+            for pid in "${pids[@]}"; do
+                if [[ -n $pid ]] && (( ! ${_fief_jobs_before[(Ie)$pid]} )); then
+                    \builtin printf '\e]7502;event=job:nonce=%s:pid=%s\e\\' "$_fief_nonce" "$pid" >/dev/tty
+                fi
+            done
+            _fief_history_excluded=0
+            _fief_jobs_before=()
+        fi
+        \builtin printf '\e]7502;event=end:nonce=%s%s\e\\\e]133;A\e\\' "$_fief_nonce" "$status_field" >/dev/tty
+        _fief_running=0
+    elif (( ! _fief_prompt_reported )); then
+        \builtin printf '\e]7502;event=end:nonce=%s\e\\' "$_fief_nonce" >/dev/tty
+        _fief_prompt_reported=1
+    fi
+    \builtin return 0
+}
+
+function _fief_install_hooks {
+    \builtin emulate -LR zsh
+    \builtin typeset -ga preexec_functions precmd_functions
+    preexec_functions=(_fief_preexec "${preexec_functions[@]}")
+    precmd_functions=(_fief_precmd "${precmd_functions[@]}")
+}
+
+{
+    if [[ -r ${ZDOTDIR-${HOME-}}/.zshenv || -r ${ZDOTDIR-${HOME-}}/.zshenv.zwc ]]; then
+        \builtin source "${ZDOTDIR-${HOME-}}/.zshenv"
+    fi
+    if [[ -o interactive ]]; then
+        \builtin typeset -gi +x _fief_running=0 _fief_prompt_reported=0 _fief_history_excluded=0
+        \builtin typeset -ga +x _fief_jobs_before
+        \builtin typeset -gA +x _fief_suspended_jobs
+        _fief_install_hooks
+    fi
+    \builtin unfunction _fief_install_hooks
+}

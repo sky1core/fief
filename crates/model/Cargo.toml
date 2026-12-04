@@ -1,0 +1,16 @@
+[package]
+name = "fief-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+fief-core.workspace = true
+fief-external.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+time = { version = "0.3", default-features = false, features = ["std"] }
+unicode-segmentation.workspace = true
+uuid.workspace = true

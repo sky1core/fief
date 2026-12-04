@@ -1,0 +1,155 @@
+use super::Root;
+use super::clipboard::Clipboard;
+use super::close::CloseRequests;
+use super::context_menu::ContextMenu;
+use super::drag::DragState;
+use super::find::FindRequests;
+use super::host_connection::HostConnect;
+use super::host_events::HostSessions;
+use super::notifications::Notifications;
+use super::persistence::LayoutPersistence;
+use super::quit::QuitFlow;
+use super::rename::RenameEditor;
+use super::title_bar::TitleBar;
+use crate::{
+    actions::ReviewCaches,
+    appearance::{self, GlobalAppearance},
+    client::ConnectHost,
+    platform::NotificationResponse,
+    preferences::SettingsGlobal,
+    settings::terminal_font_family,
+};
+use fief_core::protocol::ClientMessage;
+use fief_model::workspace::{focus::PaneFocus, persistence::Startup};
+use gpui::{Context, Window};
+use std::{collections::HashMap, rc::Rc};
+
+impl Root {
+    pub(crate) fn new(
+        startup: Startup,
+        connect_host: ConnectHost,
+        responses: async_channel::Receiver<NotificationResponse>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let Startup {
+            path,
+            workspace,
+            saving,
+            notice,
+            recent_folders,
+        } = startup;
+        let (persistence, saver_errors) = LayoutPersistence::new(path, saving, recent_folders, cx);
+        let quit = QuitFlow::default();
+        let shared = Rc::new(quit.channel());
+        let mut root = Self {
+            shared,
+            workspace,
+            panes: HashMap::new(),
+            host_sessions: HostSessions::default(),
+            notifications: Notifications::default(),
+            closing: CloseRequests::default(),
+            pane_focus: PaneFocus::default(),
+            dragging: DragState::default(),
+            last_response: None,
+            #[cfg(target_os = "macos")]
+            disk_space: Default::default(),
+            title_bar: TitleBar::default(),
+            connection: HostConnect::new(connect_host),
+            quit,
+            clipboard: Clipboard::default(),
+            find_requests: FindRequests::default(),
+            notice,
+            persistence,
+            tab_rename: RenameEditor::default(),
+            focus: cx.focus_handle(),
+            menu: ContextMenu::new(cx),
+            _subscriptions: Vec::new(),
+        };
+        let ids: Vec<_> = root
+            .workspace
+            .panes()
+            .into_iter()
+            .map(|pane| pane.id())
+            .collect();
+        for id in ids {
+            root.add_pane_view(id, window, cx);
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(message) = saver_errors.recv().await {
+                if this
+                    .update(cx, |root, cx| {
+                        root.notice = Some(message);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(response) = responses.recv().await {
+                if this
+                    .update_in(cx, |root, window, cx| {
+                        cx.activate(true);
+                        match response {
+                            NotificationResponse::Session(session) => {
+                                window.activate_window();
+                                root.open_notification_session(session, window, cx);
+                            }
+                            NotificationResponse::ReviewCaches => {
+                                window.dispatch_action(Box::new(ReviewCaches), cx);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+        let activation = cx.observe_window_activation(window, |root, window, cx| {
+            if window.is_window_active() {
+                root.mark_focused_seen(window);
+            } else {
+                root.close_context_menu(window, cx);
+            }
+        });
+        root._subscriptions.push(activation);
+        #[cfg(target_os = "macos")]
+        root._subscriptions
+            .push(cx.observe_self(Self::update_focused_disk_folder));
+        let menu_blur = root.observe_context_menu_blur(window, cx);
+        root._subscriptions.push(menu_blur);
+        let moved = cx.observe_window_bounds(window, |root, window, cx| {
+            root.record_window_frame(window, cx);
+        });
+        root._subscriptions.push(moved);
+        let settings = cx.observe_global::<SettingsGlobal>(|root, cx| {
+            let terminal_font_family =
+                terminal_font_family(&cx.global::<SettingsGlobal>().0, cx.text_system()).to_owned();
+            for pane in root.panes.values() {
+                pane.terminal.update(cx, |pane, cx| {
+                    pane.set_terminal_font_family(&terminal_font_family, cx)
+                });
+            }
+            cx.notify();
+        });
+        root._subscriptions.push(settings);
+        let window_appearance = window.observe_window_appearance(|_, cx| appearance::refresh(cx));
+        root._subscriptions.push(window_appearance);
+        let appearance = cx.observe_global::<GlobalAppearance>(|root, cx| {
+            root.shared.send(ClientMessage::SetAppearance(
+                cx.global::<GlobalAppearance>().0,
+            ));
+        });
+        root._subscriptions.push(appearance);
+        let quit = cx.on_app_quit(|root, cx| root.system_quit(cx));
+        root._subscriptions.push(quit);
+        root.connect(window, cx);
+        root
+    }
+}

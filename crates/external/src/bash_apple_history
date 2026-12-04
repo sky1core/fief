@@ -1,0 +1,11 @@
+if [[ -z $(HISTTIMEFORMAT= \builtin history 1) ]]; then
+    if [[ ! ${HISTSIZE+x} ]]; then
+        \builtin export -n HISTSIZE=500
+    fi
+    if [[ ! ${HISTFILESIZE+x} ]]; then
+        \builtin export -n HISTFILESIZE="$HISTSIZE"
+    fi
+    if [[ -n ${HISTFILE-} && -f $HISTFILE && -r $HISTFILE ]]; then
+        \builtin history -r
+    fi
+fi

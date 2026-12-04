@@ -1,0 +1,6 @@
+if [[ ${FIEF_BASH_ORIGINAL_ENV+x} ]]; then
+    \builtin export ENV="$FIEF_BASH_ORIGINAL_ENV"
+else
+    \builtin unset ENV
+fi
+\builtin unset FIEF_BASH_ENV FIEF_BASH_ORIGINAL_ENV

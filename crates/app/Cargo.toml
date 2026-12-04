@@ -1,0 +1,34 @@
+[package]
+name = "fief-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fief"
+path = "src/main.rs"
+
+[dependencies]
+async-channel.workspace = true
+gpui.workspace = true
+libc.workspace = true
+fief-core.workspace = true
+fief-external.workspace = true
+fief-model.workspace = true
+uuid.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation = { workspace = true, features = ["NSByteCountFormatter", "NSFormatter"] }
+objc2-user-notifications.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+image = { version = "0.25", default-features = false }

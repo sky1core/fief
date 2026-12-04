@@ -1,0 +1,5273 @@
+use crate::{
+    actions::{Copy, Paste, RenameTab},
+    appearance, bootstrap,
+    client::{ConnectHost, HostChannel, HostEvent, memory::MemoryHost},
+    platform::{AppPlatform, NotificationResponse, Platform},
+    preferences::SettingsGlobal,
+    root::Root,
+    settings,
+    sidebar::sidebar_branch_label,
+    terminal_view::TerminalPane,
+    theme::hsla,
+    widgets::{HomeDirectory, home_dir},
+    workspace_saver::SAVE_DELAY,
+};
+use fief_core::{
+    protocol::{
+        AgentProgram, AgentStatus, BlockKind, Cell as TerminalCell, CellSide, ClientMessage, Frame,
+        FrameLine, GitHead, GitInfo, GridSize, HostMessage, Hyperlink, LineWrap, MAX_LINK_BYTES,
+        ProgramState, ProgramStatus, QuitProgram, Resume, RunningProgram, ScrollRequest,
+        SelectAction, SelectionKind, SelectionSpan, SessionId, SessionInfo, Style,
+        TerminalMode as Mode, ViewPoint, read_host_message, write_frame,
+    },
+    theme::Appearance,
+};
+use fief_model::{
+    geometry::Size as WorkspaceSize,
+    quit::HOST_SHUTDOWN_TIMEOUT,
+    settings::{AccentSetting, Settings},
+    stored::{self, Loaded},
+    workspace::{
+        DIVIDER_THICKNESS, Workspace,
+        focus::PaneFocus,
+        persistence::load_startup,
+        restore::{Restore, update_session_restore},
+        split::Axis,
+        split::Node,
+        tabs::PaneId,
+        tabs::TabId,
+        tabs::TabState,
+    },
+};
+use gpui::{
+    AnyWindowHandle, App, AppContext, AtlasKey, AtlasTile, Bounds, ClipboardItem, DevicePixels,
+    EntityInputHandler, HeadlessAppContext, InputEvent, KeyContext, KeyDownEvent, KeyUpEvent,
+    Keystroke, MenuItem, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NoopTextSystem, OsAction, ParentElement, Pixels, PlatformAtlas,
+    PlatformHeadlessRenderer, PlatformInput, Point, Quad, Scene, ScrollDelta, ScrollWheelEvent,
+    Size, Styled, StyledText, TestAppContext, TouchPhase, VisualTestContext, WindowBounds,
+    WindowHandle, WindowOptions, div, linear_color_stop, linear_gradient, point, px, size,
+};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const START: &str = "/gui/start";
+
+#[derive(Debug, PartialEq)]
+enum PlatformCall {
+    #[cfg(target_os = "macos")]
+    Appearance(Option<Appearance>),
+    #[cfg(target_os = "macos")]
+    DiscardMarkedText,
+    #[cfg(target_os = "macos")]
+    OpenPath(PathBuf, bool),
+    Post(SessionId, String, String),
+    Withdraw(SessionId),
+    WithdrawAll,
+    Badge(usize),
+}
+
+#[derive(Default)]
+struct RecordingPlatform(
+    RefCell<Vec<PlatformCall>>,
+    #[cfg(target_os = "macos")] Arc<std::sync::Mutex<Vec<PlatformCall>>>,
+);
+
+impl Platform for RecordingPlatform {
+    #[cfg(target_os = "macos")]
+    fn apply_appearance(&self, value: Option<Appearance>) {
+        self.0.borrow_mut().push(PlatformCall::Appearance(value));
+    }
+
+    fn system_appearance(&self, _: &gpui::App) -> Appearance {
+        Appearance::Dark
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fixed_pitch_families(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn discard_marked_text(&self) {
+        self.0.borrow_mut().push(PlatformCall::DiscardMarkedText);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn path_opener(&self) -> crate::platform::PathOpener {
+        let calls = self.1.clone();
+        Box::new(move |path, metadata| {
+            calls
+                .lock()
+                .unwrap()
+                .push(PlatformCall::OpenPath(path, metadata.is_dir()));
+        })
+    }
+
+    fn notification_post_delay(&self) -> Option<Duration> {
+        None
+    }
+
+    fn post_notification(&self, session: &SessionId, title: &str, body: &str) {
+        self.0.borrow_mut().push(PlatformCall::Post(
+            session.clone(),
+            title.into(),
+            body.into(),
+        ));
+    }
+
+    fn post_app_notification(&self, _: &str, _: &str, _: Option<NotificationResponse>) {}
+
+    fn withdraw_notification(&self, session: &SessionId) {
+        self.0
+            .borrow_mut()
+            .push(PlatformCall::Withdraw(session.clone()));
+    }
+
+    fn withdraw_all_notifications(&self) {
+        self.0.borrow_mut().push(PlatformCall::WithdrawAll);
+    }
+
+    fn set_badge_count(&self, count: usize) {
+        self.0.borrow_mut().push(PlatformCall::Badge(count));
+    }
+}
+
+struct StateDir(PathBuf);
+
+impl StateDir {
+    fn new() -> Self {
+        let executable = std::env::current_exe().unwrap();
+        let path = executable
+            .parent()
+            .unwrap()
+            .join(format!("gui-state-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn load_layout(&self) -> Workspace {
+        let startup = load_startup(&self.0, Path::new(START), None);
+        assert!(startup.notice.is_none(), "{:?}", startup.notice);
+        startup.workspace
+    }
+
+    fn store_layout(&self, workspace: &Workspace) {
+        stored::save(&self.0.join("workspace.json"), workspace).unwrap();
+    }
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn assign_saved_sessions(workspace: &mut Workspace, sessions: &[(TabId, &SessionId)]) {
+    let mut retained = BTreeMap::new();
+    let mut replacements = Vec::new();
+    for (_, tab) in workspace.tabs() {
+        if let Some((_, id)) = sessions.iter().find(|(tab_id, _)| *tab_id == tab.id()) {
+            replacements.push((*id).clone());
+        } else {
+            let info = session(&tab.session.0);
+            retained.insert(info.id.clone(), info);
+        }
+    }
+    assert_eq!(replacements.len(), sessions.len());
+    let mut replacements = replacements.into_iter();
+    workspace.reconcile_sessions(&retained, || replacements.next().expect("fixture session"));
+    assert!(replacements.next().is_none());
+}
+
+fn open_main_window(
+    cx: &mut App,
+    state: &StateDir,
+    saving: bool,
+    connect_host: ConnectHost,
+) -> WindowHandle<Root> {
+    let (_responses, receiver) = async_channel::unbounded();
+    open_main_window_with_responses(cx, state, saving, connect_host, receiver)
+}
+
+fn open_main_window_with_responses(
+    cx: &mut App,
+    state: &StateDir,
+    saving: bool,
+    connect_host: ConnectHost,
+    responses: async_channel::Receiver<NotificationResponse>,
+) -> WindowHandle<Root> {
+    cx.set_global(AppPlatform(Rc::new(RecordingPlatform::default())));
+    cx.set_global(HomeDirectory(START.into()));
+    let settings_path = state.0.join("settings.json");
+    let (settings, notice) = settings::load(settings_path, home_dir(cx), cx);
+    let mut startup = load_startup(&state.0, &settings.0.start_folder, notice);
+    assert!(startup.notice.is_none(), "{:?}", startup.notice);
+    startup.saving &= saving;
+    cx.set_global(settings);
+    appearance::apply(cx);
+    bootstrap::bind_keys(cx);
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(1200.), px(720.)),
+                })),
+                ..Default::default()
+            },
+            |window, cx| bootstrap::main_view(startup, responses, connect_host, window, cx),
+        )
+        .unwrap();
+    bootstrap::bind_quit(handle, cx);
+    handle
+}
+
+struct Gui {
+    window: VisualTestContext,
+    host: MemoryHost,
+    state: StateDir,
+}
+
+impl Gui {
+    fn open(cx: &mut TestAppContext, state: StateDir, saving: bool) -> Self {
+        let (connect_host, host) = MemoryHost::pair();
+        Self::open_with_host(cx, state, saving, connect_host, host)
+    }
+
+    fn open_with_host(
+        cx: &mut TestAppContext,
+        state: StateDir,
+        saving: bool,
+        connect_host: ConnectHost,
+        host: MemoryHost,
+    ) -> Self {
+        let handle = cx.update(|cx| open_main_window(cx, &state, saving, connect_host));
+        let mut gui = Self {
+            window: VisualTestContext::from_window(handle.into(), cx),
+            host,
+            state,
+        };
+        gui.refresh();
+        gui
+    }
+
+    fn with_tabs(cx: &mut TestAppContext, sessions: &[SessionInfo]) -> Self {
+        let state = StateDir::new();
+        let mut workspace = state.load_layout();
+        let pane = PaneId(1);
+        for session in &sessions[1..] {
+            workspace.add_tab(Some(pane), session.id.clone(), None, TabState::Live);
+        }
+        workspace.activate_tab(pane, TabId(1));
+        assign_saved_sessions(&mut workspace, &[(TabId(1), &sessions[0].id)]);
+        state.store_layout(&workspace);
+        let mut gui = Self::open(cx, state, false);
+        gui.feed(HostMessage::Sessions(sessions.to_vec()));
+        gui
+    }
+
+    fn refresh(&mut self) {
+        self.window.run_until_parked();
+        self.window.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        self.window.run_until_parked();
+    }
+
+    fn feed(&mut self, message: HostMessage) {
+        self.host.send(message);
+        self.refresh();
+    }
+
+    fn requests(&self) -> Vec<ClientMessage> {
+        self.host.drain()
+    }
+
+    fn attachment(&self, session: &SessionId) -> GridSize {
+        let requests = self.requests();
+        requests
+            .iter()
+            .find_map(|request| match request {
+                ClientMessage::Attach {
+                    session: attached,
+                    size,
+                } if attached == session => Some(*size),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no Attach for {session} in {requests:?}"))
+    }
+
+    fn terminal_requests(&self) -> Vec<ClientMessage> {
+        self.requests()
+            .into_iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    ClientMessage::Input { .. }
+                        | ClientMessage::Select { .. }
+                        | ClientMessage::CopySelection { .. }
+                        | ClientMessage::Scroll { .. }
+                )
+            })
+            .collect()
+    }
+
+    fn bounds(&mut self, selector: &'static str) -> Bounds<Pixels> {
+        let bounds = self
+            .window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("element {selector} is missing"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector}: {bounds:?}"
+        );
+        bounds
+    }
+
+    fn cell(&mut self, col: u16, row: u16, grid: GridSize) -> Point<Pixels> {
+        self.bounds("pane-body-1").origin
+            + point(
+                px(6. + f32::from(grid.cell_width) * (f32::from(col) + 0.25)),
+                px(4. + f32::from(grid.cell_height) * (f32::from(row) + 0.25)),
+            )
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let position = self.bounds(selector).center();
+        self.window
+            .simulate_mouse_move(position, None, Modifiers::none());
+        self.window.simulate_click(position, Modifiers::none());
+        self.refresh();
+    }
+
+    fn secondary_click(&mut self, position: Point<Pixels>) {
+        self.window
+            .simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+        self.refresh();
+        self.window
+            .simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+        self.refresh();
+    }
+
+    fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+        let modifiers = Modifiers::none();
+        self.window.simulate_mouse_move(from, None, modifiers);
+        self.window
+            .simulate_mouse_down(from, MouseButton::Left, modifiers);
+        self.window
+            .simulate_mouse_move(from + point(px(8.), px(0.)), MouseButton::Left, modifiers);
+        self.refresh();
+        self.window
+            .simulate_mouse_move(to, MouseButton::Left, modifiers);
+        self.refresh();
+        self.window
+            .simulate_mouse_up(to, MouseButton::Left, modifiers);
+        self.refresh();
+    }
+
+    fn wheel_over(&mut self, selector: &'static str, delta: ScrollDelta) {
+        let position = self.bounds(selector).center();
+        self.window.simulate_event(ScrollWheelEvent {
+            position,
+            delta,
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        });
+        self.refresh();
+    }
+
+    fn assert_tab_revealed(&mut self, strip: &'static str, tab: &'static str) {
+        let strip = self.bounds(strip);
+        let bounds = self.bounds(tab);
+        assert_eq!(strip.intersect(&bounds), bounds, "{tab}: {strip:?}");
+    }
+
+    fn frame(&mut self, session: &SessionId, grid: GridSize, mode: Mode, selection: bool) {
+        self.frame_with_text(session, grid, mode, selection, None, &[]);
+    }
+
+    fn frame_with_text(
+        &mut self,
+        session: &SessionId,
+        grid: GridSize,
+        mode: Mode,
+        selection: bool,
+        cwd: Option<PathBuf>,
+        lines: &[(&str, &[Hyperlink])],
+    ) {
+        self.feed(HostMessage::Frame(Self::terminal_frame(
+            session, grid, mode, selection, cwd, lines,
+        )));
+    }
+
+    fn terminal_frame(
+        session: &SessionId,
+        grid: GridSize,
+        mode: Mode,
+        selection: bool,
+        cwd: Option<PathBuf>,
+        lines: &[(&str, &[Hyperlink])],
+    ) -> Frame {
+        let theme = Appearance::Dark.theme();
+        Frame {
+            session: session.clone(),
+            cols: grid.cols,
+            rows: grid.rows,
+            display_offset: 0,
+            history_size: 20,
+            first_row_continues: false,
+            cwd_change_line: 0,
+            cwd,
+            cursor: None,
+            mode,
+            background: theme.terminal_background,
+            foreground: theme.terminal_foreground,
+            cursor_color: theme.cursor,
+            selection: selection.then_some(SelectionSpan {
+                start: (0, 0),
+                end: (0, 3),
+            }),
+            has_selection: selection,
+            full: true,
+            styles: vec![Style {
+                fg: theme.terminal_foreground,
+                bg: None,
+                flags: 0,
+                underline_color: None,
+            }],
+            lines: lines
+                .iter()
+                .enumerate()
+                .map(|(row, (text, links))| FrameLine {
+                    row: row as u16,
+                    wrap: LineWrap::None,
+                    cells: text
+                        .chars()
+                        .map(|ch| TerminalCell { ch, style: 0 })
+                        .collect(),
+                    zerowidth: vec![],
+                    links: links.to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    fn advance_clock(&mut self, duration: Duration) {
+        self.window.executor().advance_clock(duration);
+        self.refresh();
+    }
+}
+
+fn session(id: &str) -> SessionInfo {
+    SessionInfo {
+        id: SessionId(id.into()),
+        cwd: Some(format!("/gui/{id}").into()),
+        git: None,
+        agent_program: None,
+        agent: None,
+        pid: 42,
+        created_unix_ms: 0,
+        title: None,
+        process: None,
+        shell: "zsh".into(),
+        status: None,
+        exit: None,
+        resume: None,
+    }
+}
+
+fn input(session: &SessionId, bytes: &[u8]) -> ClientMessage {
+    ClientMessage::Input {
+        session: session.clone(),
+        bytes: bytes.to_vec(),
+    }
+}
+
+fn select(session: &SessionId, action: SelectAction) -> ClientMessage {
+    ClientMessage::Select {
+        session: session.clone(),
+        action,
+    }
+}
+
+fn copy_selection(session: &SessionId) -> ClientMessage {
+    ClientMessage::CopySelection {
+        session: session.clone(),
+    }
+}
+
+fn mouse_capture() -> Mode {
+    Mode::MOUSE_REPORT_CLICK | Mode::MOUSE_DRAG | Mode::SGR_MOUSE
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn command_click_opens_plain_urls_and_existing_paths_from_the_current_session_directory(
+    cx: &mut TestAppContext,
+) {
+    let mut info = session("paths");
+    let mut gui = Gui::with_tabs(cx, &[info.clone()]);
+    let grid = gui.attachment(&info.id);
+    let platform = Rc::new(RecordingPlatform::default());
+    cx.update(|cx| cx.set_global(AppPlatform(platform.clone())));
+    let src = gui.state.0.join("src");
+    fs::create_dir(&src).unwrap();
+    let file = src.join("main.rs");
+    let uri_file = src.join("my file.rs");
+    fs::write(gui.state.0.join("file.rs"), "").unwrap();
+    let report = gui.state.0.join("report");
+    fs::write(&report, "").unwrap();
+    let link = Hyperlink {
+        start_col: 0,
+        end_col: 11,
+        uri: format!(
+            "file://localhost{}/src/my%20file.rs#L42",
+            gui.state.0.display()
+        ),
+    };
+    info.cwd = Some(gui.state.0.clone());
+    gui.feed(HostMessage::SessionChanged(Box::new(info.clone())));
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        mouse_capture(),
+        false,
+        info.cwd.clone(),
+        &[
+            ("Read(src/main.rs:42:7)", &[]),
+            ("./src", &[]),
+            ("https://example.com/src/main.rs", &[]),
+            ("src/main.rs", &[link]),
+            ("report.", &[]),
+            ("'src/my file.rs'", &[]),
+            ("src/main.rs:42:7", &[]),
+        ],
+    );
+    info.cwd = Some(src.clone());
+    gui.feed(HostMessage::SessionChanged(Box::new(info.clone())));
+    let command = Modifiers {
+        platform: true,
+        ..Modifiers::none()
+    };
+    let file_cell = gui.cell(7, 0, grid);
+    let directory_cell = gui.cell(2, 1, grid);
+    let url_cell = gui.cell(18, 2, grid);
+    let uri_cell = gui.cell(4, 3, grid);
+    let punctuated_cell = gui.cell(2, 4, grid);
+    let quoted_cell = gui.cell(5, 5, grid);
+    let plain_file_cell = gui.cell(4, 6, grid);
+    let padding_x = gui.bounds("pane-body-1").left() + px(2.0);
+    for y in [url_cell.y, punctuated_cell.y] {
+        gui.window.simulate_click(point(padding_x, y), command);
+        gui.refresh();
+    }
+    assert!(platform.1.lock().unwrap().is_empty());
+    assert_eq!(cx.opened_url(), None);
+    gui.window.simulate_click(file_cell, command);
+    gui.refresh();
+    assert!(platform.1.lock().unwrap().is_empty());
+
+    fs::write(&file, "").unwrap();
+    gui.window.simulate_click(file_cell, command);
+    gui.refresh();
+    assert!(platform.1.lock().unwrap().is_empty());
+    gui.window.simulate_click(quoted_cell, command);
+    gui.refresh();
+    assert!(platform.1.lock().unwrap().is_empty());
+
+    fs::write(&uri_file, "").unwrap();
+    let whole_token = gui.state.0.join("Read(src/main.rs:42:7)");
+    fs::create_dir(whole_token.parent().unwrap()).unwrap();
+    fs::write(&whole_token, "").unwrap();
+    gui.window.simulate_click(file_cell, command);
+    gui.refresh();
+    gui.window.simulate_click(directory_cell, command);
+    gui.refresh();
+    gui.window.simulate_click(uri_cell, command);
+    gui.refresh();
+    gui.window.simulate_click(punctuated_cell, command);
+    gui.refresh();
+    gui.window.simulate_click(url_cell, command);
+    gui.refresh();
+    gui.window.simulate_click(quoted_cell, command);
+    gui.refresh();
+    gui.window.simulate_click(plain_file_cell, command);
+    gui.refresh();
+    assert_eq!(
+        *platform.1.lock().unwrap(),
+        [
+            PlatformCall::OpenPath(whole_token, false),
+            PlatformCall::OpenPath(src, true),
+            PlatformCall::OpenPath(uri_file.clone(), false),
+            PlatformCall::OpenPath(report, false),
+            PlatformCall::OpenPath(uri_file, false),
+            PlatformCall::OpenPath(file, false),
+        ],
+    );
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://example.com/src/main.rs")
+    );
+    assert!(gui.terminal_requests().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn command_click_opens_an_unquoted_path_with_spaces_only_when_unique(cx: &mut TestAppContext) {
+    let info = session("spaced-paths");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let platform = Rc::new(RecordingPlatform::default());
+    cx.update(|cx| cx.set_global(AppPlatform(platform.clone())));
+    let report = gui.state.0.join("My Report.pdf");
+    fs::write(&report, "").unwrap();
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        mouse_capture(),
+        false,
+        Some(gui.state.0.clone()),
+        &[("My Report.pdf", &[])],
+    );
+    let command = Modifiers {
+        platform: true,
+        ..Modifiers::none()
+    };
+    let position = gui.cell(5, 0, grid);
+    gui.window.simulate_click(position, command);
+    gui.refresh();
+    assert_eq!(
+        *platform.1.lock().unwrap(),
+        [PlatformCall::OpenPath(report.clone(), false)]
+    );
+
+    fs::write(gui.state.0.join("Report.pdf"), "").unwrap();
+    gui.window.simulate_click(position, command);
+    gui.refresh();
+    assert_eq!(
+        *platform.1.lock().unwrap(),
+        [PlatformCall::OpenPath(report, false)]
+    );
+    assert!(gui.terminal_requests().is_empty());
+}
+
+#[gpui::test]
+fn terminal_link_hover_reacts_to_modifiers_and_frame_changes(cx: &mut TestAppContext) {
+    let info = session("link-hover");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    fs::write(gui.state.0.join("notes.txt"), "").unwrap();
+    let command = Modifiers {
+        platform: true,
+        ..Modifiers::none()
+    };
+    let lines = [("notes.txt", &[][..]), ("https://example.com", &[][..])];
+    let cwd = Some(gui.state.0.clone());
+    gui.frame_with_text(&info.id, grid, Mode::empty(), false, cwd.clone(), &lines);
+    let file = gui.cell(2, 0, grid);
+    let url = gui.cell(2, 1, grid);
+    for position in [file, url] {
+        gui.window
+            .simulate_mouse_move(position, None, Modifiers::none());
+        gui.refresh();
+        assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+    }
+    gui.frame_with_text(&info.id, grid, mouse_capture(), false, cwd, &lines);
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
+    gui.window
+        .simulate_mouse_move(file, None, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
+    for modifiers in [command, Modifiers::none()] {
+        gui.window.simulate_event(gpui::ModifiersChangedEvent {
+            modifiers,
+            ..Default::default()
+        });
+        gui.refresh();
+        assert_eq!(
+            gui.window.debug_bounds("terminal-link-hover").is_some(),
+            modifiers.platform
+        );
+    }
+}
+
+#[gpui::test]
+fn stationary_terminal_url_hover_survives_an_update_to_its_row(cx: &mut TestAppContext) {
+    let info = session("url-hover-update");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let mut frame = Gui::terminal_frame(
+        &info.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("https://example.com progress:1", &[])],
+    );
+    gui.feed(HostMessage::Frame(frame.clone()));
+    let url = gui.cell(2, 0, grid);
+    gui.window.simulate_mouse_move(url, None, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+
+    frame.full = false;
+    frame.lines[0].cells["https://example.com progress:".len()].ch = '2';
+    gui.feed(HostMessage::Frame(frame));
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+}
+
+#[gpui::test]
+fn command_after_a_terminal_url_row_update_restores_stationary_hover(cx: &mut TestAppContext) {
+    let info = session("captured-url-hover-update");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let mut frame = Gui::terminal_frame(
+        &info.id,
+        grid,
+        mouse_capture(),
+        false,
+        None,
+        &[("https://example.com progress:1", &[])],
+    );
+    let command = Modifiers {
+        platform: true,
+        ..Modifiers::none()
+    };
+    gui.feed(HostMessage::Frame(frame.clone()));
+    let url = gui.cell(2, 0, grid);
+    gui.window.simulate_mouse_move(url, None, command);
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+    gui.window.simulate_modifiers_change(Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
+
+    frame.full = false;
+    frame.lines[0].cells["https://example.com progress:".len()].ch = '2';
+    gui.feed(HostMessage::Frame(frame));
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
+    gui.window.simulate_modifiers_change(command);
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+}
+
+#[gpui::test]
+fn terminal_path_hover_survives_updates_to_other_rows(cx: &mut TestAppContext) {
+    let info = session("link-hover-updates");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    fs::write(gui.state.0.join("notes.txt"), "").unwrap();
+    let mut initial = Gui::terminal_frame(
+        &info.id,
+        grid,
+        Mode::empty(),
+        false,
+        Some(gui.state.0.clone()),
+        &[("see notes.txt here", &[]), ("working", &[])],
+    );
+    gui.feed(HostMessage::Frame(initial.clone()));
+    let hit = gui.cell(6, 0, grid);
+    gui.window.simulate_mouse_move(hit, None, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+
+    initial.full = false;
+    let mut status = initial.clone();
+    status.lines.remove(0);
+    status.lines[0].cells[0].ch = 'W';
+    gui.feed(HostMessage::Frame(status));
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
+
+    initial.lines.truncate(1);
+    initial.lines[0].cells[4].ch = 'v';
+    gui.feed(HostMessage::Frame(initial));
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
+}
+
+#[gpui::test]
+fn terminal_link_hover_tracks_the_attached_agent_without_pointer_movement(cx: &mut TestAppContext) {
+    let mut info = session("captured-agent-hover");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let mode = mouse_capture() | Mode::ALT_SCREEN;
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        mode,
+        false,
+        None,
+        &[("https://example.com", &[])],
+    );
+    let hit = gui.cell(2, 0, grid);
+    let plain = Modifiers::none();
+    gui.window.simulate_mouse_move(hit, None, plain);
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
+    gui.window.simulate_click(hit, plain);
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            input(&info.id, b"\x1b[<0;3;1M"),
+            input(&info.id, b"\x1b[<0;3;1m")
+        ]
+    );
+
+    let command = Modifiers {
+        platform: true,
+        ..plain
+    };
+    gui.window.simulate_modifiers_change(command);
+    gui.refresh();
+    gui.bounds("terminal-link-hover");
+    gui.window.simulate_modifiers_change(plain);
+    gui.refresh();
+    assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
+
+    for agent in [
+        Some(AgentProgram::Codex),
+        None,
+        Some(AgentProgram::Claude),
+        None,
+    ] {
+        info.agent_program = agent;
+        gui.feed(HostMessage::SessionChanged(Box::new(info.clone())));
+        assert_eq!(
+            gui.window.debug_bounds("terminal-link-hover").is_some(),
+            agent.is_some(),
+            "stationary hover after the session changed to {agent:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn captured_agent_link_menu_executes_single_item_clicks_and_forwards_other_presses(
+    cx: &mut TestAppContext,
+) {
+    let mut info = session("captured-agent-menu");
+    info.agent_program = Some(AgentProgram::Codex);
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let path = gui.state.0.join("notes.txt");
+    fs::write(&path, "").unwrap();
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        mouse_capture() | Mode::ALT_SCREEN,
+        false,
+        Some(gui.state.0.clone()),
+        &[("notes.txt", &[])],
+    );
+    let hit = gui.cell(2, 0, grid);
+    let plain = Modifiers::none();
+    let button = MouseButton::Left;
+    gui.requests();
+    gui.window.simulate_mouse_down(hit, button, plain);
+    assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1b[<0;3;1M")]);
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    gui.window.simulate_mouse_up(hit, button, plain);
+    gui.refresh();
+    assert_eq!(
+        gui.requests(),
+        [
+            input(&info.id, b"\x1b[<0;3;1m"),
+            ClientMessage::Focus {
+                session: info.id.clone(),
+                focused: false,
+            },
+        ]
+    );
+    let menu = gui.bounds("context-menu");
+    assert!((menu.left() - hit.x).abs() <= px(1.));
+    assert!(menu.top() >= hit.y + px(f32::from(grid.cell_height) * 0.7));
+
+    let item = gui.bounds("context-menu-Copy Path").center();
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into())));
+    gui.window.simulate_mouse_down(item, button, plain);
+    assert_eq!(gui.requests(), [], "menu item press reached the host");
+    gui.refresh();
+    gui.bounds("context-menu-Copy Path");
+    gui.window.simulate_mouse_up(item, button, plain);
+    gui.refresh();
+    assert_eq!(
+        gui.requests(),
+        [ClientMessage::Focus {
+            session: info.id.clone(),
+            focused: true,
+        }]
+    );
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
+        Some(path.to_str().unwrap().to_owned())
+    );
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+
+    gui.window.simulate_click(hit, plain);
+    gui.refresh();
+    assert!(!gui.bounds("context-menu").contains(&hit));
+    gui.terminal_requests();
+    for click_count in [1, 2, 3] {
+        gui.window.simulate_event(MouseDownEvent {
+            button,
+            position: hit,
+            modifiers: plain,
+            click_count,
+            first_mouse: false,
+        });
+        assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1b[<0;3;1M")]);
+        gui.window.simulate_event(MouseUpEvent {
+            button,
+            position: hit,
+            modifiers: plain,
+            click_count,
+        });
+        assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1b[<0;3;1m")]);
+        gui.refresh();
+        assert!(gui.window.debug_bounds("context-menu").is_none());
+        if click_count == 1 {
+            gui.window.simulate_click(hit, plain);
+            gui.refresh();
+            gui.bounds("context-menu");
+            gui.terminal_requests();
+        }
+    }
+
+    gui.window.simulate_click(hit, plain);
+    gui.refresh();
+    let item = gui.bounds("context-menu-Copy Path").center();
+    assert!(gui.bounds("pane-body-1").contains(&item));
+    let origin = gui.bounds("pane-body-1").origin + point(px(6.), px(4.));
+    let col = (f32::from(item.x - origin.x) / f32::from(grid.cell_width)) as u16 + 1;
+    let row = (f32::from(item.y - origin.y) / f32::from(grid.cell_height)) as u16 + 1;
+    gui.terminal_requests();
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into())));
+    gui.window.simulate_event(MouseDownEvent {
+        button,
+        position: item,
+        modifiers: plain,
+        click_count: 2,
+        first_mouse: false,
+    });
+    assert_eq!(
+        gui.terminal_requests(),
+        [input(&info.id, format!("\x1b[<0;{col};{row}M").as_bytes())]
+    );
+    gui.window.simulate_event(MouseUpEvent {
+        button,
+        position: item,
+        modifiers: plain,
+        click_count: 2,
+    });
+    assert_eq!(
+        gui.terminal_requests(),
+        [input(&info.id, format!("\x1b[<0;{col};{row}m").as_bytes())]
+    );
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
+        Some("unchanged".into())
+    );
+
+    gui.window.simulate_event(MouseDownEvent {
+        button,
+        position: hit,
+        modifiers: plain,
+        click_count: 1,
+        first_mouse: true,
+    });
+    gui.window.simulate_mouse_up(hit, button, plain);
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert!(gui.terminal_requests().is_empty());
+
+    let dragged = gui.cell(4, 0, grid);
+    gui.window.simulate_mouse_down(hit, button, plain);
+    gui.window.simulate_mouse_move(dragged, button, plain);
+    gui.window.simulate_mouse_move(hit, button, plain);
+    gui.window.simulate_mouse_up(hit, button, plain);
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            input(&info.id, b"\x1b[<0;3;1M"),
+            input(&info.id, b"\x1b[<32;5;1M"),
+            input(&info.id, b"\x1b[<32;3;1M"),
+            input(&info.id, b"\x1b[<0;3;1m")
+        ]
+    );
+}
+
+#[gpui::test]
+fn captured_link_menu_handles_escape_and_restores_terminal_focus(cx: &mut TestAppContext) {
+    let mut info = session("captured-link-menu-escape");
+    info.agent_program = Some(AgentProgram::Codex);
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        mouse_capture() | Mode::ALT_SCREEN,
+        false,
+        None,
+        &[("https://example.com", &[])],
+    );
+    let hit = gui.cell(2, 0, grid);
+    gui.window.simulate_click(hit, Modifiers::none());
+    gui.refresh();
+    gui.bounds("context-menu");
+    gui.requests();
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert_eq!(
+        gui.requests(),
+        [ClientMessage::Focus {
+            session: info.id.clone(),
+            focused: true,
+        }]
+    );
+    gui.window.simulate_keystrokes("enter");
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            ClientMessage::Select {
+                session: info.id.clone(),
+                action: SelectAction::Clear,
+            },
+            input(&info.id, b"\r"),
+        ]
+    );
+}
+
+#[gpui::test]
+fn terminal_link_menu_survives_updates_only_when_its_target_is_unchanged(cx: &mut TestAppContext) {
+    let info = session("terminal-link-press-update");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let hit = gui.cell(4, 0, grid);
+    let plain = Modifiers::none();
+    fs::write(gui.state.0.join("notes.txt"), "").unwrap();
+    fs::write(gui.state.0.join("other.txt"), "").unwrap();
+    for (original, updated, after_release, opens) in [
+        (
+            "https://example.com progress:1",
+            "https://example.com progress:2",
+            false,
+            true,
+        ),
+        (
+            "https://example.com progress:1",
+            "https://example.net progress:1",
+            false,
+            false,
+        ),
+        (
+            "https://example.com progress:1",
+            " https://example.com progress:1",
+            false,
+            false,
+        ),
+        ("notes.txt progress:1", "notes.txt progress:2", false, true),
+        ("notes.txt progress:1", "other.txt progress:1", false, false),
+        ("notes.txt progress:1", "notes.txt progress:2", true, true),
+        ("notes.txt progress:1", "other.txt progress:1", true, false),
+    ] {
+        let mut frame = Gui::terminal_frame(
+            &info.id,
+            grid,
+            Mode::empty(),
+            false,
+            Some(gui.state.0.clone()),
+            &[(original, &[])],
+        );
+        gui.feed(HostMessage::Frame(frame.clone()));
+        gui.window
+            .simulate_mouse_down(hit, MouseButton::Left, plain);
+        frame.full = false;
+        frame.lines[0].cells = updated
+            .chars()
+            .map(|ch| TerminalCell { ch, style: 0 })
+            .collect();
+        if after_release {
+            gui.window.update(|window, cx| {
+                window.dispatch_event(
+                    MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: hit,
+                        modifiers: plain,
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                let root = window.root::<Root>().unwrap().unwrap();
+                let terminal = root.read(cx).pane_terminal(PaneId(1)).clone();
+                terminal.update(cx, |pane, cx| pane.apply_frame(frame, cx).unwrap());
+            });
+        } else {
+            gui.feed(HostMessage::Frame(frame));
+            gui.window.simulate_mouse_up(hit, MouseButton::Left, plain);
+        }
+        gui.refresh();
+        assert_eq!(
+            gui.window.debug_bounds("context-menu").is_some(),
+            opens,
+            "{original} -> {updated}, after release: {after_release}"
+        );
+        if opens {
+            gui.window.simulate_keystrokes("escape");
+            gui.refresh();
+        }
+    }
+}
+
+#[gpui::test]
+fn terminal_input_and_agent_changes_cancel_an_in_flight_link_menu(cx: &mut TestAppContext) {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Interruption {
+        None,
+        Key,
+        Paste,
+        AgentChange,
+        MarkedText,
+    }
+
+    let mut info = session("terminal-link-menu-pending");
+    info.agent_program = Some(AgentProgram::Codex);
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    fs::write(gui.state.0.join("notes.txt"), "").unwrap();
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        mouse_capture() | Mode::ALT_SCREEN,
+        false,
+        Some(gui.state.0.clone()),
+        &[("notes.txt", &[])],
+    );
+    let hit = gui.cell(2, 0, grid);
+    let plain = Modifiers::none();
+    for interruption in [
+        Interruption::None,
+        Interruption::Key,
+        Interruption::Paste,
+        Interruption::AgentChange,
+        Interruption::MarkedText,
+    ] {
+        gui.window
+            .simulate_mouse_down(hit, MouseButton::Left, plain);
+        gui.requests();
+        gui.window.update(|window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: hit,
+                    modifiers: plain,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            match interruption {
+                Interruption::None => {}
+                Interruption::Key => {
+                    window.dispatch_event(
+                        KeyDownEvent {
+                            keystroke: Keystroke::parse("enter").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                }
+                Interruption::Paste => {
+                    cx.write_to_clipboard(ClipboardItem::new_string("paste".into()));
+                    window.dispatch_action(Box::new(Paste), cx);
+                }
+                Interruption::AgentChange | Interruption::MarkedText => {
+                    let root = window.root::<Root>().unwrap().unwrap();
+                    let terminal = root.read(cx).pane_terminal(PaneId(1)).clone();
+                    terminal.update(cx, |pane, cx| {
+                        if interruption == Interruption::AgentChange {
+                            pane.set_agent_program(None, cx);
+                            pane.set_agent_program(Some(AgentProgram::Codex), cx);
+                        } else {
+                            pane.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+                            assert_eq!(pane.marked_text_range(window, cx), Some(0..1));
+                        }
+                    });
+                }
+            }
+        });
+        gui.refresh();
+        assert_eq!(
+            gui.window.debug_bounds("context-menu").is_some(),
+            interruption == Interruption::None,
+            "{interruption:?}"
+        );
+        match interruption {
+            Interruption::None => {
+                gui.window.simulate_keystrokes("escape");
+                gui.refresh();
+            }
+            Interruption::Key => assert!(gui.terminal_requests().contains(&input(&info.id, b"\r"))),
+            Interruption::Paste => {
+                assert!(gui.terminal_requests().contains(&input(&info.id, b"paste")))
+            }
+            Interruption::AgentChange | Interruption::MarkedText => {}
+        }
+    }
+}
+
+#[gpui::test]
+fn terminal_link_press_and_lookup_follow_shortcuts_and_modifier_changes(cx: &mut TestAppContext) {
+    let mut info = session("terminal-link-menu-shortcut");
+    info.agent_program = Some(AgentProgram::Codex);
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    fs::write(gui.state.0.join("notes.txt"), "").unwrap();
+    let plain = Modifiers::none();
+    let command = Modifiers {
+        platform: true,
+        ..plain
+    };
+    let mut observed_menus = Vec::new();
+    let mut expected_menus = Vec::new();
+    for (mode, shortcut, expected_input) in [
+        (Mode::empty(), Some("cmd-c"), None),
+        (
+            mouse_capture() | Mode::DISAMBIGUATE_ESC_CODES,
+            Some("cmd-c"),
+            Some(input(&info.id, b"\x1b[99;9u")),
+        ),
+        (
+            Mode::empty(),
+            Some("cmd-a"),
+            Some(ClientMessage::Select {
+                session: info.id.clone(),
+                action: SelectAction::All,
+            }),
+        ),
+        (Mode::empty(), None, None),
+    ] {
+        gui.frame_with_text(
+            &info.id,
+            grid,
+            mode,
+            false,
+            Some(gui.state.0.clone()),
+            &[("notes.txt", &[])],
+        );
+        let hit = gui.cell(2, 0, grid);
+        for before_release in [false, true] {
+            gui.window
+                .simulate_mouse_down(hit, MouseButton::Left, plain);
+            gui.requests();
+            gui.window.update(|window, cx| {
+                let release = |window: &mut gpui::Window, cx: &mut App| {
+                    window.dispatch_event(
+                        MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: hit,
+                            modifiers: plain,
+                            click_count: 1,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                };
+                if !before_release {
+                    release(window, cx);
+                }
+                if let Some(shortcut) = shortcut {
+                    window.dispatch_keystroke(Keystroke::parse(shortcut).unwrap(), cx);
+                } else {
+                    for modifiers in [command, plain] {
+                        window.dispatch_event(
+                            ModifiersChangedEvent {
+                                modifiers,
+                                capslock: gpui::Capslock { on: false },
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                    }
+                }
+                if before_release {
+                    release(window, cx);
+                }
+            });
+            gui.refresh();
+            let requests = gui.terminal_requests();
+            if let Some(expected) = &expected_input {
+                assert!(requests.contains(expected), "{shortcut:?}: {requests:?}");
+            }
+            let menu_open = gui.window.debug_bounds("context-menu").is_some();
+            observed_menus.push((mode, shortcut, before_release, menu_open));
+            expected_menus.push((mode, shortcut, before_release, shortcut.is_none()));
+            if menu_open {
+                gui.window.simulate_keystrokes("escape");
+                gui.refresh();
+            }
+        }
+    }
+    assert_eq!(observed_menus, expected_menus);
+}
+
+#[gpui::test]
+fn terminal_link_menu_copies_absolute_paths_below_the_clicked_row(cx: &mut TestAppContext) {
+    let info = session("link-menu");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let path = gui.state.0.join("notes.txt");
+    fs::write(&path, "").unwrap();
+    let mut frame = Gui::terminal_frame(
+        &info.id,
+        grid,
+        Mode::empty(),
+        true,
+        Some(gui.state.0.clone()),
+        &[("notes.txt", &[]), ("no-link-here", &[]), ("working", &[])],
+    );
+    gui.feed(HostMessage::Frame(frame.clone()));
+    let hit = gui.cell(2, 0, grid);
+    gui.window
+        .simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
+    frame.full = false;
+    let mut status = frame.clone();
+    status.lines.drain(..2);
+    status.lines[0].cells[0].ch = 'W';
+    gui.feed(HostMessage::Frame(status));
+    gui.window
+        .simulate_mouse_up(hit, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    let menu = gui.bounds("context-menu");
+    assert!((menu.left() - hit.x).abs() <= px(1.));
+    assert!(menu.top() >= hit.y + px(f32::from(grid.cell_height) * 0.7));
+    gui.click("context-menu-Copy Path");
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
+        Some(path.to_str().unwrap().to_owned())
+    );
+    let other = gui.cell(2, 1, grid);
+    gui.window.simulate_click(other, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+
+    gui.requests();
+    gui.window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: hit,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: true,
+    });
+    gui.window
+        .simulate_mouse_up(hit, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.window
+        .simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
+    frame.lines.truncate(1);
+    frame.lines[0].cells[0].ch = 'v';
+    gui.feed(HostMessage::Frame(frame));
+    gui.window
+        .simulate_mouse_up(hit, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        mouse_capture(),
+        false,
+        Some(gui.state.0.clone()),
+        &[("notes.txt", &[])],
+    );
+    gui.window.simulate_click(hit, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert_eq!(
+        gui.terminal_requests()
+            .into_iter()
+            .filter(|request| matches!(request, ClientMessage::Input { .. }))
+            .count(),
+        2
+    );
+}
+
+#[gpui::test]
+fn terminal_path_menu_fits_above_a_row_near_the_window_bottom(cx: &mut TestAppContext) {
+    let info = session("link-menu-near-bottom");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let path = gui.state.0.join("notes.txt");
+    fs::write(&path, "").unwrap();
+    let row = grid.rows - 2;
+    let mut frame = Gui::terminal_frame(
+        &info.id,
+        grid,
+        Mode::empty(),
+        false,
+        Some(gui.state.0.clone()),
+        &[("notes.txt", &[])],
+    );
+    frame.lines[0].row = row;
+    gui.feed(HostMessage::Frame(frame));
+    let hit = gui.cell(2, row, grid);
+    let row_top = hit.y - px(f32::from(grid.cell_height) / 4.);
+    gui.window.simulate_click(hit, Modifiers::none());
+    gui.refresh();
+
+    let viewport = gui.window.update(|window, _| window.viewport_size());
+    let window = Bounds::new(Point::default(), viewport);
+    let menu = gui.bounds("context-menu");
+    assert_eq!(window.intersect(&menu), menu);
+    for selector in [
+        "context-menu-Copy Path",
+        "context-menu-Open",
+        "context-menu-Show in Finder",
+    ] {
+        let item = gui.bounds(selector);
+        assert_eq!(menu.intersect(&item), item, "{selector} is clipped");
+    }
+    assert!(menu.bottom() <= row_top, "menu {menu:?}, row top {row_top}");
+}
+
+#[gpui::test]
+fn terminal_path_menu_stays_below_the_row_when_it_opens_to_the_left(cx: &mut TestAppContext) {
+    let info = session("link-menu-near-right");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    fs::write(gui.state.0.join("notes.txt"), "").unwrap();
+    let col = grid.cols - 10;
+    let line = format!("{:width$}notes.txt", "", width = usize::from(col));
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        Mode::empty(),
+        false,
+        Some(gui.state.0.clone()),
+        &[(&line, &[])],
+    );
+    let hit = gui.cell(col + 2, 0, grid);
+    gui.window.simulate_click(hit, Modifiers::none());
+    gui.refresh();
+
+    let row_bottom = hit.y + px(f32::from(grid.cell_height) * 0.75);
+    let menu = gui.bounds("context-menu");
+    assert!((menu.right() - hit.x).abs() <= px(1.));
+    assert!(
+        (menu.top() - row_bottom).abs() <= px(1.),
+        "menu {menu:?}, row bottom {row_bottom}"
+    );
+}
+
+#[gpui::test]
+fn a_second_terminal_link_press_closes_the_menu_and_selects_the_word(cx: &mut TestAppContext) {
+    let info = session("link-double-click");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("https://example.com", &[])],
+    );
+    let position = gui.cell(2, 0, grid);
+    gui.window.simulate_click(position, Modifiers::none());
+    gui.refresh();
+    gui.bounds("context-menu-Open Link");
+    gui.window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    gui.window
+        .simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert!(cx.opened_url().is_none());
+    assert!(gui.terminal_requests().iter().any(|request| matches!(
+        request,
+        ClientMessage::Select {
+            action: SelectAction::Start {
+                kind: SelectionKind::Word,
+                ..
+            },
+            ..
+        },
+    )));
+}
+
+#[gpui::test]
+fn a_hovered_terminal_path_paints_the_two_joined_pieces() {
+    let state = StateDir::new();
+    fs::write(state.0.join("directory-notes.txt"), "").unwrap();
+    let painted = Rc::new(RefCell::new(Vec::new()));
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), {
+        let painted = painted.clone();
+        move || Some(Box::new(UnderlineCapture(painted.clone())))
+    });
+    cx.update(|cx| {
+        cx.set_global(SettingsGlobal::new(Settings::defaults(&state.0), None));
+        cx.set_global(appearance::GlobalAppearance(Appearance::Dark));
+        cx.set_global(HomeDirectory(state.0.clone()));
+    });
+    let shared = Rc::new(HostChannel::new(Box::new(|_| true)));
+    shared.record_session_list();
+    let session = SessionId("painted-terminal-link".into());
+    let handle = cx
+        .open_window(size(px(360.), px(200.)), |window, cx| {
+            cx.new(|cx| {
+                TerminalPane::new(shared, Some(session.clone()), 15., None, px(0.), window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (grid, scale) = cx.update(|cx| {
+        handle
+            .update(cx, |pane, window, _| {
+                (pane.grid_size().unwrap(), window.scale_factor())
+            })
+            .unwrap()
+    });
+    let start = grid.cols - 10;
+    let head = format!("{}directory-", " ".repeat(usize::from(start)));
+    let mut frame = Gui::terminal_frame(
+        &session,
+        grid,
+        Mode::empty(),
+        false,
+        Some(state.0.clone()),
+        &[
+            (&head, &[]),
+            ("  notes.txt.", &[]),
+            ("small", &[]),
+            ("working", &[]),
+        ],
+    );
+    cx.update(|cx| {
+        handle
+            .update(cx, |pane, _, cx| {
+                pane.apply_frame(frame.clone(), cx).unwrap()
+            })
+            .unwrap()
+    });
+    cx.run_until_parked();
+    let x = |col: u16| px(6. + f32::from(col * grid.cell_width));
+    let y = |row: u16| px(4. + f32::from(row * grid.cell_height));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: point(x(3) + px(1.), y(1) + px(1.)),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap();
+    frame.full = false;
+    frame.lines.drain(..3);
+    frame.lines[0].cells[0].ch = 'W';
+    cx.update(|cx| {
+        handle
+            .update(cx, |pane, _, cx| pane.apply_frame(frame, cx).unwrap())
+            .unwrap()
+    });
+    cx.run_until_parked();
+    cx.capture_screenshot(handle.into()).unwrap();
+    let mut spans = painted.take();
+    spans.sort_by_key(|bounds| bounds.top());
+    let [first, second] = spans.as_slice() else {
+        panic!("expected underlines on both rows, got {spans:?}");
+    };
+    assert_eq!(
+        (first.left(), first.right()),
+        (x(start).scale(scale), x(grid.cols).scale(scale))
+    );
+    assert_eq!(
+        (second.left(), second.right()),
+        (x(2).scale(scale), x(11).scale(scale))
+    );
+}
+
+struct UnderlineCapture(Rc<RefCell<Vec<Bounds<gpui::ScaledPixels>>>>);
+
+impl PlatformHeadlessRenderer for UnderlineCapture {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> gpui::Result<image::RgbaImage> {
+        self.render_scene(scene, size)?;
+        Ok(image::RgbaImage::default())
+    }
+
+    fn render_scene(&mut self, scene: &Scene, _: Size<DevicePixels>) -> gpui::Result<()> {
+        *self.0.borrow_mut() = scene.underlines.iter().map(|line| line.bounds).collect();
+        Ok(())
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        Arc::new(NoSprites)
+    }
+}
+
+#[gpui::test]
+fn a_fragmented_update_keeps_links_in_unchanged_and_updated_rows(cx: &mut TestAppContext) {
+    let info = session("fragmented");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = GridSize {
+        cols: 4500,
+        ..gui.attachment(&info.id)
+    };
+    let link = |uri: &str| Hyperlink {
+        start_col: 0,
+        end_col: 1,
+        uri: uri.into(),
+    };
+    let before = link("https://example.test/before");
+    let after = link("https://example.test/after");
+    gui.frame_with_text(
+        &info.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("a", std::slice::from_ref(&before))],
+    );
+
+    let prefix = "https://example.test/";
+    let uri = format!("{prefix}{}", "a".repeat(MAX_LINK_BYTES - prefix.len()));
+    let links: Vec<_> = (0..grid.cols)
+        .map(|col| Hyperlink {
+            start_col: col,
+            end_col: col + 1,
+            uri: uri.clone(),
+        })
+        .collect();
+    let text = "x".repeat(usize::from(grid.cols));
+    let mut frame = Gui::terminal_frame(
+        &info.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[(&text, &links), ("b", std::slice::from_ref(&after))],
+    );
+    frame.full = false;
+    for line in &mut frame.lines {
+        line.row += 1;
+    }
+    let mut wire = Vec::new();
+    write_frame(&mut wire, frame).unwrap();
+    gui.feed(read_host_message(&mut wire.as_slice()).unwrap());
+
+    let command = Modifiers {
+        platform: true,
+        ..Modifiers::none()
+    };
+    for (row, expected) in [(0, before), (2, after)] {
+        let position = gui.cell(0, row, grid);
+        gui.window.simulate_click(position, command);
+        gui.refresh();
+        assert_eq!(cx.opened_url().as_deref(), Some(expected.uri.as_str()));
+    }
+}
+
+#[gpui::test]
+fn a_large_bracketed_paste_reaches_the_host_as_one_input(cx: &mut TestAppContext) {
+    let info = session("large-paste");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(&info.id, grid, Mode::BRACKETED_PASTE, false);
+    let len = 4 * 1024 * 1024 + 1;
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("x".repeat(len))));
+    gui.window.dispatch_action(Paste);
+    gui.refresh();
+    let inputs: Vec<_> = gui
+        .terminal_requests()
+        .into_iter()
+        .filter(|request| matches!(request, ClientMessage::Input { .. }))
+        .collect();
+    assert_eq!(inputs.len(), 1);
+    let ClientMessage::Input { session, bytes } = &inputs[0] else {
+        unreachable!();
+    };
+    assert_eq!(*session, info.id);
+    let text = bytes
+        .strip_prefix(b"\x1b[200~")
+        .unwrap()
+        .strip_suffix(b"\x1b[201~")
+        .unwrap();
+    assert_eq!(text.len(), len);
+    assert!(text.iter().all(|&byte| byte == b'x'));
+}
+
+#[gpui::test]
+fn secondary_click_preserves_selection_under_mouse_capture(cx: &mut TestAppContext) {
+    let info = session("mouse");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(
+        &info.id,
+        grid,
+        mouse_capture() | Mode::DISAMBIGUATE_ESC_CODES,
+        true,
+    );
+    let position = gui.cell(1, 1, grid);
+    gui.secondary_click(position);
+    gui.bounds("context-menu");
+    assert_eq!(gui.terminal_requests(), []);
+    gui.click("context-menu-Copy");
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert_eq!(gui.terminal_requests(), [copy_selection(&info.id)]);
+}
+
+#[gpui::test]
+fn control_click_preserves_selection_without_starting_a_drag(cx: &mut TestAppContext) {
+    let info = session("mouse");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let control = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+    for (mode, expected_motion) in [
+        (mouse_capture(), vec![]),
+        (
+            mouse_capture() | Mode::MOUSE_MOTION,
+            vec![input(&info.id, b"\x1b[<35;1;1M")],
+        ),
+    ] {
+        gui.frame(&info.id, grid, mode | Mode::DISAMBIGUATE_ESC_CODES, true);
+        let position = gui.cell(4, 2, grid);
+        gui.window
+            .simulate_mouse_down(position, MouseButton::Left, control);
+        gui.refresh();
+        gui.bounds("context-menu");
+        assert_eq!(gui.terminal_requests(), []);
+        gui.window
+            .simulate_mouse_up(position, MouseButton::Right, control);
+        gui.refresh();
+        gui.bounds("context-menu");
+        assert_eq!(gui.terminal_requests(), []);
+
+        gui.window.simulate_keystrokes("escape");
+        gui.refresh();
+        assert!(gui.window.debug_bounds("context-menu").is_none());
+        let elsewhere = gui.cell(0, 0, grid);
+        gui.window
+            .simulate_mouse_move(elsewhere, Some(MouseButton::Left), Modifiers::none());
+        assert_eq!(gui.terminal_requests(), []);
+        gui.window
+            .simulate_mouse_move(elsewhere, None, Modifiers::none());
+        assert_eq!(gui.terminal_requests(), expected_motion);
+        gui.window.simulate_keystrokes("cmd-c");
+        assert_eq!(gui.terminal_requests(), [copy_selection(&info.id)]);
+    }
+}
+
+#[gpui::test]
+fn reported_left_drag_ends_on_left_release_or_control_right_release(cx: &mut TestAppContext) {
+    let info = session("mouse");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let start = gui.cell(0, 0, grid);
+    let end = gui.cell(2, 1, grid);
+    let next = gui.cell(3, 2, grid);
+    let modifiers = Modifiers::none();
+    let control = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+    for (button, release_modifiers, release_report) in [
+        (MouseButton::Left, modifiers, b"\x1b[<0;3;2m".as_slice()),
+        (MouseButton::Right, control, b"\x1b[<16;3;2m".as_slice()),
+    ] {
+        gui.frame(&info.id, grid, mouse_capture(), false);
+        gui.window
+            .simulate_mouse_down(start, MouseButton::Left, modifiers);
+        assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1b[<0;1;1M")]);
+        gui.window
+            .simulate_mouse_move(end, Some(MouseButton::Left), modifiers);
+        assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1b[<32;3;2M")]);
+        gui.window.simulate_mouse_up(end, button, release_modifiers);
+        assert_eq!(gui.terminal_requests(), [input(&info.id, release_report)]);
+        gui.window
+            .simulate_mouse_move(next, Some(MouseButton::Left), modifiers);
+        assert_eq!(gui.terminal_requests(), []);
+        gui.window.simulate_mouse_move(next, None, modifiers);
+        assert_eq!(gui.terminal_requests(), []);
+    }
+}
+
+#[gpui::test]
+fn shift_selection_drag_ends_on_left_release_or_control_right_release(cx: &mut TestAppContext) {
+    let info = session("mouse");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let start = gui.cell(0, 0, grid);
+    let end = gui.cell(2, 1, grid);
+    let next = gui.cell(3, 2, grid);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+    let control = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+    for (button, release_modifiers) in [(MouseButton::Left, shift), (MouseButton::Right, control)] {
+        gui.frame(&info.id, grid, mouse_capture(), false);
+        gui.window.simulate_modifiers_change(shift);
+        gui.window
+            .simulate_mouse_down(start, MouseButton::Left, shift);
+        assert_eq!(
+            gui.terminal_requests(),
+            [select(
+                &info.id,
+                SelectAction::Start {
+                    kind: SelectionKind::Simple,
+                    at: ViewPoint {
+                        row: 0,
+                        col: 0,
+                        side: CellSide::Left,
+                    },
+                },
+            )]
+        );
+        gui.window
+            .simulate_mouse_move(end, Some(MouseButton::Left), shift);
+        assert_eq!(
+            gui.terminal_requests(),
+            [select(
+                &info.id,
+                SelectAction::Extend {
+                    to: ViewPoint {
+                        row: 1,
+                        col: 2,
+                        side: CellSide::Left,
+                    },
+                },
+            )]
+        );
+        gui.window.simulate_mouse_up(end, button, release_modifiers);
+        assert_eq!(gui.terminal_requests(), []);
+        gui.window
+            .simulate_mouse_move(next, Some(MouseButton::Left), Modifiers::none());
+        assert_eq!(gui.terminal_requests(), []);
+        gui.window
+            .simulate_mouse_move(next, None, Modifiers::none());
+        assert_eq!(gui.terminal_requests(), []);
+    }
+}
+
+#[gpui::test]
+fn edit_menu_actions_match_the_workspace_key_bindings(cx: &mut TestAppContext) {
+    let mut gui = Gui::with_tabs(cx, &[session("edit")]);
+    let edit = crate::menus::application_menus(&[], Path::new(START))
+        .into_iter()
+        .find(|menu| menu.name.as_ref() == "Edit")
+        .expect("Edit menu");
+    gui.window.update(|_, cx| {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let context = [KeyContext::parse("Workspace").unwrap()];
+        for (label, shortcut, os) in [
+            ("Copy", "cmd-c", OsAction::Copy),
+            ("Paste", "cmd-v", OsAction::Paste),
+            ("Select All", "cmd-a", OsAction::SelectAll),
+        ] {
+            let action = edit
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::Action {
+                        name,
+                        action,
+                        os_action: Some(os_action),
+                        disabled: false,
+                        ..
+                    } if name.as_ref() == label && *os_action == os => Some(action.as_ref()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing enabled Edit menu item for {label}"));
+            let (bindings, pending) =
+                keymap.bindings_for_input(&[Keystroke::parse(shortcut).unwrap()], &context);
+            assert!(!pending, "{shortcut}");
+            let [binding] = bindings.as_slice() else {
+                panic!("expected one Workspace binding for {shortcut}");
+            };
+            assert!(binding.action().partial_eq(action), "{label}: {shortcut}");
+        }
+    });
+}
+
+#[gpui::test]
+fn copy_action_and_menu_follow_selection_and_kitty_mode(cx: &mut TestAppContext) {
+    let info = session("copy");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let position = gui.cell(1, 1, grid);
+    let kitty = mouse_capture() | Mode::DISAMBIGUATE_ESC_CODES;
+
+    gui.frame(&info.id, grid, kitty | Mode::REPORT_EVENT_TYPES, true);
+    gui.window.dispatch_action(Copy);
+    assert_eq!(gui.terminal_requests(), [copy_selection(&info.id)]);
+
+    for (mode, expected) in [
+        (kitty, vec![input(&info.id, b"\x1b[99;9u")]),
+        (
+            kitty | Mode::REPORT_EVENT_TYPES,
+            vec![
+                input(&info.id, b"\x1b[99;9u"),
+                input(&info.id, b"\x1b[99;9:3u"),
+            ],
+        ),
+    ] {
+        gui.frame(&info.id, grid, mode, false);
+        gui.window.simulate_keystrokes("cmd-c");
+        assert_eq!(gui.terminal_requests(), expected);
+        gui.secondary_click(position);
+        gui.click("context-menu-Copy");
+        assert!(gui.window.debug_bounds("context-menu").is_none());
+        assert_eq!(gui.terminal_requests(), expected);
+    }
+
+    gui.frame(&info.id, grid, mouse_capture(), false);
+    gui.secondary_click(position);
+    gui.click("context-menu-Copy");
+    gui.bounds("context-menu");
+    assert_eq!(gui.terminal_requests(), []);
+}
+
+#[gpui::test]
+fn wheel_routes_to_cursor_keys_mouse_reports_or_scrollback(cx: &mut TestAppContext) {
+    let info = session("wheel");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let position = gui.cell(1, 1, grid);
+    let alternate = Mode::ALT_SCREEN | Mode::ALTERNATE_SCROLL | Mode::APP_CURSOR;
+    for (mode, expected) in [
+        (alternate, vec![input(&info.id, b"\x1bOA\x1bOA")]),
+        (
+            alternate | mouse_capture(),
+            vec![
+                input(&info.id, b"\x1b[<64;2;2M"),
+                input(&info.id, b"\x1b[<64;2;2M"),
+            ],
+        ),
+        (
+            Mode::empty(),
+            vec![ClientMessage::Scroll {
+                session: info.id.clone(),
+                scroll: ScrollRequest::Lines(2),
+            }],
+        ),
+    ] {
+        gui.frame(&info.id, grid, mode, false);
+        gui.window.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., 2.)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        });
+        assert_eq!(gui.terminal_requests(), expected);
+    }
+}
+
+#[gpui::test]
+fn focused_terminal_routes_text_and_special_keys_in_legacy_and_kitty_modes(
+    cx: &mut TestAppContext,
+) {
+    let info = session("keyboard");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    for (mode, expected) in [
+        (Mode::empty(), [b"a".as_slice(), b"\x1b[A", b"\x7f", b"\r"]),
+        (
+            Mode::DISAMBIGUATE_ESC_CODES | Mode::REPORT_ALL_KEYS_AS_ESC | Mode::REPORT_EVENT_TYPES,
+            [b"\x1b[97u".as_slice(), b"\x1b[A", b"\x1b[127u", b"\x1b[13u"],
+        ),
+    ] {
+        gui.frame(&info.id, grid, mode, false);
+        gui.window.simulate_input("a");
+        gui.window.simulate_keystrokes("up backspace enter");
+        let messages: Vec<_> = gui
+            .requests()
+            .into_iter()
+            .filter(|message| matches!(message, ClientMessage::Input { .. }))
+            .collect();
+        assert_eq!(messages, expected.map(|bytes| input(&info.id, bytes)));
+    }
+    gui.window.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1b[13;1:3u")]);
+}
+
+#[gpui::test]
+fn status_line_controls_toggle_sidebar_and_floating_pane(cx: &mut TestAppContext) {
+    let mut gui = Gui::with_tabs(cx, &[session("main")]);
+    gui.bounds("sidebar-sessions");
+    gui.click("status-sidebar");
+    assert!(gui.window.debug_bounds("sidebar-sessions").is_none());
+    gui.click("status-sidebar");
+    gui.bounds("sidebar-sessions");
+
+    assert!(gui.window.debug_bounds("floating-pane").is_none());
+    gui.requests();
+    gui.click("status-floating");
+    gui.bounds("floating-pane");
+    let requests = gui.requests();
+    let creates: Vec<_> = requests
+        .iter()
+        .filter_map(|request| match request {
+            ClientMessage::Create { session, cwd, .. } => Some((session, cwd)),
+            _ => None,
+        })
+        .collect();
+    let [(floating, cwd)] = creates.as_slice() else {
+        panic!("expected one floating shell request, got {requests:?}");
+    };
+    assert_eq!(cwd.as_path(), Path::new(START));
+    gui.feed(HostMessage::Created {
+        session: (*floating).clone(),
+        result: Ok(()),
+    });
+    gui.attachment(floating);
+    assert!(
+        gui.bounds("status-floating")
+            .contains(&gui.bounds("label-1").center())
+    );
+
+    gui.window.simulate_keystrokes("cmd-t");
+    gui.refresh();
+    let requests = gui.requests();
+    let creates: Vec<_> = requests
+        .iter()
+        .filter_map(|request| match request {
+            ClientMessage::Create { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect();
+    let [floating] = creates.as_slice() else {
+        panic!("expected one new floating tab, got {requests:?}");
+    };
+    gui.feed(HostMessage::Created {
+        session: (*floating).clone(),
+        result: Ok(()),
+    });
+    gui.attachment(floating);
+    gui.bounds("tab-2");
+    gui.bounds("tab-3");
+    assert!(
+        gui.bounds("status-floating")
+            .contains(&gui.bounds("label-2").center())
+    );
+    assert!(gui.window.debug_bounds("label-1").is_none());
+
+    gui.click("status-floating");
+    assert!(gui.window.debug_bounds("floating-pane").is_none());
+    assert!(
+        gui.bounds("status-floating")
+            .contains(&gui.bounds("label-2").center())
+    );
+    assert!(gui.requests().iter().any(|request| matches!(request,
+        ClientMessage::Detach { session } if session == *floating
+    )));
+    gui.click("status-floating");
+    gui.bounds("floating-pane");
+    let requests = gui.requests();
+    assert!(requests.iter().any(|request| matches!(request,
+        ClientMessage::Attach { session, .. } if session == *floating
+    )));
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, ClientMessage::Create { .. }))
+    );
+}
+
+#[gpui::test]
+fn floating_tab_bar_controls_share_the_top_row(cx: &mut TestAppContext) {
+    let mut gui = Gui::with_tabs(cx, &[session("main")]);
+    gui.click("status-floating");
+    let frame = gui.bounds("floating-pane");
+    let bar = gui.bounds("tab-bar-2");
+    let tab = gui.bounds("tab-2");
+    let new_tab = gui.bounds("new-tab-2");
+    let zoom = gui.bounds("floating-zoom");
+    let hide = gui.bounds("floating-hide");
+    assert_eq!(
+        tab.top(),
+        frame.top() + crate::geometry::FLOATING_RESIZE_EDGE
+    );
+    assert_eq!(bar.top(), frame.top() + crate::geometry::PANE_BORDER);
+    assert_eq!(bar.bottom(), gui.bounds("pane-body-2").top());
+    for item in [tab, new_tab, zoom, hide] {
+        assert!(bar.contains(&item.origin));
+        assert!(item.bottom() <= bar.bottom() && item.right() <= bar.right());
+        assert!((item.center().y - tab.center().y).abs() <= px(1.));
+    }
+    assert!(tab.right() <= new_tab.left());
+    assert!(new_tab.right() + px(32.) <= zoom.left());
+    assert!(zoom.right() <= hide.left());
+    gui.click("new-tab-2");
+    assert!(bar.contains(&gui.bounds("tab-3").center()));
+
+    let pane = gui.bounds("pane-body-1");
+    gui.click("floating-zoom");
+    let maximized = gui.bounds("floating-pane");
+    assert_eq!(maximized.left(), pane.left() - crate::geometry::PANE_BORDER);
+    assert_eq!(
+        maximized.right(),
+        pane.right() + crate::geometry::PANE_BORDER
+    );
+    assert_eq!(
+        maximized.bottom(),
+        pane.bottom() + crate::geometry::PANE_BORDER
+    );
+    assert!(maximized.top() < pane.top());
+
+    let from = gui.bounds("floating-move-area").center();
+    gui.drag(from, from + point(px(40.), px(30.)));
+    assert_eq!(gui.bounds("floating-pane"), maximized);
+    gui.click("floating-zoom");
+    assert_eq!(gui.bounds("floating-pane"), frame);
+
+    gui.click("floating-hide");
+    assert!(gui.window.debug_bounds("floating-pane").is_none());
+}
+
+#[gpui::test]
+fn tab_overflow_shows_the_hidden_edges_and_accepts_both_wheel_axes(cx: &mut TestAppContext) {
+    let sessions = ["one", "two", "three", "four", "five", "six"].map(session);
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    gui.window.simulate_resize(size(px(1440.), px(720.)));
+    gui.refresh();
+    for selector in [
+        "tab-list-1",
+        "tab-fade-left-1",
+        "tab-fade-right-1",
+        "tab-position-1",
+    ] {
+        assert!(gui.window.debug_bounds(selector).is_none(), "{selector}");
+    }
+
+    gui.window.simulate_resize(size(px(640.), px(720.)));
+    gui.refresh();
+    let strip = gui.bounds("tab-strip-1");
+    let button = gui.bounds("tab-list-1");
+    let plus = gui.bounds("new-tab-1");
+    assert!(strip.right() <= button.left() && button.right() <= plus.left());
+    assert!(button.size.width >= px(26.) && button.size.height >= px(26.));
+    assert_eq!(gui.bounds("tab-fade-right-1").right(), strip.right());
+    assert!(gui.window.debug_bounds("tab-fade-left-1").is_none());
+    assert!(gui.window.debug_bounds("tab-position-1").is_none());
+
+    let first = gui.bounds("tab-1");
+    gui.wheel_over("tab-strip-1", ScrollDelta::Lines(point(0., -4.)));
+    assert!(gui.bounds("tab-1").left() < first.left());
+    assert_eq!(gui.bounds("tab-fade-left-1").left(), strip.left());
+    gui.bounds("tab-fade-right-1");
+
+    gui.wheel_over(
+        "tab-strip-1",
+        ScrollDelta::Pixels(point(px(-2000.), px(0.))),
+    );
+    gui.assert_tab_revealed("tab-strip-1", "tab-6");
+    gui.bounds("tab-fade-left-1");
+    assert!(gui.window.debug_bounds("tab-fade-right-1").is_none());
+    assert_eq!(gui.terminal_requests(), []);
+
+    gui.window.simulate_resize(size(px(1440.), px(720.)));
+    gui.refresh();
+    for selector in [
+        "tab-list-1",
+        "tab-fade-left-1",
+        "tab-fade-right-1",
+        "tab-position-1",
+    ] {
+        assert!(gui.window.debug_bounds(selector).is_none(), "{selector}");
+    }
+    gui.assert_tab_revealed("tab-strip-1", "tab-1");
+    gui.assert_tab_revealed("tab-strip-1", "tab-6");
+}
+
+#[gpui::test]
+fn tab_list_attention_follows_a_hidden_tab_and_menu_selection_reveals_it(cx: &mut TestAppContext) {
+    let mut sessions = ["one", "two", "three", "four", "five", "six"].map(session);
+    sessions[4].cwd = Some("/gui/repo1".into());
+    sessions[4].process = Some("claude".into());
+    sessions[5].cwd = Some("/gui/repo1".into());
+    sessions[5].process = Some("codex".into());
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    gui.window.simulate_resize(size(px(640.), px(720.)));
+    gui.refresh();
+    let last = &mut sessions[5];
+    let strip = gui.bounds("tab-strip-1");
+    assert!(strip.right() <= gui.bounds("tab-6").left());
+    assert!(gui.window.debug_bounds("tab-list-attention-1").is_none());
+
+    for state in [
+        ProgramState::Blocked,
+        ProgramState::Done,
+        ProgramState::Error,
+        ProgramState::Attention,
+    ] {
+        last.status = Some(ProgramStatus {
+            state,
+            kind: None,
+            app: Some("codex".into()),
+            title: None,
+            message: None,
+            progress: None,
+            seen: false,
+        });
+        gui.feed(HostMessage::SessionChanged(Box::new(last.clone())));
+        let dot = gui.bounds("tab-list-attention-1");
+        assert!(gui.bounds("tab-list-1").contains(&dot.center()));
+        gui.wheel_over("tab-strip-1", ScrollDelta::Lines(point(0., -200.)));
+        gui.assert_tab_revealed("tab-strip-1", "tab-6");
+        assert!(gui.window.debug_bounds("tab-list-attention-1").is_none());
+        gui.wheel_over("tab-strip-1", ScrollDelta::Lines(point(0., 200.)));
+    }
+
+    gui.click("tab-list-1");
+    let menu = gui.bounds("context-menu");
+    let mut previous = menu.top();
+    for item in [
+        "tab-list-item-1",
+        "tab-list-item-2",
+        "tab-list-item-3",
+        "tab-list-item-4",
+        "tab-list-item-5",
+        "tab-list-item-6",
+    ] {
+        let bounds = gui.bounds(item);
+        assert!(menu.contains(&bounds.center()) && bounds.center().y > previous);
+        previous = bounds.center().y;
+    }
+    for (item, label) in [
+        ("tab-list-item-5", "label-claude"),
+        ("tab-list-item-6", "label-codex"),
+        ("tab-list-item-6", "label-repo1"),
+    ] {
+        assert!(gui.bounds(item).contains(&gui.bounds(label).center()));
+    }
+    gui.bounds("tab-list-active-1");
+    gui.bounds("tab-list-status-6");
+    assert!(gui.window.debug_bounds("tab-list-active-6").is_none());
+
+    gui.requests();
+    gui.click("tab-list-item-6");
+    gui.attachment(&last.id);
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    gui.assert_tab_revealed("tab-strip-1", "tab-6");
+    gui.assert_tab_revealed("tab-strip-1", "close-tab-6");
+    assert!(gui.window.debug_bounds("tab-list-attention-1").is_none());
+
+    gui.window.simulate_keystrokes("cmd-2");
+    gui.refresh();
+    gui.assert_tab_revealed("tab-strip-1", "tab-2");
+    gui.click("session-six");
+    gui.assert_tab_revealed("tab-strip-1", "tab-6");
+}
+
+#[gpui::test]
+fn narrow_split_keeps_tab_bar_controls_separate(cx: &mut TestAppContext) {
+    let sessions = ["one", "two", "three"].map(session);
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    gui.click("split-right-1");
+    gui.window.simulate_resize(size(px(480.), px(720.)));
+    gui.refresh();
+
+    gui.bounds("sidebar-sessions");
+    let left = gui.bounds("pane-body-1");
+    let right = gui.bounds("pane-body-2");
+    assert!(left.right() < right.left());
+    assert!((left.size.width - right.size.width).abs() <= px(DIVIDER_THICKNESS + 1.));
+
+    let controls = [
+        "tab-list-1",
+        "new-tab-1",
+        "split-right-1",
+        "split-down-1",
+        "zoom-1",
+    ]
+    .map(|selector| gui.bounds(selector));
+    for (index, control) in controls.iter().enumerate() {
+        assert!(control.size.width >= px(26.) && control.size.height >= px(26.));
+        for other in &controls[..index] {
+            assert!(!control.intersects(other), "{control:?} overlaps {other:?}");
+        }
+    }
+    assert!(controls.last().unwrap().right() > gui.bounds("tab-bar-1").right());
+    gui.click("tab-list-1");
+    gui.bounds("tab-list-item-3");
+}
+
+#[gpui::test]
+fn tab_list_shows_different_tab_names_for_the_same_long_program(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let mut sessions = ["one", "two"].map(session);
+    for session in &mut sessions {
+        session.process = Some("a-very-long-program-name-shared-by-both-tabs-in-this-pane".into());
+    }
+    workspace.add_tab(
+        Some(PaneId(1)),
+        sessions[1].id.clone(),
+        None,
+        TabState::Live,
+    );
+    workspace.rename_tab(TabId(1), "First task");
+    workspace.rename_tab(TabId(2), "Second task");
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &sessions[0].id)]);
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, false);
+    gui.feed(HostMessage::Sessions(sessions.to_vec()));
+    gui.window.simulate_resize(size(px(480.), px(720.)));
+    gui.refresh();
+    gui.click("tab-list-1");
+
+    gui.assert_tab_revealed("tab-list-item-1", "label-First task");
+    gui.assert_tab_revealed("tab-list-item-2", "label-Second task");
+}
+
+#[gpui::test]
+fn secondary_click_opens_the_menu_for_a_tab_scrolled_into_view(cx: &mut TestAppContext) {
+    let sessions = ["one", "two", "three", "four", "five", "six"].map(session);
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    gui.window.simulate_resize(size(px(640.), px(720.)));
+    gui.refresh();
+    assert!(gui.bounds("tab-strip-1").right() <= gui.bounds("tab-6").left());
+    gui.wheel_over("tab-strip-1", ScrollDelta::Lines(point(0., -200.)));
+    gui.assert_tab_revealed("tab-strip-1", "tab-6");
+
+    gui.requests();
+    let position = gui.bounds("tab-6").center();
+    gui.secondary_click(position);
+    gui.bounds("context-menu-Rename Tab…");
+    assert!(
+        !gui.requests()
+            .iter()
+            .any(|message| matches!(message, ClientMessage::Attach { .. }))
+    );
+    gui.click("context-menu-Rename Tab…");
+    gui.attachment(&sessions[5].id);
+    gui.window.simulate_input("renamed");
+    gui.window.simulate_keystrokes("enter");
+    gui.refresh();
+    assert!(
+        gui.bounds("tab-6")
+            .contains(&gui.bounds("label-renamed").center())
+    );
+}
+
+#[gpui::test]
+fn resizing_updates_attention_as_the_tab_enters_and_leaves_the_strip(cx: &mut TestAppContext) {
+    let mut sessions = ["one", "two", "three", "four", "five", "six"].map(session);
+    sessions[3].status = Some(ProgramStatus {
+        state: ProgramState::Attention,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    for (width, visible) in [(640., false), (1000., true), (640., false)] {
+        gui.window.simulate_resize(size(px(width), px(720.)));
+        gui.refresh();
+        let button = gui.bounds("tab-list-1");
+        if visible {
+            gui.assert_tab_revealed("tab-strip-1", "tab-4");
+            assert!(gui.window.debug_bounds("tab-list-attention-1").is_none());
+        } else {
+            assert!(gui.bounds("tab-strip-1").right() <= gui.bounds("tab-4").left());
+            assert!(button.contains(&gui.bounds("tab-list-attention-1").center()));
+        }
+    }
+}
+
+#[gpui::test]
+fn tab_list_scrolls_to_entries_below_a_short_window(cx: &mut TestAppContext) {
+    let sessions: [_; 18] = std::array::from_fn(|index| session(&format!("session-{index}")));
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    gui.window.simulate_resize(size(px(640.), px(240.)));
+    gui.refresh();
+
+    gui.click("tab-list-1");
+    let menu = gui.bounds("context-menu");
+    assert!(menu.size.height <= px(240.));
+    assert!(gui.bounds("tab-list-item-18").top() >= menu.bottom());
+    gui.wheel_over("context-menu", ScrollDelta::Lines(point(0., -200.)));
+    assert!(menu.contains(&gui.bounds("tab-list-item-18").center()));
+    gui.requests();
+    gui.click("tab-list-item-18");
+    gui.attachment(&sessions[17].id);
+    gui.assert_tab_revealed("tab-strip-1", "tab-18");
+}
+
+#[gpui::test]
+fn floating_active_tab_fits_with_the_sidebar_at_minimum_window_width(cx: &mut TestAppContext) {
+    let mut gui = Gui::with_tabs(cx, &[session("main")]);
+    gui.window.simulate_resize(size(px(480.), px(720.)));
+    gui.refresh();
+    gui.bounds("sidebar-sessions");
+    gui.click("status-floating");
+    assert_eq!(gui.bounds("floating-pane").size.width, px(240.));
+
+    gui.assert_tab_revealed("tab-strip-2", "tab-2");
+    gui.assert_tab_revealed("tab-strip-2", "close-tab-2");
+    assert!(gui.window.debug_bounds("tab-position-2").is_none());
+
+    let handle = gui.bounds("floating-move-area");
+    assert!(handle.size.width >= px(26.));
+    let frame = gui.bounds("floating-pane");
+    let delta = point(px(0.), px(-20.));
+    gui.drag(handle.center(), handle.center() + delta);
+    assert_eq!(gui.bounds("floating-pane"), frame + delta);
+
+    gui.click("new-tab-2");
+    gui.assert_tab_revealed("tab-strip-2", "tab-3");
+    gui.assert_tab_revealed("tab-strip-2", "close-tab-3");
+    gui.bounds("tab-list-2");
+    gui.bounds("tab-fade-left-2");
+    assert!(gui.window.debug_bounds("tab-position-2").is_none());
+    assert!(gui.bounds("floating-move-area").size.width >= px(26.));
+    for control in ["tab-list-2", "new-tab-2", "floating-zoom", "floating-hide"] {
+        let bounds = gui.bounds(control);
+        assert!(bounds.size.width >= px(26.) && bounds.size.height >= px(26.));
+    }
+    let hide = gui.bounds("floating-hide");
+    let position = point(hide.right() - px(2.), hide.top() + px(2.));
+    gui.window
+        .simulate_mouse_move(position, None, Modifiers::none());
+    gui.window.simulate_click(position, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("floating-pane").is_none());
+}
+
+#[gpui::test]
+fn overflowing_floating_tab_preserves_the_program_name_with_status(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let mut active = session("active");
+    active.process = Some("codex".into());
+    active.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let sessions = [session("main"), session("first"), active];
+    workspace.toggle_floating(
+        || START.into(),
+        WorkspaceSize {
+            width: 960.,
+            height: 650.,
+        },
+    );
+    let pane = workspace.floating().unwrap().pane().id();
+    workspace.add_tab(Some(pane), sessions[2].id.clone(), None, TabState::Live);
+    workspace.rename_tab(TabId(3), "a long tab name for the floating pane");
+    assign_saved_sessions(
+        &mut workspace,
+        &[(TabId(1), &sessions[0].id), (TabId(2), &sessions[1].id)],
+    );
+    state.store_layout(&workspace);
+    let mut gui = Gui::open(cx, state, false);
+    gui.feed(HostMessage::Sessions(sessions.to_vec()));
+    gui.window.simulate_resize(size(px(480.), px(720.)));
+    gui.refresh();
+    gui.bounds("sidebar-sessions");
+    assert_eq!(gui.bounds("floating-pane").size.width, px(240.));
+    gui.bounds("tab-list-2");
+    gui.assert_tab_revealed("tab-strip-2", "tab-3");
+    gui.assert_tab_revealed("tab-strip-2", "close-tab-3");
+    gui.assert_tab_revealed("tab-3", "label-codex");
+    let program = gui.bounds("label-codex");
+    assert!(gui.bounds("working-spinner-12").right() <= program.left());
+    assert!(program.right() <= gui.bounds("close-tab-3").left());
+    let shortened = [
+        "label-a…",
+        "label-a …",
+        "label-a l…",
+        "label-a lo…",
+        "label-a lon…",
+        "label-a long…",
+        "label-a long …",
+        "label-a long t…",
+        "label-a long ta…",
+        "label-a long tab…",
+        "label-a long tab …",
+        "label-a long tab n…",
+    ]
+    .into_iter()
+    .find(|selector| {
+        gui.window
+            .debug_bounds(selector)
+            .is_some_and(|bounds| bounds.right() <= program.left() && bounds.size.width > px(0.))
+    })
+    .expect("the active tab should paint a shortened name next to the program");
+    gui.assert_tab_revealed("tab-3", shortened);
+    assert!(
+        gui.window
+            .debug_bounds("label-a long tab name for the floating pane")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn floating_tab_bar_keeps_a_move_area_when_tabs_overflow(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let sessions = ["main", "first", "second", "third", "fourth"].map(session);
+    workspace.toggle_floating(
+        || START.into(),
+        WorkspaceSize {
+            width: 960.,
+            height: 650.,
+        },
+    );
+    let id = workspace.floating().unwrap().pane().id();
+    for info in &sessions[2..] {
+        workspace.add_tab(Some(id), info.id.clone(), None, TabState::Live);
+    }
+    assign_saved_sessions(
+        &mut workspace,
+        &[(TabId(1), &sessions[0].id), (TabId(2), &sessions[1].id)],
+    );
+    workspace.activate_tab(id, TabId(2));
+    state.store_layout(&workspace);
+    let mut gui = Gui::open(cx, state, false);
+    gui.feed(HostMessage::Sessions(sessions.to_vec()));
+
+    let frame = gui.bounds("floating-pane");
+    let handle = gui.bounds("floating-move-area");
+    assert!(handle.size.width >= px(32.));
+    assert!(gui.bounds("tab-5").right() > gui.bounds("new-tab-2").left());
+    assert!(gui.bounds("new-tab-2").right() <= handle.left());
+    assert!(handle.right() <= gui.bounds("floating-zoom").left());
+    let delta = point(px(-60.), px(-40.));
+    gui.drag(handle.center(), handle.center() + delta);
+    let moved = gui.bounds("floating-pane");
+    assert_eq!(moved, frame + delta);
+
+    let first = gui.bounds("tab-2").center();
+    let second = gui.bounds("tab-3").center();
+    assert!(first.x < second.x);
+    gui.drag(second, first);
+    assert_eq!(gui.bounds("floating-pane"), moved);
+    assert!(gui.bounds("tab-3").left() < gui.bounds("tab-2").left());
+
+    let second = gui.bounds("tab-3").center();
+    let handle = gui.bounds("floating-move-area").center();
+    gui.drag(second, handle);
+    assert_eq!(gui.bounds("floating-pane"), moved);
+    let appended = gui.bounds("tab-3").left();
+    for tab in ["tab-2", "tab-4", "tab-5"] {
+        assert!(gui.bounds(tab).left() < appended);
+    }
+
+    let edge = point(handle.x, moved.top() + px(2.));
+    gui.drag(edge, edge - point(px(0.), px(20.)));
+    let resized = gui.bounds("floating-pane");
+    assert_eq!(resized.top(), moved.top() - px(20.));
+    assert_eq!(resized.bottom(), moved.bottom());
+}
+
+#[gpui::test]
+fn dragging_tabs_between_the_floating_and_split_panes_preserves_the_sessions(
+    cx: &mut TestAppContext,
+) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let split = PaneId(1);
+    let [first_session, second_session, stay, floating_session] =
+        ["first", "second", "stay", "floating"].map(session);
+    for info in [&second_session, &stay] {
+        workspace.add_tab(Some(split), info.id.clone(), None, TabState::Live);
+    }
+    workspace.toggle_floating(
+        || START.into(),
+        WorkspaceSize {
+            width: 960.,
+            height: 650.,
+        },
+    );
+    let floating = workspace.focused().unwrap();
+    assign_saved_sessions(
+        &mut workspace,
+        &[
+            (TabId(1), &first_session.id),
+            (TabId(4), &floating_session.id),
+        ],
+    );
+    state.store_layout(&workspace);
+    let mut gui = Gui::open(cx, state, true);
+    gui.feed(HostMessage::Sessions(vec![
+        first_session.clone(),
+        second_session.clone(),
+        stay,
+        floating_session.clone(),
+    ]));
+    gui.requests();
+    let assert_session_moved = |gui: &Gui, expected: &SessionId| {
+        let requests = gui.requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                ClientMessage::Attach { session, .. } if session == expected
+            )),
+            "{expected}: {requests:?}"
+        );
+        assert!(!requests.iter().any(|request| matches!(
+            request,
+            ClientMessage::Create { .. } | ClientMessage::Close { .. } | ClientMessage::Kill { .. }
+        )));
+    };
+
+    let first = gui.bounds("tab-1").center();
+    let existing = gui.bounds("tab-4").center();
+    gui.drag(first, existing);
+    let first = gui.bounds("tab-1");
+    let existing = gui.bounds("tab-4");
+    assert_eq!(first.top(), existing.top());
+    assert!(first.left() < existing.left());
+    assert_session_moved(&gui, &first_session.id);
+
+    let second = gui.bounds("tab-2").center();
+    let frame = gui.bounds("floating-pane");
+    let edge = point(frame.right() - px(2.), frame.center().y);
+    assert!(gui.bounds("pane-body-1").contains(&edge));
+    gui.drag(second, edge);
+    let second = gui.bounds("tab-2");
+    assert_eq!(second.top(), existing.top());
+    assert!(second.left() > existing.left());
+    assert_session_moved(&gui, &second_session.id);
+    gui.advance_clock(SAVE_DELAY);
+    let saved = gui.state.load_layout();
+    assert_eq!(saved.focused(), Some(floating));
+    assert_eq!(saved.focused_tab().unwrap().session, second_session.id);
+
+    let split_body = gui.bounds("pane-body-1");
+    let target = point(
+        split_body.center().x,
+        split_body.top() + split_body.size.height / 3.,
+    );
+    assert!(!frame.contains(&target));
+    gui.drag(second.center(), target);
+    let second = gui.bounds("tab-2").center();
+    assert!(gui.bounds("tab-bar-1").contains(&second));
+    assert_session_moved(&gui, &second_session.id);
+
+    let append = gui.bounds("new-tab-2").center();
+    gui.drag(second, append);
+    let second = gui.bounds("tab-2");
+    assert_eq!(second.top(), existing.top());
+    assert!(second.left() > existing.left());
+    assert_session_moved(&gui, &second_session.id);
+    gui.drag(second.center(), target);
+    assert_session_moved(&gui, &second_session.id);
+
+    let first = gui.bounds("tab-1").center();
+    let edge = point(split_body.left() + px(4.), split_body.center().y);
+    gui.drag(first, edge);
+    assert!(
+        gui.bounds("tab-bar-3")
+            .contains(&gui.bounds("tab-1").center())
+    );
+    assert!(gui.bounds("pane-body-3").right() <= gui.bounds("pane-body-1").left());
+    assert_session_moved(&gui, &first_session.id);
+
+    let existing = gui.bounds("tab-4").center();
+    let moved = gui.bounds("tab-1").center();
+    gui.drag(existing, moved);
+    assert!(gui.window.debug_bounds("floating-pane").is_none());
+    let existing = gui.bounds("tab-4");
+    let moved = gui.bounds("tab-1");
+    assert_eq!(existing.top(), moved.top());
+    assert!(existing.left() < moved.left());
+    assert_session_moved(&gui, &floating_session.id);
+}
+
+#[gpui::test]
+fn status_line_displays_location_and_agent_updates_for_the_active_tab(cx: &mut TestAppContext) {
+    let mut first = session("first");
+    first.cwd = Some(Path::new(START).join("first"));
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone()]);
+    let status_line = gui.bounds("status-line");
+    assert!(status_line.contains(&gui.bounds("label-~/first").center()));
+    let labels = [
+        "label-repo-name",
+        "label-feature/status",
+        "label-linked",
+        "label-/gui/linked/subdir",
+        "label-Model One",
+        "label-high",
+        "label-25k (13%)",
+    ];
+    for label in labels {
+        assert!(gui.window.debug_bounds(label).is_none(), "{label}");
+    }
+    first.cwd = Some("/gui/linked/subdir".into());
+    first.git = Some(GitInfo {
+        root: "/gui/linked".into(),
+        repo: "repo-name".into(),
+        worktree: Some("linked".into()),
+        head: GitHead::Branch("feature/status".into()),
+    });
+    first.agent = Some(AgentStatus {
+        model: Some("Model One".into()),
+        effort: Some("high".into()),
+        context_tokens: Some(25_000),
+        context_window: Some(200_000),
+        last_response_unix_ms: None,
+    });
+    gui.feed(HostMessage::SessionChanged(Box::new(first)));
+    for label in labels {
+        assert!(status_line.contains(&gui.bounds(label).center()), "{label}");
+    }
+    assert!(gui.window.debug_bounds("label-~/first").is_none());
+    gui.click("tab-2");
+    assert!(status_line.contains(&gui.bounds("label-/gui/second").center()));
+    for label in labels {
+        assert!(
+            !gui.window
+                .debug_bounds(label)
+                .is_some_and(|bounds| status_line.contains(&bounds.center())),
+            "{label}"
+        );
+    }
+}
+
+#[gpui::test]
+fn status_line_shows_the_last_response_age_and_tooltip_when_recorded(cx: &mut TestAppContext) {
+    let now = SystemTime::now();
+    let response = (now + Duration::from_secs(600))
+        .duration_since(UNIX_EPOCH)
+        .unwrap();
+    let response_ms = i64::try_from(response.as_millis()).unwrap();
+    let tooltip = fief_model::labels::last_response_tooltip(response_ms, now).unwrap();
+    let tooltip_selector: &'static str = format!("tooltip-line-{tooltip}").leak();
+    let mut first = session("first");
+    first.agent = Some(AgentStatus {
+        model: Some("Model One".into()),
+        context_tokens: Some(25_000),
+        last_response_unix_ms: Some(response_ms),
+        ..AgentStatus::default()
+    });
+    let mut gui = Gui::with_tabs(cx, &[first.clone()]);
+    let context = gui.bounds("label-25k");
+    let elapsed = gui.bounds("label-just now");
+    assert!(context.right() <= elapsed.left());
+    assert!(gui.bounds("status-line").contains(&elapsed.center()));
+
+    let hover = gui.bounds("status-last-response").center();
+    gui.window
+        .simulate_mouse_move(hover, None, Modifiers::none());
+    gui.refresh();
+    gui.advance_clock(Duration::from_millis(500));
+    assert!(gui.window.debug_bounds(tooltip_selector).is_some());
+
+    let updated_ms = response_ms + 60_000;
+    let updated_tooltip = fief_model::labels::last_response_tooltip(updated_ms, now).unwrap();
+    let updated_selector: &'static str = format!("tooltip-line-{updated_tooltip}").leak();
+    first.agent.as_mut().unwrap().last_response_unix_ms = Some(updated_ms);
+    gui.feed(HostMessage::SessionChanged(Box::new(first.clone())));
+    assert!(gui.window.debug_bounds(tooltip_selector).is_none());
+    assert!(gui.window.debug_bounds(updated_selector).is_some());
+
+    gui.window.simulate_resize(size(px(225.), px(720.)));
+    gui.refresh();
+    assert!(gui.window.debug_bounds("label-25k").is_some());
+    assert!(gui.window.debug_bounds("status-last-response").is_none());
+
+    gui.window.simulate_resize(size(px(950.), px(720.)));
+    gui.refresh();
+    assert!(gui.window.debug_bounds("status-last-response").is_some());
+
+    first.agent.as_mut().unwrap().last_response_unix_ms = None;
+    gui.feed(HostMessage::SessionChanged(Box::new(first)));
+    assert!(gui.window.debug_bounds("label-25k").is_some());
+    assert!(gui.window.debug_bounds("status-last-response").is_none());
+    assert!(gui.window.debug_bounds(updated_selector).is_none());
+}
+
+#[gpui::test]
+fn status_line_refreshes_response_age_while_hidden_for_width(cx: &mut TestAppContext) {
+    let mut first = session("first");
+    first.cwd = None;
+    first.agent = Some(AgentStatus {
+        model: Some("Model One".into()),
+        context_tokens: Some(25_000),
+        ..AgentStatus::default()
+    });
+    let mut gui = Gui::with_tabs(cx, &[first.clone()]);
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+
+    first.agent.as_mut().unwrap().last_response_unix_ms = Some(1_735_689_600_000);
+    gui.feed(HostMessage::SessionChanged(Box::new(first.clone())));
+    assert!(gui.window.debug_bounds("status-last-response").is_some());
+
+    gui.window.simulate_resize(size(px(200.), px(720.)));
+    gui.refresh();
+    assert!(gui.window.debug_bounds("status-last-response").is_none());
+
+    let executor = gui.window.executor();
+    for _ in 0..2 {
+        let start = executor.now();
+        assert!(cx.dispatcher.advance_clock_to_next_timer());
+        assert_eq!(executor.now() - start, Duration::from_secs(60));
+        gui.refresh();
+        assert!(gui.window.debug_bounds("status-last-response").is_none());
+    }
+
+    gui.window.simulate_resize(size(px(950.), px(720.)));
+    gui.refresh();
+    let elapsed = gui.bounds("status-last-response");
+    assert!(gui.bounds("label-25k").right() <= elapsed.left());
+    assert!(gui.bounds("status-line").contains(&elapsed.center()));
+
+    first.agent.as_mut().unwrap().last_response_unix_ms = None;
+    gui.feed(HostMessage::SessionChanged(Box::new(first)));
+    assert!(gui.window.debug_bounds("status-last-response").is_none());
+    gui.advance_clock(Duration::from_secs(60));
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn status_line_hides_disk_space_to_keep_agent_info_visible(cx: &mut TestAppContext) {
+    let folders = StateDir::new();
+    let folder = folders.0.join("created-later");
+    let mut first = session("first");
+    first.cwd = Some(folder.clone());
+    first.agent = Some(AgentStatus {
+        model: Some("Claude Opus 4.6 Extended".into()),
+        effort: Some("high".into()),
+        context_tokens: Some(525_000),
+        context_window: Some(1_000_000),
+        last_response_unix_ms: None,
+    });
+    let mut gui = Gui::with_tabs(cx, &[first]);
+    gui.window.simulate_resize(size(px(480.), px(720.)));
+    gui.refresh();
+
+    let selectors = [
+        "status-sidebar",
+        "label-Claude Opus 4.6 Extended",
+        "label-high",
+        "label-525k (53%)",
+        "status-floating",
+    ];
+    let bounds = selectors.map(|selector| gui.bounds(selector));
+    assert!(
+        bounds[3].right() <= bounds[4].left() - px(12.),
+        "{bounds:?}"
+    );
+    assert!(gui.window.debug_bounds("status-disk-space").is_none());
+
+    fs::create_dir(&folder).unwrap();
+    gui.advance_clock(Duration::from_secs(60));
+    assert_eq!(selectors.map(|selector| gui.bounds(selector)), bounds);
+    assert!(gui.window.debug_bounds("status-disk-space").is_none());
+
+    gui.window.simulate_resize(size(px(1200.), px(720.)));
+    gui.refresh();
+    let disk_space = gui.bounds("status-disk-space");
+    assert!(gui.bounds("label-525k (53%)").right() <= disk_space.left());
+    assert!(disk_space.right() <= gui.bounds("status-floating").left());
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn status_line_displays_and_refreshes_disk_space_for_the_focused_folder(cx: &mut TestAppContext) {
+    let folders = StateDir::new();
+    let mut first = session("first");
+    first.cwd = Some(folders.0.clone());
+    first.git = Some(GitInfo {
+        root: folders.0.clone(),
+        repo: "a-long-repository-name-that-takes-up-space".into(),
+        worktree: None,
+        head: GitHead::Branch("a-long-branch-name-that-takes-up-space".into()),
+    });
+    let mut second = session("second");
+    second.cwd = None;
+    let mut gui = Gui::with_tabs(cx, &[first, second.clone()]);
+    let assert_visible = |gui: &mut Gui| {
+        let status_line = gui.bounds("status-line");
+        let disk_space = gui.bounds("status-disk-space");
+        assert!(status_line.left() <= disk_space.left());
+        assert!(disk_space.right() <= gui.bounds("status-floating").left());
+        assert!(status_line.contains(&disk_space.center()));
+    };
+    assert_visible(&mut gui);
+    gui.window.simulate_resize(size(px(240.), px(720.)));
+    gui.refresh();
+    assert!(gui.window.debug_bounds("status-disk-space").is_none());
+    gui.window.simulate_resize(size(px(520.), px(720.)));
+    gui.refresh();
+    assert_visible(&mut gui);
+    gui.window.simulate_resize(size(px(1200.), px(720.)));
+    gui.refresh();
+
+    gui.click("tab-2");
+    gui.attachment(&second.id);
+    assert!(gui.window.debug_bounds("status-disk-space").is_none());
+
+    let new_folder = folders.0.join("created-later");
+    second.cwd = Some(new_folder.clone());
+    gui.feed(HostMessage::SessionChanged(Box::new(second.clone())));
+    assert!(gui.window.debug_bounds("status-disk-space").is_none());
+
+    fs::create_dir(&new_folder).unwrap();
+    gui.advance_clock(Duration::from_secs(59));
+    assert!(gui.window.debug_bounds("status-disk-space").is_none());
+    gui.advance_clock(Duration::from_secs(1));
+    assert_visible(&mut gui);
+
+    second.cwd = None;
+    gui.feed(HostMessage::SessionChanged(Box::new(second.clone())));
+    assert!(gui.window.debug_bounds("status-disk-space").is_none());
+    second.cwd = Some(new_folder);
+    gui.feed(HostMessage::SessionChanged(Box::new(second)));
+    assert_visible(&mut gui);
+}
+
+#[gpui::test]
+fn sidebar_group_headers_precede_their_rows_and_fit_long_labels(cx: &mut TestAppContext) {
+    let mut home = session("home");
+    home.cwd = Some(START.into());
+    let mut web = session("web");
+    web.cwd = Some("/gui/checkouts/web/src".into());
+    web.git = Some(GitInfo {
+        root: "/gui/checkouts/web".into(),
+        repo: "project-infrastructure".into(),
+        worktree: None,
+        head: GitHead::Branch("feature/update-the-project-dashboard-for-mobile".into()),
+    });
+    web.shell = "fish".into();
+    web.status = Some(ProgramStatus {
+        state: ProgramState::Blocked,
+        kind: Some(BlockKind::Permission),
+        app: None,
+        title: Some("Update the project dashboard for mobile".into()),
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut docs = session("docs");
+    docs.git = Some(GitInfo {
+        root: "/gui/docs".into(),
+        repo: "docs".into(),
+        worktree: None,
+        head: GitHead::Branch("main".into()),
+    });
+    let mut dashboard = session("dashboard");
+    dashboard.git = Some(GitInfo {
+        root: "/gui/dashboard".into(),
+        repo: "customer-dashboard-infrastructure-and-deployment-tools".into(),
+        worktree: None,
+        head: GitHead::Branch("feature/replace-the-customer-dashboard-navigation".into()),
+    });
+    let mut gui = Gui::with_tabs(cx, &[home, web, docs, dashboard]);
+
+    let mut top = gui.bounds("sidebar-sessions").top();
+    for (header, name, row, branch) in [
+        (
+            "sidebar-group-home",
+            "sidebar-location-home-~",
+            "session-home",
+            None,
+        ),
+        (
+            "sidebar-group-web",
+            "sidebar-location-web-project-infrastructure",
+            "session-web",
+            Some("sidebar-branch-web-feature/update-the-project-dashboard-for-mobile"),
+        ),
+        (
+            "sidebar-group-docs",
+            "sidebar-location-docs-docs",
+            "session-docs",
+            Some("sidebar-branch-docs-main"),
+        ),
+        (
+            "sidebar-group-dashboard",
+            "sidebar-location-dashboard-customer-dashboard-infrastructure-and-deployment-tools",
+            "session-dashboard",
+            Some("sidebar-branch-dashboard-feature/replace-the-customer-dashboard-navigation"),
+        ),
+    ] {
+        let header = gui.bounds(header);
+        let name = gui.bounds(name);
+        let row = gui.bounds(row);
+        assert_eq!(header.top(), top);
+        assert_eq!(header.bottom(), row.top());
+        assert_eq!(row.size.height, px(28.));
+        assert!(name.is_contained_within(&header));
+        if let Some(branch) = branch {
+            let branch = gui.bounds(branch);
+            assert!(branch.is_contained_within(&header));
+            assert_eq!(name.center().y, branch.center().y);
+            assert!(name.right() < branch.left());
+        }
+        top = row.bottom();
+    }
+
+    let line = gui.bounds("sidebar-location-line-dashboard");
+    let repo = gui.bounds(
+        "sidebar-location-dashboard-customer-dashboard-infrastructure-and-deployment-tools",
+    );
+    let branch =
+        gui.bounds("sidebar-branch-dashboard-feature/replace-the-customer-dashboard-navigation");
+    assert!(branch.right() <= line.right());
+    assert!(repo.size.width <= line.size.width * 0.6 + px(1.));
+
+    let row = gui.bounds("session-web");
+    let status = gui.bounds("sidebar-status-Needs approval");
+    let close = gui.bounds("close-session-web");
+    let title = gui.bounds("label-fish");
+    assert!(row.contains(&status.center()));
+    assert!((status.center().y - row.center().y).abs() <= px(1.));
+    assert!((status.center().y - title.center().y).abs() <= px(1.));
+    assert!((status.center().y - close.center().y).abs() <= px(1.));
+    assert!(title.right() <= status.left());
+    assert!(status.right() <= close.left());
+}
+
+#[gpui::test]
+fn sidebar_groups_worktree_sessions_and_shows_collapsed_status_and_agent_icons(
+    cx: &mut TestAppContext,
+) {
+    let mut claude = session("claude");
+    claude.cwd = Some("/gui/worktree/src".into());
+    claude.git = Some(GitInfo {
+        root: "/gui/worktree".into(),
+        repo: "project".into(),
+        worktree: Some("worktree".into()),
+        head: GitHead::Branch("feature/ui".into()),
+    });
+    claude.process = Some("claude".into());
+    claude.agent_program = Some(AgentProgram::Claude);
+    let mut codex = session("codex");
+    codex.cwd = Some("/gui/worktree/tests".into());
+    codex.git = claude.git.clone();
+    codex.process = Some("codex".into());
+    codex.agent_program = Some(AgentProgram::Codex);
+    codex.status = Some(ProgramStatus {
+        state: ProgramState::Blocked,
+        kind: Some(BlockKind::Permission),
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut gui = Gui::with_tabs(cx, &[claude, codex.clone()]);
+    let header = gui.bounds("sidebar-group-claude");
+    assert!(
+        gui.bounds("sidebar-location-claude-project")
+            .is_contained_within(&header)
+    );
+    assert!(
+        gui.bounds("sidebar-branch-claude-feature/ui")
+            .is_contained_within(&header)
+    );
+    assert!(gui.window.debug_bounds("sidebar-group-codex").is_none());
+    assert_eq!(gui.bounds("session-claude").top(), header.bottom());
+    assert_eq!(
+        gui.bounds("session-codex").top(),
+        gui.bounds("session-claude").bottom()
+    );
+    for (row, icon) in [
+        ("session-claude", "sidebar-agent-claude-claude"),
+        ("session-codex", "sidebar-agent-codex-codex"),
+    ] {
+        let row = gui.bounds(row);
+        let icon = gui.bounds(icon);
+        assert_eq!(icon.size, size(px(16.), px(16.)));
+        assert!(icon.is_contained_within(&row));
+    }
+
+    gui.window
+        .simulate_mouse_move(header.center(), None, Modifiers::none());
+    gui.advance_clock(Duration::from_secs(1));
+    gui.bounds("tooltip-line-/gui/worktree");
+    gui.click("sidebar-group-claude");
+    assert!(gui.window.debug_bounds("session-claude").is_none());
+    assert!(gui.window.debug_bounds("session-codex").is_none());
+    assert!(
+        gui.bounds("sidebar-count-claude-2")
+            .is_contained_within(&header)
+    );
+    assert!(
+        gui.bounds("sidebar-summary-Needs approval")
+            .is_contained_within(&header)
+    );
+    gui.click("sidebar-group-claude");
+    gui.bounds("session-claude");
+    gui.bounds("session-codex");
+    assert!(gui.window.debug_bounds("sidebar-count-claude-2").is_none());
+    codex.agent_program = None;
+    codex.process = None;
+    gui.feed(HostMessage::SessionChanged(Box::new(codex)));
+    gui.bounds("session-codex");
+    assert!(
+        gui.window
+            .debug_bounds("sidebar-agent-codex-codex")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn sidebar_drag_respects_group_boundaries_and_persists_order_and_collapse(cx: &mut TestAppContext) {
+    let a = session("a");
+    let mut b = session("b");
+    b.cwd = a.cwd.clone();
+    let c = session("c");
+    let sessions = [a, b, c];
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let pane = workspace.focused().unwrap();
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &sessions[0].id)]);
+    for session in &sessions[1..] {
+        workspace.add_tab(Some(pane), session.id.clone(), None, TabState::Live);
+    }
+    state.store_layout(&workspace);
+    let mut gui = Gui::open(cx, state, true);
+    gui.feed(HostMessage::Sessions(sessions.to_vec()));
+
+    let second = gui.bounds("session-b").center();
+    let other = gui.bounds("session-c");
+    gui.drag(second, point(other.center().x, other.top() + px(4.)));
+    assert!(gui.bounds("session-a").top() < gui.bounds("session-b").top());
+
+    let first = gui.bounds("session-a");
+    gui.drag(second, point(first.center().x, first.top() + px(4.)));
+    assert!(gui.bounds("session-b").top() < gui.bounds("session-a").top());
+    let other_head = gui.bounds("sidebar-group-c");
+    let moved_head = gui.bounds("sidebar-group-b");
+    gui.drag(
+        moved_head.center(),
+        point(other_head.center().x, other_head.bottom() - px(4.)),
+    );
+    assert!(gui.bounds("session-c").bottom() <= gui.bounds("sidebar-group-b").top());
+    assert!(gui.bounds("session-b").top() < gui.bounds("session-a").top());
+    gui.click("sidebar-group-b");
+    gui.advance_clock(SAVE_DELAY + Duration::from_millis(1));
+
+    let saved = gui.state.load_layout();
+    let sessions = sessions
+        .into_iter()
+        .map(|info| (info.id.clone(), info))
+        .collect();
+    let groups = saved.sidebar_groups(&sessions);
+    let order: Vec<Vec<_>> = groups
+        .iter()
+        .map(|group| {
+            group
+                .entries
+                .iter()
+                .map(|entry| entry.info.id.0.as_str())
+                .collect()
+        })
+        .collect();
+    assert_eq!(order, [vec!["c"], vec!["b", "a"]]);
+    assert!(groups[1].collapsed);
+    assert!(gui.window.debug_bounds("session-a").is_none());
+    assert!(gui.window.debug_bounds("session-b").is_none());
+}
+
+#[gpui::test]
+fn sidebar_opens_an_unassigned_session_in_a_tab(cx: &mut TestAppContext) {
+    let first = session("first");
+    let mut other = session("other");
+    other.cwd = first.cwd.clone();
+    let mut gui = Gui::with_tabs(cx, &[first]);
+    gui.feed(HostMessage::SessionChanged(Box::new(other.clone())));
+    let row = gui.bounds("session-other");
+    assert!(gui.bounds("sidebar-no-tab-other").is_contained_within(&row));
+    assert!(gui.window.debug_bounds("sidebar-group-other").is_none());
+    gui.click("session-other");
+    gui.bounds("tab-2");
+    assert!(gui.window.debug_bounds("sidebar-no-tab-other").is_none());
+    assert!(gui.requests().iter().any(|request| {
+        matches!(request, ClientMessage::Attach { session, .. } if session == &other.id)
+    }));
+}
+
+#[gpui::test]
+fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAppContext) {
+    const TUNING: &str = "feature/invoice-retry-backoff-tuning";
+    const METRICS: &str = "feature/invoice-retry-backoff-metrics";
+    let mut invoice = session("invoice");
+    invoice.git = Some(GitInfo {
+        root: "/gui/invoice".into(),
+        repo: "billing".into(),
+        worktree: None,
+        head: GitHead::Branch(TUNING.into()),
+    });
+    let mut metrics = session("metrics");
+    metrics.git = Some(GitInfo {
+        root: "/gui/metrics".into(),
+        head: GitHead::Branch(METRICS.into()),
+        ..invoice.git.clone().unwrap()
+    });
+    let mut gui = Gui::with_tabs(cx, &[invoice, metrics]);
+    for (session, row, selector, branch, suffix) in [
+        (
+            "invoice",
+            "sidebar-group-invoice",
+            "sidebar-branch-invoice-feature/invoice-retry-backoff-tuning",
+            TUNING,
+            "ing",
+        ),
+        (
+            "metrics",
+            "sidebar-group-metrics",
+            "sidebar-branch-metrics-feature/invoice-retry-backoff-metrics",
+            METRICS,
+            "ics",
+        ),
+    ] {
+        let bounds = gui.bounds(selector);
+        assert!(bounds.is_contained_within(&gui.bounds(row)));
+
+        let text = StyledText::new(branch);
+        let layout = text.layout().clone();
+        gui.window.draw(bounds.origin, bounds.size, |_, _| {
+            div()
+                .flex()
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .text_size(px(12.))
+                .child(sidebar_branch_label(
+                    &SessionId(session.into()),
+                    branch,
+                    text,
+                ))
+        });
+        let rendered = layout.text();
+        let (start, end) = rendered.split_once('…').expect(&rendered);
+        assert!(
+            start.starts_with("feature/") && branch.starts_with(start),
+            "{rendered}"
+        );
+        assert!(end.ends_with(suffix) && branch.ends_with(end), "{rendered}");
+    }
+}
+
+#[gpui::test]
+fn seen_done_clears_the_sidebar_and_tab_badges(cx: &mut TestAppContext) {
+    let mut finished = session("finished");
+    let mut gui = Gui::with_tabs(cx, &[session("first"), finished.clone()]);
+    let label_inset =
+        |gui: &mut Gui| gui.bounds("label-finished").left() - gui.bounds("tab-2").left();
+    let bare_inset = label_inset(&mut gui);
+    finished.status = Some(ProgramStatus {
+        state: ProgramState::Done,
+        kind: None,
+        app: Some("codex".into()),
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    gui.feed(HostMessage::SessionChanged(Box::new(finished.clone())));
+    let row = gui.bounds("session-finished");
+    let status = gui.bounds("sidebar-status-Done");
+    let location = gui.bounds("sidebar-location-finished-finished");
+    assert!(row.contains(&status.center()));
+    assert!((status.center().y - row.center().y).abs() <= px(1.));
+    assert!(location.center().y < row.top());
+    assert!(label_inset(&mut gui) > bare_inset);
+
+    gui.requests();
+    gui.click("tab-2");
+    assert!(gui.requests().contains(&ClientMessage::MarkSeen {
+        session: finished.id.clone(),
+    }));
+    finished.status.as_mut().unwrap().seen = true;
+    gui.feed(HostMessage::SessionChanged(Box::new(finished)));
+    assert!(gui.window.debug_bounds("sidebar-status-Done").is_none());
+    assert_eq!(gui.bounds("sidebar-location-finished-finished"), location);
+    assert_eq!(label_inset(&mut gui), bare_inset);
+}
+
+#[gpui::test]
+fn open_session_tooltips_update_without_moving_the_pointer(cx: &mut TestAppContext) {
+    let mut finished = session("finished");
+    finished.git = Some(GitInfo {
+        root: "/gui/finished".into(),
+        repo: "work".into(),
+        worktree: None,
+        head: GitHead::Branch("feature/finished".into()),
+    });
+    finished.process = Some("codex".into());
+    finished.status = Some(ProgramStatus {
+        state: ProgramState::Done,
+        kind: None,
+        app: Some("codex".into()),
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut gui = Gui::with_tabs(cx, &[session("first"), finished.clone()]);
+    for (anchor, updated_title) in [
+        ("session-finished", "tooltip-line-codex"),
+        ("tab-2", "tooltip-line-Updated title"),
+    ] {
+        gui.feed(HostMessage::SessionChanged(Box::new(finished.clone())));
+        let hover = gui.bounds(anchor).center();
+        gui.window
+            .simulate_mouse_move(hover, None, Modifiers::none());
+        gui.refresh();
+        gui.advance_clock(Duration::from_millis(500));
+
+        let path = gui.bounds("tooltip-line-/gui/finished");
+        let branch = gui.bounds("tooltip-line-feature/finished");
+        let title = gui.bounds("tooltip-line-codex");
+        let done = gui.bounds("tooltip-line-Done");
+        assert!(path.top() > hover.y);
+        assert!(path.bottom() <= branch.top());
+        assert!(branch.bottom() <= title.top());
+        assert!(title.bottom() <= done.top());
+
+        let mut seen = finished.clone();
+        seen.status.as_mut().unwrap().seen = true;
+        gui.feed(HostMessage::SessionChanged(Box::new(seen.clone())));
+        assert_eq!(gui.bounds("tooltip-line-/gui/finished"), path);
+        assert_eq!(gui.bounds("tooltip-line-feature/finished"), branch);
+        assert_eq!(gui.bounds("tooltip-line-codex"), title);
+        assert!(
+            gui.window.debug_bounds("tooltip-line-Done").is_none(),
+            "{anchor}"
+        );
+
+        seen.cwd = Some("/gui/updated".into());
+        seen.git.as_mut().unwrap().head = GitHead::Branch("feature/updated".into());
+        seen.status.as_mut().unwrap().title = Some("Updated title".into());
+        gui.feed(HostMessage::SessionChanged(Box::new(seen)));
+        for label in [
+            "tooltip-line-/gui/updated",
+            "tooltip-line-feature/updated",
+            updated_title,
+        ] {
+            assert!(gui.bounds(label).top() > hover.y);
+        }
+    }
+
+    gui.feed(HostMessage::SessionRemoved(finished.id));
+    assert!(
+        gui.window
+            .debug_bounds("tooltip-line-/gui/updated")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn sidebar_tooltip_shows_the_tabs_custom_name(cx: &mut TestAppContext) {
+    let mut info = session("renamed");
+    info.process = Some("codex".into());
+    info.title = Some("Program title".into());
+    let mut gui = Gui::with_tabs(cx, &[info]);
+    gui.window.dispatch_action(RenameTab);
+    gui.refresh();
+    gui.window.simulate_input("Custom name");
+    gui.window.simulate_keystrokes("enter");
+    gui.refresh();
+
+    let hover = gui.bounds("session-renamed").center();
+    gui.window
+        .simulate_mouse_move(hover, None, Modifiers::none());
+    gui.refresh();
+    gui.advance_clock(Duration::from_millis(500));
+
+    assert!(gui.bounds("tooltip-line-Custom name").top() > hover.y);
+}
+
+#[gpui::test]
+fn open_tab_tooltip_keeps_the_recorded_folder_when_session_cwd_is_missing(cx: &mut TestAppContext) {
+    let mut info = session("recorded");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let hover = gui.bounds("tab-1").center();
+    gui.window
+        .simulate_mouse_move(hover, None, Modifiers::none());
+    gui.refresh();
+    gui.advance_clock(Duration::from_millis(500));
+    assert!(gui.bounds("tooltip-line-/gui/recorded").top() > hover.y);
+
+    info.cwd = None;
+    info.title = Some("Updated title".into());
+    gui.feed(HostMessage::SessionChanged(Box::new(info)));
+
+    assert!(gui.bounds("tooltip-line-Updated title").top() > hover.y);
+    assert!(gui.bounds("tooltip-line-/gui/recorded").top() > hover.y);
+}
+
+#[gpui::test]
+fn open_tab_tooltip_follows_the_restored_session(cx: &mut TestAppContext) {
+    let first = session("first");
+    let original = session("original");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), original.clone()]);
+    let hover = gui.bounds("tab-2").center();
+    gui.window
+        .simulate_mouse_move(hover, None, Modifiers::none());
+    gui.refresh();
+    gui.advance_clock(Duration::from_millis(500));
+    assert!(gui.bounds("tooltip-line-/gui/original").top() > hover.y);
+
+    gui.feed(HostMessage::Sessions(vec![first]));
+    let restored_id = gui
+        .requests()
+        .into_iter()
+        .find_map(|request| match request {
+            ClientMessage::Create { session, cwd, .. } if cwd == Path::new("/gui/original") => {
+                Some(session)
+            }
+            _ => None,
+        })
+        .expect("restore requests a replacement shell");
+    assert_ne!(restored_id, original.id);
+
+    let mut restored = session("restored");
+    restored.id = restored_id.clone();
+    gui.feed(HostMessage::SessionChanged(Box::new(restored)));
+    gui.feed(HostMessage::Created {
+        session: restored_id,
+        result: Ok(()),
+    });
+
+    assert!(gui.bounds("tab-2").contains(&hover));
+    assert!(gui.bounds("tooltip-line-/gui/restored").top() > hover.y);
+    assert!(
+        gui.window
+            .debug_bounds("tooltip-line-/gui/original")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn working_badges_rotate_together_and_stop_when_idle(cx: &mut TestAppContext) {
+    let mut first = session("first");
+    first.cwd = None;
+    let mut gui = Gui::with_tabs(cx, &[first.clone()]);
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+    first.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: Some(42),
+        seen: false,
+    });
+    gui.feed(HostMessage::SessionChanged(Box::new(first.clone())));
+
+    let sidebar = gui.bounds("working-spinner-16");
+    let tab = gui.bounds("working-spinner-14");
+    assert_eq!(sidebar.size, size(px(16.), px(16.)));
+    assert_eq!(tab.size, size(px(14.), px(14.)));
+    assert!(gui.bounds("sidebar-sessions").contains(&sidebar.center()));
+    assert!(gui.bounds("tab-1").contains(&tab.center()));
+
+    let offsets = |gui: &mut Gui| {
+        let sidebar_head = gui.bounds("working-spinner-head-16").center() - sidebar.center();
+        let tab_head = gui.bounds("working-spinner-head-14").center() - tab.center();
+        (sidebar_head, tab_head)
+    };
+    let initial = offsets(&mut gui);
+    gui.advance_clock(Duration::from_millis(99));
+    assert_eq!(offsets(&mut gui), initial);
+
+    gui.advance_clock(Duration::from_millis(1));
+    let (sidebar_head, tab_head) = offsets(&mut gui);
+    assert_ne!((sidebar_head, tab_head), initial);
+    for (sidebar, tab) in [(sidebar_head.x, tab_head.x), (sidebar_head.y, tab_head.y)] {
+        assert!((f32::from(sidebar) / 16. - f32::from(tab) / 14.).abs() < 0.08);
+    }
+    assert!(sidebar_head.x > initial.0.x && tab_head.x > initial.1.x);
+
+    let executor = gui.window.executor();
+    executor.advance_clock(Duration::from_millis(100));
+    gui.window.run_until_parked();
+    assert_eq!(offsets(&mut gui), (sidebar_head, tab_head));
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+    gui.refresh();
+    assert_ne!(offsets(&mut gui), (sidebar_head, tab_head));
+
+    first.status.as_mut().unwrap().state = ProgramState::Idle;
+    gui.feed(HostMessage::SessionChanged(Box::new(first)));
+    assert!(gui.window.debug_bounds("working-spinner-16").is_none());
+    assert!(gui.window.debug_bounds("working-spinner-14").is_none());
+    executor.advance_clock(Duration::from_millis(100));
+    gui.window.run_until_parked();
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+    assert_eq!(
+        gui.window
+            .update(|window, cx| window.simulate_next_frame(cx)),
+        0
+    );
+}
+
+#[gpui::test]
+fn tab_click_changes_the_attached_session(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone()]);
+    gui.attachment(&first.id);
+
+    gui.click("tab-2");
+    let requests = gui.requests();
+    assert!(requests.contains(&ClientMessage::Detach { session: first.id }));
+    assert!(requests.iter().any(|request| matches!(request,
+        ClientMessage::Attach { session, .. } if session == &second.id
+    )));
+}
+
+#[gpui::test]
+fn closing_a_running_tab_checks_the_host_and_only_kills_after_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let mut first = session("first");
+    first.process = Some("editor".into());
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), session("second")]);
+    gui.requests();
+
+    for answer in ["Cancel", "End Session"] {
+        gui.click("close-tab-1");
+        assert_eq!(
+            gui.requests(),
+            [ClientMessage::Close {
+                sessions: vec![first.id.clone()]
+            }]
+        );
+        gui.feed(HostMessage::CloseRefused {
+            sessions: vec![first.id.clone()],
+            running: vec![RunningProgram {
+                session: first.id.clone(),
+                program: "editor".into(),
+            }],
+        });
+        assert_eq!(
+            gui.window.pending_prompt(),
+            Some((
+                "editor is running in this tab.".into(),
+                "Closing the tab ends it.".into(),
+            ))
+        );
+        gui.bounds("tab-1");
+        assert_eq!(gui.requests(), []);
+        gui.window.simulate_prompt_answer(answer);
+        gui.refresh();
+        let requests = gui.requests();
+        if answer == "Cancel" {
+            gui.bounds("tab-1");
+            assert_eq!(requests, []);
+        } else {
+            assert!(gui.window.debug_bounds("tab-1").is_none());
+            let kills: Vec<_> = requests
+                .into_iter()
+                .filter(|request| matches!(request, ClientMessage::Kill { .. }))
+                .collect();
+            assert_eq!(
+                kills,
+                [ClientMessage::Kill {
+                    session: first.id.clone()
+                }]
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn quit_shortcut_checks_for_running_programs_and_prompts_before_shutdown(cx: &mut TestAppContext) {
+    let mut first = session("first");
+    first.process = Some("editor".into());
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&first));
+    gui.window.simulate_keystrokes("cmd-f");
+    gui.refresh();
+    gui.requests();
+
+    for answer in ["Cancel", "Quit"] {
+        gui.window.simulate_keystrokes("cmd-q");
+        assert_eq!(gui.requests(), [ClientMessage::CheckQuit]);
+        assert!(!gui.window.has_pending_prompt());
+        gui.feed(HostMessage::QuitPrograms(vec![QuitProgram {
+            program: "editor".into(),
+            cwd: first.cwd.clone(),
+        }]));
+        let (title, detail) = gui.window.pending_prompt().expect("quit confirmation");
+        assert_eq!(title, "1 program is still running. Quit Fief?");
+        assert!(
+            detail.contains("editor") && detail.contains("/gui/first"),
+            "{detail}"
+        );
+        assert_eq!(gui.requests(), []);
+
+        gui.window.simulate_prompt_answer(answer);
+        gui.refresh();
+        assert!(!gui.window.has_pending_prompt());
+        if answer == "Cancel" {
+            assert_eq!(gui.requests(), []);
+            gui.bounds("tab-1");
+        } else {
+            assert_eq!(
+                gui.requests(),
+                [ClientMessage::Shutdown {
+                    only_if_empty: false
+                }]
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn quit_check_timeout_offers_to_wait_or_quit_the_window(cx: &mut TestAppContext) {
+    let mut gui = Gui::with_tabs(cx, &[session("first")]);
+    gui.window.simulate_keystrokes("cmd-f");
+    gui.refresh();
+    gui.requests();
+    gui.window.simulate_keystrokes("cmd-q");
+    assert_eq!(gui.requests(), [ClientMessage::CheckQuit]);
+
+    let tick = Duration::from_millis(1);
+    gui.advance_clock(HOST_SHUTDOWN_TIMEOUT - tick);
+    assert!(gui.window.debug_bounds("keep-waiting").is_none());
+    assert!(gui.window.debug_bounds("quit-window").is_none());
+    assert!(!gui.window.has_pending_prompt());
+    assert_eq!(gui.requests(), []);
+
+    gui.advance_clock(tick);
+    gui.bounds("keep-waiting");
+    gui.bounds("quit-window");
+    gui.bounds("tab-1");
+    assert!(!gui.window.has_pending_prompt());
+    assert!(
+        gui.requests()
+            .iter()
+            .all(|request| matches!(request, ClientMessage::Resize { .. }))
+    );
+
+    gui.click("keep-waiting");
+    assert!(gui.window.debug_bounds("keep-waiting").is_none());
+    assert!(gui.window.debug_bounds("quit-window").is_none());
+    assert!(
+        gui.requests()
+            .iter()
+            .all(|request| matches!(request, ClientMessage::Resize { .. }))
+    );
+    gui.feed(HostMessage::QuitPrograms(vec![QuitProgram {
+        program: "editor".into(),
+        cwd: None,
+    }]));
+    let (title, _) = gui.window.pending_prompt().expect("quit confirmation");
+    assert_eq!(title, "1 program is still running. Quit Fief?");
+    assert_eq!(gui.requests(), []);
+}
+
+#[gpui::test]
+fn startup_restores_split_ratio_tab_order_and_active_sessions(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let first = session("first");
+    let second = session("second");
+    let third = session("third");
+    let floating = session("floating");
+    let left = PaneId(1);
+    workspace.add_tab(Some(left), second.id.clone(), None, TabState::Live);
+    workspace
+        .split(left, Axis::Horizontal, START.into())
+        .unwrap();
+    workspace.rename_tab(TabId(2), "Saved tab");
+    assert!(workspace.move_divider_to(&[], 400., 1000.));
+    workspace.toggle_floating(
+        || START.into(),
+        WorkspaceSize {
+            width: 1200.,
+            height: 650.,
+        },
+    );
+    assign_saved_sessions(
+        &mut workspace,
+        &[
+            (TabId(1), &first.id),
+            (TabId(3), &third.id),
+            (TabId(4), &floating.id),
+        ],
+    );
+    workspace.hide_floating();
+    workspace.sidebar_visible = false;
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, false);
+    gui.feed(HostMessage::Sessions(vec![
+        third.clone(),
+        first.clone(),
+        second.clone(),
+        floating.clone(),
+    ]));
+    let requests = gui.requests();
+    let attached: Vec<_> = requests
+        .iter()
+        .filter_map(|request| match request {
+            ClientMessage::Attach { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attached, [&second.id, &third.id]);
+    assert!(requests.contains(&ClientMessage::Focus {
+        session: third.id.clone(),
+        focused: true
+    }));
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, ClientMessage::Create { .. }))
+    );
+    assert!(gui.window.debug_bounds("sidebar-sessions").is_none());
+
+    let (left, right) = (gui.bounds("pane-body-1"), gui.bounds("pane-body-2"));
+    assert_eq!(left.top(), right.top());
+    assert!(left.right() < right.left(), "{left:?} {right:?}");
+    let ratio = left.size.width / (right.right() - left.left());
+    assert!((ratio - 0.4).abs() < 0.01, "{ratio}");
+    let (tab_1, tab_2, tab_3) = (
+        gui.bounds("tab-1"),
+        gui.bounds("tab-2"),
+        gui.bounds("tab-3"),
+    );
+    assert!(tab_1.left() < tab_2.left() && tab_2.right() < tab_3.left());
+    assert!(left.left() <= tab_1.left() && tab_2.right() <= left.right());
+    assert!(right.left() <= tab_3.left() && tab_3.right() <= right.right());
+    assert!(tab_2.contains(&gui.bounds("label-Saved tab").center()));
+
+    assert!(gui.window.debug_bounds("floating-pane").is_none());
+    gui.click("status-floating");
+    let floating_bounds = gui.bounds("floating-pane");
+    assert!(floating_bounds.left() > left.left() && floating_bounds.top() > left.top());
+    gui.bounds("tab-4");
+    gui.attachment(&floating.id);
+    gui.click("status-floating");
+    assert!(gui.window.debug_bounds("tab-4").is_none());
+
+    let divider = point((left.right() + right.left()) / 2., left.center().y);
+    gui.drag(divider, divider + point(px(90.), px(0.)));
+    let moved = gui.bounds("pane-body-1");
+    assert!(moved.size.width > left.size.width + px(60.));
+    assert_eq!(moved.top(), left.top());
+
+    gui.click("tab-1");
+    gui.attachment(&first.id);
+    gui.feed(HostMessage::SessionRemoved(third.id));
+    assert!(gui.window.debug_bounds("tab-3").is_none());
+    assert!(gui.window.debug_bounds("pane-body-2").is_none());
+    gui.bounds("tab-1");
+    gui.bounds("tab-2");
+}
+
+#[gpui::test]
+fn dragging_nested_dividers_resizes_only_the_target_split(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let right = workspace
+        .split(PaneId(1), Axis::Horizontal, START.into())
+        .unwrap();
+    workspace
+        .split(right, Axis::Vertical, START.into())
+        .unwrap();
+    let sessions = [session("left"), session("top"), session("bottom")];
+    assign_saved_sessions(
+        &mut workspace,
+        &[
+            (TabId(1), &sessions[0].id),
+            (TabId(2), &sessions[1].id),
+            (TabId(3), &sessions[2].id),
+        ],
+    );
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, true);
+    gui.feed(HostMessage::Sessions(sessions.to_vec()));
+    let requests = gui.requests();
+    let modifiers = Modifiers::none();
+    let pane_bodies = ["pane-body-1", "pane-body-2", "pane-body-3"];
+    for (info, body) in sessions.iter().zip(pane_bodies) {
+        let grid = requests
+            .iter()
+            .find_map(|request| match request {
+                ClientMessage::Attach { session, size } if *session == info.id => Some(*size),
+                _ => None,
+            })
+            .expect("each pane attaches its terminal");
+        gui.frame(&info.id, grid, mouse_capture() | Mode::MOUSE_MOTION, false);
+        let inside = gui.bounds(body).center();
+        gui.window.simulate_mouse_move(inside, None, modifiers);
+        assert!(matches!(
+            gui.terminal_requests().as_slice(),
+            [ClientMessage::Input { session, .. }] if *session == info.id
+        ));
+    }
+
+    let pane_bounds = |gui: &mut Gui| -> [Bounds<Pixels>; 3] {
+        let border = crate::geometry::PANE_BORDER;
+        let inset = point(border, border);
+        std::array::from_fn(|index| {
+            let bar = ["tab-bar-1", "tab-bar-2", "tab-bar-3"][index];
+            Bounds::from_corners(
+                gui.bounds(bar).origin - inset,
+                gui.bounds(pane_bodies[index]).bottom_right() + inset,
+            )
+        })
+    };
+    let [left, _, bottom] = pane_bounds(&mut gui);
+    let area = left.union(&bottom);
+    let divider = px(DIVIDER_THICKNESS);
+    let check_panes = |gui: &mut Gui, outer_ratio, inner_ratio| {
+        let x = area.left() + area.size.width * outer_ratio;
+        let y = area.top() + area.size.height * inner_ratio;
+        let expected = [
+            Bounds::from_corners(area.origin, point(x, area.bottom())),
+            Bounds::from_corners(point(x + divider, area.top()), point(area.right(), y)),
+            Bounds::from_corners(point(x + divider, y + divider), area.bottom_right()),
+        ];
+        let actual = pane_bounds(gui);
+        for (got, want) in actual.into_iter().zip(expected) {
+            assert!(
+                (got.left() - want.left()).abs() <= px(1.)
+                    && (got.top() - want.top()).abs() <= px(1.)
+                    && (got.right() - want.right()).abs() <= px(1.)
+                    && (got.bottom() - want.bottom()).abs() <= px(1.),
+                "pane bounds {got:?}, expected {want:?}"
+            );
+        }
+        actual
+    };
+    let saved_ratios = |gui: &mut Gui| {
+        gui.advance_clock(SAVE_DELAY);
+        let saved = gui.state.load_layout();
+        let Some(Node::Split(outer)) = saved.root() else {
+            panic!("expected an outer split");
+        };
+        let Node::Split(inner) = outer.second() else {
+            panic!("expected a nested split on the right");
+        };
+        (outer.ratio(), inner.ratio())
+    };
+
+    let outer_ratio = 0.625;
+    let inner_ratio = 0.375;
+    let [left, top, _] = check_panes(&mut gui, 0.5, 0.5);
+    let from = point((left.right() + top.left()) / 2., top.center().y);
+    let to = point(area.left() + area.size.width * outer_ratio, from.y);
+    gui.drag(from, to);
+    assert_eq!(gui.terminal_requests(), [], "outer divider input");
+    let (outer, inner) = saved_ratios(&mut gui);
+    assert!((outer - outer_ratio).abs() < 0.0001, "outer ratio {outer}");
+    assert_eq!(inner, 0.5);
+
+    let [_, top, bottom] = check_panes(&mut gui, outer_ratio, 0.5);
+    let from = point(top.center().x, (top.bottom() + bottom.top()) / 2.);
+    let to = point(from.x, area.top() + area.size.height * inner_ratio);
+    gui.drag(from, to);
+    assert_eq!(gui.terminal_requests(), [], "inner divider input");
+    let (outer_after, inner) = saved_ratios(&mut gui);
+    assert_eq!(outer_after, outer);
+    assert!((inner - inner_ratio).abs() < 0.0001, "inner ratio {inner}");
+    check_panes(&mut gui, outer_ratio, inner_ratio);
+}
+
+#[gpui::test]
+fn startup_recreates_missing_sessions_from_the_saved_tabs(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let left = PaneId(1);
+    let first_cwd = PathBuf::from("/gui/first");
+    let second_cwd = PathBuf::from("/gui/second");
+    let third_cwd = PathBuf::from("/gui/third");
+    let resume = Resume {
+        line: "codex resume saved-conversation".into(),
+        submit: true,
+        cwd: "/gui/command-folder".into(),
+        program_name: Some("codex".into()),
+    };
+    let mut first = session(&workspace.focused_tab().unwrap().session.0);
+    first.cwd = Some(first_cwd.clone());
+    assert!(update_session_restore(&mut workspace, &first));
+    workspace.add_tab(
+        Some(left),
+        SessionId("old-second".into()),
+        Some(Restore {
+            cwd: second_cwd,
+            resume: Some(resume.clone()),
+        }),
+        TabState::Live,
+    );
+    workspace
+        .split(left, Axis::Horizontal, third_cwd.clone())
+        .unwrap();
+    workspace.rename_tab(TabId(2), "Saved command");
+    assert!(workspace.move_divider_to(&[], 400., 1000.));
+    workspace.sidebar_visible = false;
+    let old_ids: HashSet<_> = workspace
+        .tabs()
+        .map(|(_, tab)| tab.session.clone())
+        .collect();
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, false);
+    let requests = gui.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, ClientMessage::Create { .. }))
+    );
+    gui.feed(HostMessage::Sessions(Vec::new()));
+    let requests = gui.requests();
+    let creates: Vec<_> = requests
+        .iter()
+        .filter_map(|request| match request {
+            ClientMessage::Create {
+                session,
+                cwd,
+                size,
+                scrollback_lines,
+                resume,
+            } => Some((session, cwd, *size, *scrollback_lines, resume)),
+            _ => None,
+        })
+        .collect();
+    let expected = [
+        (&first_cwd, None),
+        (&resume.cwd, Some(resume.clone())),
+        (&third_cwd, None),
+    ];
+    assert_eq!(creates.len(), expected.len(), "{requests:?}");
+    let mut created = HashSet::new();
+    let ids_and_sizes: Vec<_> = expected
+        .iter()
+        .map(|(expected_cwd, expected_resume)| {
+            let (id, _, size, scrollback, resume) = creates
+                .iter()
+                .copied()
+                .find(|(_, cwd, ..)| cwd == expected_cwd)
+                .unwrap_or_else(|| panic!("missing Create for {expected_cwd:?} in {requests:?}"));
+            assert_eq!(resume, expected_resume);
+            assert_eq!(scrollback, 10_000);
+            assert!(size.cols > 0 && size.rows > 0 && size.cell_width > 0 && size.cell_height > 0);
+            assert!(!old_ids.contains(id), "{id}");
+            assert!(created.insert(id));
+            (id.clone(), size)
+        })
+        .collect();
+    let [
+        (first, first_grid),
+        (second, second_grid),
+        (third, third_grid),
+    ] = ids_and_sizes.as_slice()
+    else {
+        unreachable!()
+    };
+    assert_eq!(first_grid, second_grid);
+
+    let (left, right) = (gui.bounds("pane-body-1"), gui.bounds("pane-body-2"));
+    let (tab_1, tab_2, tab_3) = (
+        gui.bounds("tab-1"),
+        gui.bounds("tab-2"),
+        gui.bounds("tab-3"),
+    );
+    assert_eq!(left.top(), right.top());
+    assert!(left.right() < right.left());
+    let ratio = left.size.width / (right.right() - left.left());
+    assert!((ratio - 0.4).abs() < 0.01, "{ratio}");
+    assert!(left.left() <= tab_1.left() && tab_1.right() <= tab_2.left());
+    assert!(tab_2.right() <= left.right());
+    assert!(right.left() <= tab_3.left() && tab_3.right() <= right.right());
+    assert!(tab_2.contains(&gui.bounds("label-Saved command").center()));
+
+    gui.feed(HostMessage::Created {
+        session: first.clone(),
+        result: Ok(()),
+    });
+    assert!(
+        !gui.requests()
+            .iter()
+            .any(|request| matches!(request, ClientMessage::Attach { .. }))
+    );
+    for (id, grid) in [(second, second_grid), (third, third_grid)] {
+        gui.feed(HostMessage::Created {
+            session: id.clone(),
+            result: Ok(()),
+        });
+        assert_eq!(gui.attachment(id), *grid);
+    }
+    gui.click("tab-1");
+    assert_eq!(gui.attachment(first), *first_grid);
+}
+
+#[gpui::test]
+fn new_tabs_use_the_start_folder_and_splits_use_the_active_tab_folder(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let start_folder = Path::new("/gui/configured-start");
+    let current = session("current");
+    let current_folder = current.cwd.clone().unwrap();
+    fs::write(
+        state.0.join("settings.json"),
+        r#"{"start_folder":"/gui/configured-start"}"#,
+    )
+    .unwrap();
+    let mut workspace = state.load_layout();
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &current.id)]);
+    state.store_layout(&workspace);
+    let mut gui = Gui::open(cx, state, false);
+    gui.feed(HostMessage::Sessions(vec![current]));
+    gui.requests();
+
+    let created_folders = |gui: &Gui| {
+        gui.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                ClientMessage::Create { cwd, .. } => Some(cwd),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    gui.click("new-tab-1");
+    assert_eq!(created_folders(&gui), [start_folder]);
+
+    gui.click("tab-1");
+    gui.window.simulate_keystrokes("cmd-d");
+    gui.refresh();
+    gui.bounds("pane-body-2");
+    assert_eq!(created_folders(&gui), [current_folder]);
+}
+
+struct QuadCapture(Rc<RefCell<Vec<Quad>>>);
+
+impl PlatformHeadlessRenderer for QuadCapture {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> gpui::Result<image::RgbaImage> {
+        self.render_scene(scene, size)?;
+        Ok(image::RgbaImage::default())
+    }
+
+    fn render_scene(&mut self, scene: &Scene, _: Size<DevicePixels>) -> gpui::Result<()> {
+        self.0.borrow_mut().clone_from(&scene.quads);
+        Ok(())
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        Arc::new(NoSprites)
+    }
+}
+
+struct NoSprites;
+
+impl PlatformAtlas for NoSprites {
+    fn get_or_insert_with<'a>(
+        &self,
+        _: &AtlasKey,
+        _: &mut dyn FnMut() -> gpui::Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+    ) -> gpui::Result<Option<AtlasTile>> {
+        Ok(None)
+    }
+
+    fn remove(&self, _: &AtlasKey) {}
+}
+
+#[test]
+fn dragging_over_a_floating_body_edge_highlights_the_full_body() {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    workspace.toggle_floating(
+        || START.into(),
+        WorkspaceSize {
+            width: 960.,
+            height: 650.,
+        },
+    );
+    state.store_layout(&workspace);
+
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), {
+        let captured = captured.clone();
+        move || Some(Box::new(QuadCapture(captured.clone())))
+    });
+    let (connect_host, _host) = MemoryHost::pair();
+    let main = cx.update(|cx| open_main_window(cx, &state, false, connect_host));
+    cx.run_until_parked();
+    let scale = cx
+        .update_window(main.into(), |_, window, _| window.scale_factor())
+        .unwrap();
+    let theme = Appearance::Dark.theme();
+    let bar_height = px(crate::geometry::TAB_BAR_HEIGHT).scale(scale);
+    let border = crate::geometry::PANE_BORDER.scale(scale);
+    cx.capture_screenshot(main.into()).unwrap();
+    let quads = captured.take();
+    let mut bars: Vec<_> = quads
+        .iter()
+        .filter(|quad| {
+            quad.background == hsla(theme.tab_strip).into() && quad.bounds.size.height == bar_height
+        })
+        .map(|quad| quad.bounds)
+        .collect();
+    bars.sort_by_key(|bounds| bounds.top());
+    let [split, floating] = bars.as_slice() else {
+        panic!("expected two tab bars, got {bars:?}");
+    };
+    let frame = quads
+        .iter()
+        .find(|quad| {
+            quad.border_color == hsla(theme.accent)
+                && quad.bounds.left() + border == floating.left()
+                && quad.bounds.top() + border == floating.top()
+        })
+        .expect("the floating frame should be painted")
+        .bounds;
+    let to_pixels = |value: gpui::ScaledPixels| px(value.as_f32() / scale);
+    let from = point(
+        to_pixels(split.left()) + px(30.),
+        to_pixels(split.center().y),
+    );
+    let edge = point(
+        to_pixels(floating.right()) - px(12.),
+        to_pixels(floating.bottom()) + px(80.),
+    );
+    cx.update_window(main.into(), |_, window, cx| {
+        let modifiers = Modifiers::none();
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: from + point(px(8.), px(0.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(main.into(), |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: edge,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::none(),
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.capture_screenshot(main.into()).unwrap();
+    let highlights: Vec<_> = captured
+        .take()
+        .into_iter()
+        .filter(|quad| quad.background == hsla(theme.accent).opacity(0.2).into())
+        .map(|quad| quad.bounds)
+        .collect();
+    let [highlight] = highlights.as_slice() else {
+        panic!("expected one drop highlight, got {highlights:?}");
+    };
+    assert_eq!(highlight.top(), floating.bottom());
+    assert_eq!(highlight.left(), floating.left());
+    assert_eq!(highlight.size.width, floating.size.width);
+    assert_eq!(highlight.bottom(), frame.bottom() - border);
+    assert!(highlight.contains(&edge.map(|value| value.scale(scale))));
+}
+
+#[test]
+fn tab_strip_paints_a_shadow_only_at_the_hidden_edge_in_each_appearance() {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let pane = PaneId(1);
+    for index in 2..=6 {
+        workspace.add_tab(
+            Some(pane),
+            SessionId(index.to_string()),
+            None,
+            TabState::Live,
+        );
+    }
+    workspace.activate_tab(pane, TabId(1));
+    workspace.sidebar_visible = false;
+    state.store_layout(&workspace);
+
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), {
+        let captured = captured.clone();
+        move || Some(Box::new(QuadCapture(captured.clone())))
+    });
+    let (connect_host, _host) = MemoryHost::pair();
+    let main = cx.update(|cx| open_main_window(cx, &state, false, connect_host));
+    cx.update_window(main.into(), |_, window, cx| {
+        window.resize(size(px(640.), px(720.)));
+        window.bounds_changed(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    for appearance in [Appearance::Light, Appearance::Dark] {
+        cx.update(|cx| {
+            cx.set_global(appearance::GlobalAppearance(appearance));
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+        let theme = appearance.theme();
+        let bar_color = hsla(theme.tab_strip);
+        let shadow = hsla(theme.shadow).opacity(theme.tab_edge_shadow_opacity);
+        let scale = cx
+            .update_window(main.into(), |_, window, _| window.scale_factor())
+            .unwrap();
+        let height = px(crate::geometry::TAB_BAR_HEIGHT).scale(scale);
+        cx.capture_screenshot(main.into()).unwrap();
+        let bar = captured
+            .take()
+            .into_iter()
+            .find(|quad| {
+                quad.background == bar_color.into()
+                    && quad.bounds.size.height == height
+                    && quad.bounds.size.width > px(220.).scale(scale)
+            })
+            .expect("the tab bar should be painted")
+            .bounds;
+        let position = bar
+            .center()
+            .map(|coordinate| px(coordinate.as_f32() / scale));
+        for hidden_left in [false, true] {
+            let angle = if hidden_left { 90. } else { 270. };
+            let direction = if hidden_left { -2000. } else { 2000. };
+            cx.update_window(main.into(), |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(direction), px(0.))),
+                        modifiers: Modifiers::none(),
+                        touch_phase: TouchPhase::Moved,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(main.into()).unwrap();
+            let quads = captured.take();
+            let edges: Vec<_> = quads
+                .iter()
+                .filter(|quad| {
+                    quad.bounds.top() == bar.top()
+                        && quad.bounds.size.height == height
+                        && quad.bounds.size.width >= px(8.).scale(scale)
+                        && quad.bounds.size.width <= px(16.).scale(scale)
+                        && bar.contains(&quad.bounds.center())
+                })
+                .collect();
+            let [edge] = edges.as_slice() else {
+                panic!("expected an edge quad only on the hidden side, found {edges:?}");
+            };
+            assert_eq!(edge.bounds.center().x < bar.center().x, hidden_left);
+            assert_eq!(
+                edge.background,
+                linear_gradient(
+                    angle,
+                    linear_color_stop(shadow, 0.),
+                    linear_color_stop(shadow.opacity(0.), 1.)
+                )
+            );
+            assert_ne!(bar_color.blend(shadow), bar_color);
+            assert!(edge.bounds.size.width >= px(12.).scale(scale));
+        }
+    }
+}
+
+#[test]
+fn selecting_an_accent_swatch_repaints_only_the_focused_pane_border_and_saves_once() {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    workspace
+        .split(PaneId(1), Axis::Horizontal, START.into())
+        .unwrap();
+    assert!(PaneFocus::default().record(&mut workspace, PaneId(1)));
+    workspace.sidebar_visible = false;
+    state.store_layout(&workspace);
+
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), {
+        let captured = captured.clone();
+        move || Some(Box::new(QuadCapture(captured.clone())))
+    });
+    let (connect_host, _host) = MemoryHost::pair();
+    let main = cx.update(|cx| open_main_window(cx, &state, false, connect_host));
+    cx.run_until_parked();
+
+    let painted_quads = |cx: &mut HeadlessAppContext, handle: AnyWindowHandle| {
+        let (scale, viewport) = cx
+            .update_window(handle, |_, window, _| {
+                window.render_to_image().unwrap();
+                (window.scale_factor(), window.viewport_size())
+            })
+            .unwrap();
+        (captured.take(), scale, viewport)
+    };
+    let (before, scale, viewport) = painted_quads(&mut cx, main.into());
+    let pane_border = crate::geometry::PANE_BORDER.scale(scale);
+    let focused_pane_border = |quads: Vec<Quad>| {
+        let mut borders = quads.into_iter().filter(|quad| {
+            quad.bounds.size.width > (viewport.width / 4.).scale(scale)
+                && quad.bounds.size.height > (viewport.height / 4.).scale(scale)
+                && quad.border_widths.top == pane_border
+                && quad.border_widths.left == pane_border
+                && !quad.border_color.is_transparent()
+        });
+        let focused = borders
+            .next()
+            .expect("the focused pane border should be painted");
+        assert!(focused.bounds.center().x < (viewport.width / 2.).scale(scale));
+        for border in borders {
+            assert_eq!(
+                border.bounds, focused.bounds,
+                "the unfocused split pane should have no visible border"
+            );
+            assert_eq!(border.border_color, focused.border_color);
+        }
+        focused
+    };
+    let focused = focused_pane_border(before);
+    let theme = Appearance::Dark.theme();
+    assert_eq!(focused.border_color, hsla(theme.accent));
+
+    let settings = cx.update(|cx| {
+        settings::open(cx);
+        cx.windows()
+            .into_iter()
+            .find(|window| *window != main.into())
+            .expect("the settings window should open")
+    });
+    cx.update_window(settings, |_, window, cx| {
+        window.resize(size(px(254.), px(700.)));
+        window.bounds_changed(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (swatches, scale, viewport) = painted_quads(&mut cx, settings);
+    let find_swatch = |accent: AccentSetting| {
+        let color = hsla(accent.palette().theme(Appearance::Dark).accent);
+        swatches
+            .iter()
+            .find(|quad| quad.background == color.into())
+            .expect("the swatch should be painted")
+    };
+    let swatch = find_swatch(AccentSetting::Purple);
+    let graphite = find_swatch(AccentSetting::Graphite);
+    for swatch in [swatch, graphite] {
+        assert!(swatch.bounds.size.width >= px(26.).scale(scale));
+        assert!(swatch.bounds.size.height >= px(26.).scale(scale));
+        assert!(swatch.bounds.right() <= viewport.width.scale(scale));
+    }
+    assert!(graphite.bounds.top() >= swatch.bounds.bottom());
+
+    let center = swatch.bounds.center();
+    let position = point(
+        px(f64::from(center.x) as f32 / scale),
+        px(f64::from(center.y) as f32 / scale),
+    );
+    let click_swatch = |cx: &mut HeadlessAppContext| {
+        cx.update_window(settings, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Modifiers::none(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let notifications = Rc::new(Cell::new(0));
+    let _subscription = cx.update(|cx| {
+        let notifications = notifications.clone();
+        cx.observe_global::<SettingsGlobal>(move |_| notifications.set(notifications.get() + 1))
+    });
+    click_swatch(&mut cx);
+    let (after, _, _) = painted_quads(&mut cx, main.into());
+    let repainted = focused_pane_border(after);
+    assert_eq!(repainted.bounds, focused.bounds);
+    assert_eq!(
+        repainted.border_color,
+        hsla(
+            AccentSetting::Purple
+                .palette()
+                .theme(Appearance::Dark)
+                .accent
+        )
+    );
+
+    let path = state.0.join("settings.json");
+    let Loaded::Saved(saved) = Settings::load(&path).unwrap() else {
+        panic!("the accent should be saved to settings.json");
+    };
+    assert_eq!(saved.accent, AccentSetting::Purple);
+    assert_eq!(notifications.get(), 1);
+
+    let saved_json = fs::read_to_string(&path).unwrap() + "\n";
+    fs::write(&path, &saved_json).unwrap();
+    click_swatch(&mut cx);
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved_json);
+    assert_eq!(notifications.get(), 1);
+}
+
+#[gpui::test]
+fn consecutive_splits_are_saved_only_after_the_last_save_delay(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let first = session("first");
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &first.id)]);
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, true);
+    gui.feed(HostMessage::Sessions(vec![first.clone()]));
+    gui.advance_clock(SAVE_DELAY);
+    let path = gui.state.0.join("workspace.json");
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(
+        gui.state.load_layout().root(),
+        Some(Node::Pane(_))
+    ));
+    gui.requests();
+
+    gui.window.simulate_keystrokes("cmd-d");
+    gui.refresh();
+    let (left, right) = (gui.bounds("pane-body-1"), gui.bounds("pane-body-2"));
+    assert!(left.right() < right.left());
+    let gap = SAVE_DELAY / 2;
+    gui.advance_clock(gap);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    gui.window.simulate_keystrokes("cmd-shift-d");
+    gui.refresh();
+    let (top, bottom) = (gui.bounds("pane-body-2"), gui.bounds("pane-body-3"));
+    assert!(top.bottom() < bottom.top());
+    let split_sessions: Vec<_> = gui
+        .requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientMessage::Create { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(split_sessions.len(), 2);
+
+    gui.advance_clock(SAVE_DELAY - gap);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let tick = Duration::from_millis(1);
+    gui.advance_clock(gap - tick);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    gui.advance_clock(tick);
+    let saved = gui.state.load_layout();
+    let Some(Node::Split(split)) = saved
+        .root()
+        .filter(|node| matches!(node, Node::Split(split) if split.axis() == Axis::Horizontal))
+    else {
+        panic!("expected a saved horizontal split, got {:?}", saved.root())
+    };
+    let (left, right) = (split.first(), split.second());
+    let Node::Pane(left) = left else {
+        panic!("expected a pane on the left")
+    };
+    let Node::Split(split) = right else {
+        panic!("expected a vertical split on the right")
+    };
+    assert_eq!(split.axis(), Axis::Vertical);
+    let (top, bottom) = (split.first(), split.second());
+    let (Node::Pane(top), Node::Pane(bottom)) = (top, bottom) else {
+        panic!("expected two panes on the right")
+    };
+    assert_eq!(left.id(), PaneId(1));
+    assert_eq!(left.active_tab().session, first.id);
+    assert_eq!(top.id(), PaneId(2));
+    assert_eq!(top.active_tab().session, split_sessions[0]);
+    assert_eq!(bottom.id(), PaneId(3));
+    assert_eq!(bottom.active_tab().session, split_sessions[1]);
+    assert_eq!(saved.focused(), Some(bottom.id()));
+
+    gui.window.update(|window, _| window.remove_window());
+    gui.window.run_until_parked();
+}
+
+#[gpui::test]
+fn confirmed_quit_saves_the_latest_split_without_waiting_for_the_save_delay(
+    cx: &mut TestAppContext,
+) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let first = session("first");
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &first.id)]);
+    state.store_layout(&workspace);
+
+    let (connect, host) = MemoryHost::pair();
+    let (events, incoming) = async_channel::unbounded();
+    let mut gui = Gui::open_with_host(
+        cx,
+        state,
+        true,
+        Arc::new(move |confirmed, appearance, replaced| {
+            let (connection, _) = connect(confirmed, appearance, replaced)?;
+            Ok((connection, incoming.clone()))
+        }),
+        host,
+    );
+    events
+        .try_send(HostEvent::Message(HostMessage::Sessions(vec![
+            first.clone(),
+        ])))
+        .unwrap();
+    gui.refresh();
+    gui.advance_clock(SAVE_DELAY);
+    let path = gui.state.0.join("workspace.json");
+    let before = fs::read(&path).unwrap();
+    gui.requests();
+
+    let clock = gui.window.executor();
+    let before_split = clock.now();
+    gui.window.simulate_keystrokes("cmd-d");
+    gui.refresh();
+    let split_session = gui
+        .requests()
+        .into_iter()
+        .find_map(|request| match request {
+            ClientMessage::Create { session, .. } => Some(session),
+            _ => None,
+        })
+        .expect("new split shell");
+    gui.window.simulate_keystrokes("cmd-q");
+    assert_eq!(gui.requests(), [ClientMessage::CheckQuit]);
+    events
+        .try_send(HostEvent::Message(HostMessage::QuitPrograms(vec![
+            QuitProgram {
+                program: "editor".into(),
+                cwd: first.cwd,
+            },
+        ])))
+        .unwrap();
+    gui.refresh();
+    assert!(gui.window.has_pending_prompt());
+    gui.window.simulate_prompt_answer("Quit");
+    gui.refresh();
+    assert_eq!(
+        gui.requests(),
+        [ClientMessage::Shutdown {
+            only_if_empty: false
+        }]
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    events
+        .try_send(HostEvent::Message(HostMessage::ShutdownComplete))
+        .unwrap();
+    events
+        .try_send(HostEvent::Disconnected("host shut down".into()))
+        .unwrap();
+    gui.refresh();
+    assert_eq!(clock.now(), before_split);
+    assert_eq!(gui.requests(), []);
+
+    let saved = gui.state.load_layout();
+    let Some(Node::Split(split)) = saved
+        .root()
+        .filter(|node| matches!(node, Node::Split(split) if split.axis() == Axis::Horizontal))
+    else {
+        panic!("expected a saved horizontal split, got {:?}", saved.root())
+    };
+    let (left, right) = (split.first(), split.second());
+    let (Node::Pane(left), Node::Pane(right)) = (left, right) else {
+        panic!("expected two saved panes")
+    };
+    assert_eq!(left.active_tab().session, first.id);
+    assert_eq!(right.active_tab().session, split_session);
+    assert_eq!(saved.focused(), Some(right.id()));
+
+    gui.window.update(|window, _| window.remove_window());
+    gui.window.run_until_parked();
+}
+
+#[gpui::test]
+fn quit_after_a_layout_save_error_can_retry_or_exit(cx: &mut TestAppContext) {
+    for retry in [true, false] {
+        let state = StateDir::new();
+        let first = session("first");
+        let mut workspace = state.load_layout();
+        assign_saved_sessions(&mut workspace, &[(TabId(1), &first.id)]);
+        state.store_layout(&workspace);
+        let (connect, host) = MemoryHost::pair();
+        let (events, incoming) = async_channel::unbounded();
+        let mut gui = Gui::open_with_host(
+            cx,
+            state,
+            true,
+            Arc::new(move |confirmed, appearance, replaced| {
+                let (connection, _) = connect(confirmed, appearance, replaced)?;
+                Ok((connection, incoming.clone()))
+            }),
+            host,
+        );
+        events
+            .try_send(HostEvent::Message(HostMessage::Sessions(vec![first])))
+            .unwrap();
+        gui.refresh();
+        gui.requests();
+        let path = gui.state.0.join("workspace.json");
+        let previous = fs::read(&path).unwrap();
+        let blocked = path.with_extension("json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        gui.window.simulate_keystrokes("cmd-d");
+        gui.refresh();
+        gui.requests();
+        if retry {
+            gui.window.simulate_keystrokes("cmd-q");
+        } else {
+            assert!(!gui.window.simulate_close());
+            gui.refresh();
+        }
+        assert_eq!(gui.requests(), [ClientMessage::CheckQuit]);
+        events
+            .try_send(HostEvent::Message(HostMessage::QuitPrograms(vec![])))
+            .unwrap();
+        gui.refresh();
+        assert_eq!(
+            gui.requests(),
+            [ClientMessage::Shutdown {
+                only_if_empty: false
+            }]
+        );
+        events
+            .try_send(HostEvent::Message(HostMessage::ShutdownComplete))
+            .unwrap();
+        events
+            .try_send(HostEvent::Disconnected("host shut down".into()))
+            .unwrap();
+        gui.refresh();
+
+        gui.bounds("retry-layout-save");
+        gui.bounds("quit-without-saving");
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        if retry {
+            gui.click("retry-layout-save");
+            gui.bounds("retry-layout-save");
+            fs::remove_dir(&blocked).unwrap();
+            gui.click("retry-layout-save");
+            assert_eq!(gui.state.load_layout().panes().len(), 2);
+        } else {
+            gui.click("quit-without-saving");
+            assert_eq!(fs::read(&path).unwrap(), previous);
+        }
+        assert!(gui.window.debug_bounds("retry-layout-save").is_none());
+        assert!(gui.window.debug_bounds("quit-without-saving").is_none());
+        assert!(gui.requests().is_empty());
+        gui.window.update(|window, _| window.remove_window());
+        gui.window.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn fish_session_pastes_and_drops_paths_using_fish_syntax(cx: &mut TestAppContext) {
+    let mut fish = session("fish");
+    fish.shell = "fish".into();
+    let mut gui = Gui::with_tabs(cx, &[fish.clone()]);
+    let grid = gui.attachment(&fish.id);
+    gui.frame(&fish.id, grid, Mode::empty(), false);
+    gui.requests();
+    let paths = gpui::ExternalPaths([PathBuf::from("/tmp/a\nb ${c}")].into_iter().collect());
+    let expected = ClientMessage::Input {
+        session: fish.id.clone(),
+        bytes: br"/tmp/a\x0Ab\ \$\{c\} ".to_vec(),
+    };
+    let position = gui.bounds("pane-body-1").center();
+    gui.window.update(|window, cx| {
+        window.dispatch_event(
+            gpui::FileDropEvent::Entered {
+                position,
+                paths: paths.clone(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    gui.refresh();
+    gui.window.update(|window, cx| {
+        window.dispatch_event(
+            gpui::FileDropEvent::Submit { position }.to_platform_input(),
+            cx,
+        );
+        cx.write_to_clipboard(gpui::ClipboardEntry::ExternalPaths(paths).into());
+    });
+    gui.refresh();
+    let input = |gui: &Gui| {
+        gui.terminal_requests()
+            .into_iter()
+            .filter(|request| matches!(request, ClientMessage::Input { .. }))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(input(&gui), std::slice::from_ref(&expected));
+    gui.window.simulate_keystrokes("cmd-v");
+    gui.refresh();
+    assert_eq!(input(&gui), std::slice::from_ref(&expected));
+
+    fish.shell = "zsh".into();
+    fish.process = Some("fish".into());
+    gui.feed(HostMessage::SessionChanged(Box::new(fish.clone())));
+    gui.window.simulate_keystrokes("cmd-v");
+    gui.refresh();
+    assert_eq!(input(&gui), [expected]);
+
+    fish.shell = "fish".into();
+    fish.process = Some("bash".into());
+    let session = fish.id.clone();
+    gui.feed(HostMessage::SessionChanged(Box::new(fish)));
+    gui.window.simulate_keystrokes("cmd-v");
+    gui.refresh();
+    assert_eq!(
+        input(&gui),
+        [ClientMessage::Input {
+            session,
+            bytes: br"$'/tmp/a\x0A\x62\x20\x24\x7B\x63\x7D' ".to_vec(),
+        }]
+    );
+}
+
+#[gpui::test]
+fn startup_opens_a_workspace_past_the_previous_split_depth(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    for axis in [Axis::Horizontal, Axis::Vertical]
+        .into_iter()
+        .cycle()
+        .take(256)
+    {
+        workspace
+            .split(workspace.focused().unwrap(), axis, START.into())
+            .unwrap();
+    }
+    state.store_layout(&workspace);
+    let mut gui = Gui::open(cx, state, false);
+    assert!(gui.window.debug_bounds("pane-body-1").is_some());
+    assert!(gui.window.debug_bounds("pane-body-257").is_some());
+}
+
+#[gpui::test]
+fn system_quit_saves_final_info_and_keeps_the_last_confirmed_unreported_tab(
+    cx: &mut TestAppContext,
+) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let first = session("first");
+    let second = session("second");
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &first.id)]);
+    workspace.add_tab(Some(PaneId(1)), second.id.clone(), None, TabState::Live);
+    state.store_layout(&workspace);
+
+    let (connect, host) = MemoryHost::pair();
+    let (events, incoming) = async_channel::unbounded();
+    let mut gui = Gui::open_with_host(
+        cx,
+        state,
+        true,
+        Arc::new(move |confirmed, appearance, replaced| {
+            let (connection, _) = connect(confirmed, appearance, replaced)?;
+            Ok((connection, incoming.clone()))
+        }),
+        host,
+    );
+    events
+        .try_send(HostEvent::Message(HostMessage::Sessions(vec![
+            first.clone(),
+            second.clone(),
+        ])))
+        .unwrap();
+    gui.refresh();
+    gui.requests();
+
+    let final_restore = Restore {
+        cwd: "/gui/final".into(),
+        resume: Some(Resume {
+            cwd: "/gui/command".into(),
+            line: "editor notes".into(),
+            program_name: Some("editor".into()),
+            submit: false,
+        }),
+    };
+    let mut final_info = first;
+    final_info.cwd = Some(final_restore.cwd.clone());
+    final_info.resume = final_restore.resume.clone();
+    gui.window
+        .executor()
+        .spawn(async move {
+            events
+                .try_send(HostEvent::Message(HostMessage::FinalSessionInfo(Box::new(
+                    final_info,
+                ))))
+                .unwrap();
+            events
+                .try_send(HostEvent::Disconnected("host closed".into()))
+                .unwrap();
+        })
+        .detach();
+    cx.quit();
+
+    assert_eq!(
+        gui.requests(),
+        [ClientMessage::Shutdown {
+            only_if_empty: false
+        }]
+    );
+    let saved = gui.state.load_layout();
+    let pane = saved.pane(PaneId(1)).unwrap();
+    assert_eq!(pane.tabs()[0].restore, Some(final_restore));
+    assert_eq!(
+        pane.tabs()[1].restore,
+        Some(Restore::shell_in(second.cwd.unwrap()))
+    );
+}
+
+#[gpui::test]
+fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_repository(
+    cx: &mut TestAppContext,
+) {
+    use fief_external::developer_caches::CacheTools;
+    use std::{fs::FileTimes, time::SystemTime};
+
+    let state = StateDir::new();
+    let home = state.0.canonicalize().unwrap();
+    let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+    let make_target = |project: &str| {
+        let project = home.join(project);
+        let target = project.join("target");
+        fs::create_dir_all(&target).unwrap();
+        for (name, contents) in [
+            (
+                "CACHEDIR.TAG",
+                "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
+            ),
+            (".rustc_info.json", "{}"),
+        ] {
+            let path = target.join(name);
+            fs::write(&path, contents).unwrap();
+            fs::File::open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_accessed(old).set_modified(old))
+                .unwrap();
+        }
+        fs::File::open(&target).unwrap().set_modified(old).unwrap();
+        target
+    };
+    let chosen = make_target("a");
+    let other = make_target("b");
+    let recent = make_target("c");
+    fs::File::open(recent.join(".rustc_info.json"))
+        .unwrap()
+        .set_times(FileTimes::new().set_accessed(SystemTime::now()))
+        .unwrap();
+    let project = chosen.parent().unwrap();
+    let source = project.join("src");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(project.join(".git")).unwrap();
+    let mut session = session("cache-cleanup");
+    session.cwd = Some(source);
+    let mut workspace = state.load_layout();
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &session.id)]);
+    state.store_layout(&workspace);
+    let (connect_host, host) = MemoryHost::pair();
+    let main = cx.update(|cx| {
+        let main = open_main_window(cx, &state, false, connect_host);
+        cx.global_mut::<SettingsGlobal>()
+            .0
+            .caches
+            .search_folders
+            .push(home.clone());
+        crate::developer_caches::initialize(main, CacheTools::new(home, Vec::new()), cx);
+        main
+    });
+    let main_window: AnyWindowHandle = main.into();
+    host.send(HostMessage::Sessions(vec![session.clone()]));
+    cx.run_until_parked();
+    cx.dispatch_action(main_window, crate::actions::ReviewCaches);
+    cx.run_until_parked();
+    let cleanup = cx
+        .windows()
+        .into_iter()
+        .find(|window| *window != main_window)
+        .unwrap();
+    let mut window = VisualTestContext::from_window(cleanup, cx);
+    let frame = |window: &mut VisualTestContext| {
+        window.run_until_parked();
+        window.update(|window, cx| window.simulate_next_frame(cx));
+        window.run_until_parked();
+    };
+    let click = |window: &mut VisualTestContext, selector| {
+        let position = window.debug_bounds(selector).unwrap().center();
+        window.simulate_mouse_move(position, None, Modifiers::none());
+        window.simulate_click(position, Modifiers::none());
+        frame(window);
+    };
+    frame(&mut window);
+    assert!(window.debug_bounds("cache-row-0").is_some());
+    assert!(window.debug_bounds("cache-row-1").is_some());
+    assert!(window.debug_bounds("cache-row-2").is_none());
+    click(&mut window, "delete-caches");
+    assert!(!window.has_pending_prompt());
+    click(&mut window, "select-cache-0");
+    click(&mut window, "delete-caches");
+    let (title, _) = window
+        .pending_prompt()
+        .expect("cache deletion confirmation");
+    assert_eq!(title, "Delete 1 selected cache item?");
+    assert!(chosen.exists());
+    window.simulate_prompt_answer("Cancel");
+    frame(&mut window);
+    assert!(chosen.exists());
+
+    click(&mut window, "delete-caches");
+    let mut inside_cache = session.clone();
+    inside_cache.cwd = Some(chosen.clone());
+    host.send(HostMessage::SessionChanged(Box::new(inside_cache)));
+    frame(&mut window);
+    window.simulate_prompt_answer("Delete");
+    frame(&mut window);
+    assert!(!chosen.exists());
+    assert!(other.exists());
+    assert!(recent.exists());
+    assert!(window.debug_bounds("cache-row-1").is_none());
+    assert!(window.debug_bounds("cache-row-0").is_some());
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn clicking_disk_space_opens_the_cache_window(cx: &mut TestAppContext) {
+    let folder = StateDir::new();
+    let mut active = session("disk-space");
+    active.cwd = Some(folder.0.clone());
+    let mut gui = Gui::with_tabs(cx, &[active]);
+    let main = cx.windows()[0];
+    let handle = main.downcast::<Root>().unwrap();
+    cx.update(|cx| {
+        crate::developer_caches::initialize(
+            handle,
+            fief_external::developer_caches::CacheTools::new(folder.0.clone(), Vec::new()),
+            cx,
+        );
+    });
+
+    gui.click("status-disk-space");
+    let mut cache = cache_window(cx, main);
+    assert!(cache.debug_bounds("automatic-cache-cleanup").is_some());
+    gui.click("status-disk-space");
+    assert_eq!(cx.windows().len(), 2);
+}
+
+fn cache_window(cx: &mut TestAppContext, main: AnyWindowHandle) -> VisualTestContext {
+    let cache = cx
+        .windows()
+        .into_iter()
+        .find(|window| *window != main)
+        .expect("the cache window should open");
+    let mut cache = VisualTestContext::from_window(cache, cx);
+    cache.run_until_parked();
+    cache.update(|window, cx| window.simulate_next_frame(cx));
+    cache
+}
+
+#[gpui::test]
+fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let main = cx.update(|cx| {
+        let main = open_main_window(cx, &state, false, connect_host);
+        crate::developer_caches::initialize(
+            main,
+            fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
+            cx,
+        );
+        main.into()
+    });
+    cx.dispatch_action(main, crate::actions::ReviewCaches);
+    let mut cache = cache_window(cx, main);
+    let settings_handle = cx.update(|cx| {
+        let windows = cx.windows();
+        settings::open(cx);
+        cx.windows()
+            .into_iter()
+            .find(|window| !windows.contains(window))
+            .expect("the Settings window should open")
+    });
+    let mut settings = VisualTestContext::from_window(settings_handle, cx);
+    settings.simulate_resize(size(px(560.), px(1200.)));
+    let click = |cache: &mut VisualTestContext, selector| {
+        let point = cache.debug_bounds(selector).unwrap().center();
+        cache.simulate_mouse_move(point, None, Modifiers::none());
+        cache.simulate_click(point, Modifiers::none());
+        cache.run_until_parked();
+        cache.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    assert!(cache.debug_bounds("automatic-trash-empty").is_some());
+    assert!(cache.debug_bounds("trash-period-count").is_some());
+    for selector in [
+        "trash-period-Hours",
+        "trash-period-Days",
+        "trash-period-Weeks",
+        "trash-period-Months",
+        "trash-period-Years",
+    ] {
+        assert!(cache.debug_bounds(selector).is_some());
+    }
+    click(&mut cache, "automatic-cache-cleanup");
+    let path = state.0.join("settings.json");
+    let load = || {
+        let Loaded::Saved(settings) = Settings::load(&path).unwrap() else {
+            panic!("the cache window should save to settings.json");
+        };
+        settings
+    };
+    assert!(load().caches.automatic);
+    click(&mut cache, "trash-period-Weeks");
+    click(&mut cache, "trash-period-count");
+    cache.simulate_keystrokes("cmd-a");
+    cache.simulate_input("0");
+    cache.update(|window, cx| window.simulate_next_frame(cx));
+    click(&mut cache, "apply-trash-period");
+    assert_eq!(
+        load().trash.period,
+        fief_model::trash::TrashPeriod::default()
+    );
+
+    click(&mut cache, "trash-period-count");
+    cache.simulate_keystrokes("cmd-a");
+    cache.simulate_input("12");
+    cache.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(load().trash.period.count.get(), 30);
+    click(&mut cache, "apply-trash-period");
+    let saved = load();
+    assert!(saved.caches.automatic);
+    assert_eq!(saved.trash.period.unit, fief_model::trash::TrashUnit::Weeks);
+    assert_eq!(saved.trash.period.count.get(), 12);
+    assert!(!saved.trash.automatic);
+
+    settings.run_until_parked();
+    settings.update(|window, cx| window.simulate_next_frame(cx));
+    click(&mut settings, "trash-period-count");
+    settings.simulate_keystrokes("cmd-right");
+    settings.simulate_input("3");
+    settings.update(|window, cx| window.simulate_next_frame(cx));
+    click(&mut settings, "apply-trash-period");
+    let saved = load();
+    assert_eq!(saved.trash.period.count.get(), 123);
+    assert_eq!(saved.trash.period.unit, fief_model::trash::TrashUnit::Weeks);
+}
+
+#[gpui::test]
+fn enabling_automatic_trash_empty_saves_the_visible_period(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let handle = cx.update(|cx| {
+        let main = open_main_window(cx, &state, false, connect_host).into();
+        settings::open(cx);
+        cx.windows()
+            .into_iter()
+            .find(|window| *window != main)
+            .unwrap()
+    });
+    let mut settings = VisualTestContext::from_window(handle, cx);
+    settings.simulate_resize(size(px(560.), px(1200.)));
+    let frame = |settings: &mut VisualTestContext| {
+        settings.run_until_parked();
+        settings.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    frame(&mut settings);
+    let click = |settings: &mut VisualTestContext, selector| {
+        let point = settings.debug_bounds(selector).unwrap().center();
+        settings.simulate_mouse_move(point, None, Modifiers::none());
+        settings.simulate_click(point, Modifiers::none());
+        frame(settings);
+    };
+    let current = |settings: &mut VisualTestContext| {
+        settings.update(|_, cx| cx.global::<SettingsGlobal>().0.trash)
+    };
+
+    click(&mut settings, "trash-period-Weeks");
+    click(&mut settings, "trash-period-count");
+    settings.simulate_keystrokes("cmd-a");
+    settings.simulate_input("0");
+    frame(&mut settings);
+    click(&mut settings, "automatic-trash-empty");
+    assert_eq!(
+        current(&mut settings),
+        fief_model::trash::TrashSettings::default()
+    );
+
+    click(&mut settings, "trash-period-count");
+    settings.simulate_keystrokes("cmd-a");
+    settings.simulate_input("12");
+    frame(&mut settings);
+    assert_eq!(
+        current(&mut settings),
+        fief_model::trash::TrashSettings::default()
+    );
+    click(&mut settings, "automatic-trash-empty");
+    let Loaded::Saved(saved) = Settings::load(&state.0.join("settings.json")).unwrap() else {
+        panic!("enabling automatic Trash emptying should save the settings");
+    };
+    assert_eq!(current(&mut settings), saved.trash);
+    assert!(saved.trash.automatic);
+    assert_eq!(saved.trash.period.count.get(), 12);
+    assert_eq!(saved.trash.period.unit, fief_model::trash::TrashUnit::Weeks);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn trash_deletion_failure_and_read_permission_have_distinct_settings_messages(
+    cx: &mut TestAppContext,
+) {
+    use crate::trash_cleanup;
+    use fief_external::trash::TrashReport;
+
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let handle = cx.update(|cx| {
+        let main = open_main_window(cx, &state, false, connect_host).into();
+        trash_cleanup::initialize(cx);
+        settings::open(cx);
+        cx.global_mut::<SettingsGlobal>().0.trash.automatic = true;
+        cx.windows()
+            .into_iter()
+            .find(|window| *window != main)
+            .unwrap()
+    });
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.simulate_resize(size(px(560.), px(1200.)));
+    for (report, failure, permission_denied) in [
+        (
+            TrashReport {
+                deletion_errors: vec!["item: Operation not permitted".into()],
+                ..TrashReport::default()
+            },
+            true,
+            false,
+        ),
+        (
+            TrashReport {
+                permission_denied: true,
+                ..TrashReport::default()
+            },
+            false,
+            true,
+        ),
+        (TrashReport::default(), false, false),
+    ] {
+        view.update(|_, cx| trash_cleanup::publish_report(report, cx));
+        view.run_until_parked();
+        view.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(
+            view.debug_bounds("trash-cleanup-failure").is_some(),
+            failure
+        );
+        assert_eq!(
+            view.debug_bounds("trash-permission-denied").is_some(),
+            permission_denied
+        );
+    }
+}
+
+#[gpui::test]
+fn review_caches_notification_response_opens_the_cache_window(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let (send, receive) = async_channel::unbounded();
+    let main = cx.update(|cx| {
+        let main = open_main_window_with_responses(cx, &state, false, connect_host, receive);
+        crate::developer_caches::initialize(
+            main,
+            fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
+            cx,
+        );
+        main.into()
+    });
+    send.try_send(NotificationResponse::ReviewCaches).unwrap();
+    cx.run_until_parked();
+    let mut cache = cache_window(cx, main);
+    assert!(cache.debug_bounds("automatic-cache-cleanup").is_some());
+    send.try_send(NotificationResponse::ReviewCaches).unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+}
