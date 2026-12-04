@@ -111,7 +111,7 @@ impl Render for TrashControls {
         } else {
             button_box("apply-trash-period".into(), "Apply").text_color(hsla(theme.text_muted))
         };
-        div()
+        let controls = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -133,15 +133,30 @@ impl Render for TrashControls {
                     } else {
                         saved.period
                     };
-                    view.error =
-                        preferences::save_change(
-                            |settings| settings.trash = TrashSettings { automatic, period },
-                            cx,
-                        )
-                        .err();
+                    view.error = preferences::save_change(
+                        |settings| settings.trash = TrashSettings { automatic, period },
+                        cx,
+                    )
+                    .err();
                     cx.notify();
                 }),
-            ))
+            ));
+        #[cfg(target_os = "macos")]
+        let controls = controls.child(
+            div()
+                .debug_selector(|| "trash-full-disk-access-note".into())
+                .w_full()
+                .min_w_0()
+                .text_size(px(12.))
+                .text_color(hsla(theme.text_muted))
+                .child(
+                    "Fief needs Full Disk Access to see when items were moved to the Trash. \
+                     Full Disk Access also covers other protected data, such as Mail and Messages. \
+                     To remove items after 30 days without it, turn on \
+                     “Remove items from the Trash after 30 days” in Finder’s Advanced settings (press ⌘, in Finder).",
+                ),
+        );
+        controls
             .child(
                 div()
                     .flex()

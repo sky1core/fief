@@ -5451,9 +5451,15 @@ fn trash_permission_denial_offers_full_disk_access_settings_in_both_windows(
         (main, settings)
     });
     let mut settings = VisualTestContext::from_window(settings_handle, cx);
-    settings.simulate_resize(size(px(560.), px(1200.)));
     cx.run_until_parked();
     assert_eq!(cx.opened_url(), None);
+    settings.update(|window, cx| window.simulate_next_frame(cx));
+    settings.simulate_event(ScrollWheelEvent {
+        position: point(px(10.), px(100.)),
+        delta: ScrollDelta::Lines(point(0., -200.)),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
     click_full_disk_access_settings(&mut settings);
     assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
 
