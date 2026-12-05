@@ -10,7 +10,7 @@ use fief_core::{
     theme::Appearance,
 };
 use fief_external::{conversation::ConversationReader, shell_integration::ShellIntegration};
-use metadata::{ConversationRead, ForegroundProbe};
+use metadata::ConversationRead;
 use pty_io::PtyInputQueue;
 use restore::Restoring;
 use std::{
@@ -66,7 +66,6 @@ pub(crate) struct Session {
     input: Mutex<Option<PtyInputQueue>>,
     shell_exited: Mutex<bool>,
     finalizing_pty: Mutex<bool>,
-    foreground_probe: Mutex<ForegroundProbe>,
     restoring: Mutex<Option<Restoring>>,
     typed: AtomicBool,
     stop: UnixStream,
@@ -203,7 +202,6 @@ pub(crate) mod tests {
             input: Mutex::default(),
             shell_exited: Mutex::default(),
             finalizing_pty: Mutex::default(),
-            foreground_probe: Mutex::default(),
             restoring: Mutex::default(),
             typed: Default::default(),
             stop,

@@ -4,8 +4,8 @@ mod tools;
 
 pub use docker::{DockerCache, DockerEngine};
 pub use files::{
-    CacheRemovalError, DirectoryCache, DirectoryKind, DirectoryUsage, GoBuildCache, rust_caches,
-    xcode_caches,
+    CacheRemovalError, DirectoryCache, DirectoryCleanup, DirectoryKind, DirectoryUsage,
+    GoBuildCache, RunningCachePrograms, rust_caches, xcode_caches,
 };
 pub use tools::{CacheTools, GoCaches};
 

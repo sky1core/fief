@@ -148,6 +148,15 @@ pub fn process_executable(pid: i32) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
 }
 
+pub(crate) fn executable_paths() -> Option<Vec<PathBuf>> {
+    const PROC_ALL_PIDS: u32 = 1;
+    let pids = listed_pids(PROC_ALL_PIDS, 0)?;
+    if pids.is_empty() {
+        return None;
+    }
+    Some(pids.into_iter().filter_map(process_executable).collect())
+}
+
 pub fn child_terminals(parent: i32) -> Option<Vec<ProcessTerminal>> {
     const PROC_PPID_ONLY: u32 = 6;
     Some(

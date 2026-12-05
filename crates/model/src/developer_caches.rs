@@ -1,11 +1,10 @@
 use fief_external::developer_caches::{
-    CacheTools, DirectoryCache, DirectoryKind, DirectoryUsage, DockerCache, DockerEngine,
-    GoBuildCache, rust_caches, xcode_caches,
+    CacheTools, DirectoryCache, DirectoryCleanup, DirectoryKind, DirectoryUsage, DockerCache,
+    DockerEngine, GoBuildCache, RunningCachePrograms, rust_caches, xcode_caches,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::File,
     io,
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -126,8 +125,16 @@ impl CacheScan {
             .collect::<Vec<_>>();
 
         progress(CacheKind::Rust);
+        let mut running = None;
         rust_caches(home, &roots, RUST_SEARCH_DEPTH, |path| {
-            candidates.extend(Self::directory_candidate(DirectoryKind::Rust, path, cutoff));
+            if let Some(candidate) = Self::directory_candidate(DirectoryKind::Rust, path, cutoff)
+                && running
+                    .get_or_insert_with(RunningCachePrograms::read)
+                    .as_ref()
+                    .is_ok_and(|programs| !cache_has_running_program(programs, path))
+            {
+                candidates.push(candidate);
+            }
         });
 
         progress(CacheKind::GoBuild);
@@ -241,7 +248,7 @@ impl CacheScan {
                 DeletionTarget::Directory {
                     cache: current,
                     usage,
-                    _locks: locks,
+                    cleanup: locks,
                 }
             }
             Target::GoBuild(cache) => DeletionTarget::GoBuild(cache),
@@ -268,7 +275,7 @@ enum DeletionTarget {
     Directory {
         cache: DirectoryCache,
         usage: DirectoryUsage,
-        _locks: Vec<File>,
+        cleanup: DirectoryCleanup,
     },
     GoBuild(GoBuildCache),
     Docker {
@@ -306,27 +313,40 @@ impl PreparedDeletion {
     }
 
     pub fn delete(self) -> DeletionResult {
-        let (bytes, error) = match &self.target {
-            DeletionTarget::Directory { cache, usage, .. } => {
+        let (bytes, error) = match self.target {
+            DeletionTarget::Directory {
+                cache,
+                usage,
+                cleanup,
+            } => {
                 let remove = match cache.kind {
-                    DirectoryKind::GoModules => match measure_directory(cache, self.cutoff) {
+                    DirectoryKind::GoModules => match measure_directory(&cache, self.cutoff) {
                         Some(current) if current.bytes > 0 => self
                             .tools
-                            .clean_go_modules(cache)
+                            .clean_go_modules(&cache)
                             .map(|removed| removed.then_some(current.bytes))
                             .map_err(Into::into),
                         _ => Ok(None),
                     },
-                    _ => cache.remove_tree(usage, |time| time < self.cutoff),
+                    DirectoryKind::Rust => match RunningCachePrograms::read() {
+                        Ok(programs) if !cache_has_running_program(&programs, &cache.path) => {
+                            cache.remove_tree(&usage, cleanup, |time| time < self.cutoff)
+                        }
+                        Ok(_) => Ok(None),
+                        Err(error) => Err(error.into()),
+                    },
+                    DirectoryKind::Xcode => {
+                        cache.remove_tree(&usage, cleanup, |time| time < self.cutoff)
+                    }
                 };
                 match remove {
                     Ok(bytes) => (bytes, None),
                     Err(error) => (error.freed_bytes, Some(error.error)),
                 }
             }
-            DeletionTarget::GoBuild(cache) => delete_go_build(cache, self.cutoff),
+            DeletionTarget::GoBuild(cache) => delete_go_build(&cache, self.cutoff),
             DeletionTarget::Docker { engine, ids } => {
-                let report = engine.prune(|| docker_until(SystemTime::now(), self.cutoff), ids);
+                let report = engine.prune(|| docker_until(SystemTime::now(), self.cutoff), &ids);
                 (report.bytes, report.error)
             }
         };
@@ -370,6 +390,10 @@ impl CleanupReport {
 fn measure_directory(cache: &DirectoryCache, cutoff: SystemTime) -> Option<DirectoryUsage> {
     let usage = cache.measure(|time| time < cutoff)?;
     usage.last_used.is_some().then_some(usage)
+}
+
+fn cache_has_running_program(programs: &RunningCachePrograms, root: &Path) -> bool {
+    programs.paths().iter().any(|path| path.starts_with(root))
 }
 
 fn go_cutoff(cutoff: SystemTime) -> SystemTime {
@@ -483,7 +507,7 @@ mod tests {
     use super::*;
     use std::{env, fs};
 
-    use std::os::unix::fs::PermissionsExt;
+    use std::{fs::File, os::unix::fs::PermissionsExt};
 
     struct TempDirectory(PathBuf);
 
@@ -503,17 +527,22 @@ mod tests {
 
     fn old_target(root: &Path, old: SystemTime) -> PathBuf {
         let target = root.join("target");
-        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(target.join("debug")).unwrap();
         for (name, contents) in [
             (
                 "CACHEDIR.TAG",
                 "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
             ),
             (".rustc_info.json", "{}"),
+            ("debug/.cargo-lock", ""),
+            ("debug/.cargo-build-lock", ""),
+            ("debug/artifact", "cache"),
         ] {
             write_old(&target.join(name), contents, old);
         }
-        File::open(&target).unwrap().set_modified(old).unwrap();
+        for dir in [target.join("debug"), target.clone()] {
+            File::open(dir).unwrap().set_modified(old).unwrap();
+        }
         target
     }
 
@@ -612,6 +641,63 @@ mod tests {
     }
 
     #[test]
+    fn a_running_cache_program_with_old_timestamps_blocks_scan_and_deletion() {
+        use std::{
+            io,
+            process::{Command, Stdio},
+        };
+
+        const WAIT_FOR_STDIN: &str = "FIEF_CACHE_TEST_WAIT_FOR_STDIN";
+        if env::var_os(WAIT_FOR_STDIN).is_some() {
+            io::copy(&mut io::stdin().lock(), &mut io::sink()).unwrap();
+            return;
+        }
+
+        let temp = TempDirectory::new();
+        let now = SystemTime::now();
+        let old = now - DAY * 8;
+        let target = old_target(&temp.0.join("project"), old);
+        let binary = target.join("debug/bin");
+        fs::copy(env::current_exe().unwrap(), &binary).unwrap();
+        let file = File::open(&binary).unwrap();
+        let old_times = fs::FileTimes::new().set_modified(old).set_accessed(old);
+        file.set_times(old_times).unwrap();
+        File::open(target.join("debug"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let scan = CacheScan::new(
+            CacheTools::new(temp.0.clone(), vec![]),
+            CacheSettings::default(),
+            vec![temp.0.clone()],
+        );
+        let candidate = scan.scan(now, |_| {}).pop().unwrap();
+        let prepared = scan.prepare_delete(candidate, now).unwrap();
+        let mut child = Command::new(&binary)
+            .args([
+                "--exact",
+                "developer_caches::tests::a_running_cache_program_with_old_timestamps_blocks_scan_and_deletion",
+            ])
+            .env(WAIT_FOR_STDIN, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        file.set_times(old_times).unwrap();
+        let candidates = scan.scan(now, |_| {});
+        let mut report = CleanupReport::default();
+        report.record(prepared.delete());
+        assert!(child.wait().unwrap().success());
+
+        assert!(candidates.is_empty());
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors.is_empty());
+        assert!(binary.is_file());
+        file.set_times(old_times).unwrap();
+        assert_eq!(scan.scan(now, |_| {}).len(), 1);
+    }
+
+    #[test]
     fn automatic_deletion_rechecks_access_time_against_the_new_retention_after_preparing() {
         let temp = TempDirectory::new();
         let now = SystemTime::now();
@@ -643,7 +729,9 @@ mod tests {
         );
         assert!(report.deleted.contains_key(&CacheKind::Rust));
         assert!(report.errors.is_empty());
-        assert!(!target.exists());
+        assert!(!target.join("debug/artifact").exists());
+        assert!(target.join("debug/.cargo-lock").is_file());
+        assert!(scan.scan(now, |_| {}).is_empty());
     }
 
     #[test]

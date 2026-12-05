@@ -8095,19 +8095,25 @@ fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_reposit
     use fief_external::developer_caches::CacheTools;
     use std::{fs::FileTimes, time::SystemTime};
 
+    const ARTIFACT: &str = "debug/artifact";
+
     let state = StateDir::new();
     let home = state.0.canonicalize().unwrap();
     let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
     let make_target = |project: &str| {
         let project = home.join(project);
         let target = project.join("target");
-        fs::create_dir_all(&target).unwrap();
+        let profile = target.join("debug");
+        fs::create_dir_all(&profile).unwrap();
         for (name, contents) in [
             (
                 "CACHEDIR.TAG",
                 "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
             ),
             (".rustc_info.json", "{}"),
+            ("debug/.cargo-lock", ""),
+            ("debug/.cargo-build-lock", ""),
+            (ARTIFACT, "cache"),
         ] {
             let path = target.join(name);
             fs::write(&path, contents).unwrap();
@@ -8116,7 +8122,9 @@ fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_reposit
                 .set_times(FileTimes::new().set_accessed(old).set_modified(old))
                 .unwrap();
         }
-        fs::File::open(&target).unwrap().set_modified(old).unwrap();
+        for dir in [&profile, &target] {
+            fs::File::open(dir).unwrap().set_modified(old).unwrap();
+        }
         target
     };
     let chosen = make_target("a");
@@ -8179,10 +8187,10 @@ fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_reposit
         .pending_prompt()
         .expect("cache deletion confirmation");
     assert_eq!(title, "Delete 1 selected cache item?");
-    assert!(chosen.exists());
+    assert!(chosen.join(ARTIFACT).is_file());
     window.simulate_prompt_answer("Cancel");
     frame(&mut window);
-    assert!(chosen.exists());
+    assert!(chosen.join(ARTIFACT).is_file());
 
     click(&mut window, "delete-caches");
     let mut inside_cache = session.clone();
@@ -8191,9 +8199,10 @@ fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_reposit
     frame(&mut window);
     window.simulate_prompt_answer("Delete");
     frame(&mut window);
-    assert!(!chosen.exists());
-    assert!(other.exists());
-    assert!(recent.exists());
+    assert!(!chosen.join(ARTIFACT).exists());
+    assert!(chosen.join("debug/.cargo-lock").is_file());
+    assert!(other.join(ARTIFACT).is_file());
+    assert!(recent.join(ARTIFACT).is_file());
     assert!(window.debug_bounds("cache-row-1").is_none());
     assert!(window.debug_bounds("cache-row-0").is_some());
 }

@@ -2383,32 +2383,52 @@ fn close_ends_an_idle_shell_and_is_refused_while_a_program_runs() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn close_and_quit_checks_ignore_a_blocked_claude_registration() {
-    let mut host = TestHost::start_process(
+fn host_with_read_gate(
+    target: &str,
+    operation: &str,
+    thread: Option<&str>,
+    zdotdir: Option<&str>,
+    prepare: impl FnOnce(&Path),
+) -> TestHost {
+    TestHost::start_process(
         |dir| {
             let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/block-read.c");
             assert!(
                 Command::new("/usr/bin/clang")
-                    .args(["-dynamiclib", "-o"])
+                    .args(["-dynamiclib", "-Wall", "-Wextra", "-Werror", "-o"])
                     .arg(dir.join("block-read.dylib"))
                     .arg(source)
                     .status()
                     .unwrap()
                     .success()
             );
+            prepare(dir);
         },
         |socket| {
             let dir = socket.parent().unwrap().parent().unwrap();
-            host_process_command(socket)
+            let mut command = host_process_command(socket);
+            command
                 .env("DYLD_INSERT_LIBRARIES", dir.join("block-read.dylib"))
-                .env("FIEF_TEST_READ_TARGET", dir.join("claude-config/sessions"))
+                .env("FIEF_TEST_READ_TARGET", dir.join(target))
+                .env("FIEF_TEST_READ_OPERATION", operation)
                 .env("FIEF_TEST_READ_ENTERED", dir.join("read-entered"))
                 .env("FIEF_TEST_READ_RELEASE", dir.join("read-release"))
-                .spawn()
-                .unwrap()
+                .env_remove("FIEF_TEST_READ_THREAD");
+            if let Some(thread) = thread {
+                command.env("FIEF_TEST_READ_THREAD", thread);
+            }
+            if let Some(zdotdir) = zdotdir {
+                command.env(ZSH_ENV, zdotdir);
+            }
+            command.spawn().unwrap()
         },
-    );
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_and_quit_checks_ignore_a_blocked_claude_registration() {
+    let mut host = host_with_read_gate("claude-config/sessions", "read", None, None, |_| {});
     let project = host.folder("blocked-registration");
     let bin = host.folder("bin");
     let config = host.folder("claude-config");
@@ -3264,29 +3284,252 @@ fn codex_title_selects_a_conversation_without_an_open_rollout() {
 
 #[cfg(target_os = "macos")]
 fn start_codex_host() -> TestHost {
-    TestHost::start_prepared(Some("zsh"), |dir| {
-        write_startup_files(
-            dir,
-            &[(
-                "zsh/.zshrc",
-                "export PS1='$ '; export PATH=\"$HOME/bin:$PATH\"\n",
-            )],
-        );
-        let bin = dir.join("bin");
-        fs::create_dir(&bin).unwrap();
-        let compiled = Command::new("/usr/bin/clang")
-            .args(["-std=c17", "-Wall", "-Wextra", "-Werror"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex.c"))
-            .arg("-o")
-            .arg(bin.join("codex"))
-            .output()
-            .unwrap();
-        assert!(
-            compiled.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
-    })
+    TestHost::start_prepared(Some("zsh"), prepare_codex_fixture)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_codex_fixture(dir: &Path) {
+    write_startup_files(
+        dir,
+        &[(
+            "zsh/.zshrc",
+            "export PS1='$ '; export PATH=\"$HOME/bin:$PATH\"\n",
+        )],
+    );
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let compiled = Command::new("/usr/bin/clang")
+        .args(["-std=c17", "-Wall", "-Wextra", "-Werror"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex.c"))
+        .arg("-o")
+        .arg(bin.join("codex"))
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn write_codex_rollout(project: &Path, file: &str, thread: &str) {
+    let header = format!(
+        r#"{{"type":"session_meta","payload":{{"id":"{thread}","cwd":{project:?},"originator":"codex-tui"}}}}"#
+    );
+    fs::write(project.join(file), format!("{header}\n")).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn receive_final_info(client: &mut Client, deadline: Instant) -> Option<Box<SessionInfo>> {
+    while let Some(message) =
+        client.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        match message {
+            HostMessage::FinalSessionInfo(info) => return Some(info),
+            HostMessage::ShutdownComplete | HostMessage::ShutdownIncomplete(_) => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_blocked_codex_rollout_does_not_delay_another_final_info_or_prevent_shutdown() {
+    use std::io::Write;
+
+    const BLOCKED_ID: &str = "019abcde-f012-7abc-8def-0123456789ab";
+    const FIRST_ID: &str = "019abcde-f012-7abc-8def-0123456789ac";
+    const LATEST_ID: &str = "019abcde-f012-7abc-8def-0123456789ad";
+    let mut host = host_with_read_gate(
+        "blocked/rollout-old.jsonl",
+        "read",
+        Some("final session probe"),
+        Some("zsh"),
+        prepare_codex_fixture,
+    );
+    let blocked_dir = host.folder("blocked");
+    let responsive_dir = host.folder("responsive");
+    write_codex_rollout(&blocked_dir, "rollout-old.jsonl", BLOCKED_ID);
+    write_codex_rollout(&responsive_dir, "rollout-first.jsonl", FIRST_ID);
+    write_codex_rollout(&responsive_dir, "rollout-latest.jsonl", LATEST_ID);
+    let output_gate_path = blocked_dir.join("codex-output-gate");
+    let fifo = CString::new(output_gate_path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut output_gate = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(output_gate_path)
+        .unwrap();
+
+    let (mut client, _) = host.connect();
+    let blocked = client.create_with(&blocked_dir, None);
+    let responsive = client.create(&responsive_dir);
+    for (session, command, file, thread) in [
+        (
+            &blocked.id,
+            "trap '' HUP; codex\r",
+            "rollout-old.jsonl",
+            BLOCKED_ID,
+        ),
+        (&responsive, "codex\r", "rollout-first.jsonl", FIRST_ID),
+    ] {
+        client.attach(session);
+        client.input(session, command);
+        client.wait_screen(session, "Codex ready", |screen| {
+            screen.has_line("codex ready")
+        });
+        client.input(session, &format!("open {file}\n"));
+        client.wait_info(session, "the confirmed Codex conversation", |info| {
+            info.resume.as_ref().is_some_and(|resume| {
+                resume.line == format!("codex resume {thread}") && resume.submit
+            })
+        });
+    }
+    let codex = Command::new("/usr/bin/pgrep")
+        .args(["-P", &blocked.pid.to_string(), "-x", "codex"])
+        .output()
+        .unwrap();
+    assert!(codex.status.success());
+    let codex_pid: i32 = String::from_utf8(codex.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::getpgid(codex_pid) }, codex_pid);
+    client.input(&blocked.id, "output\nmark\n");
+    client.input(&responsive, "open rollout-latest.jsonl\nmark\n");
+    wait_for_file(&responsive_dir.join("codex-marker"), "1");
+    let requested = Instant::now();
+    client.send(ClientMessage::Shutdown {
+        only_if_empty: false,
+    });
+    wait_for_file(&host.dir.join("read-entered"), "1");
+    output_gate.write_all(b"1").unwrap();
+    drop(output_gate);
+    wait_for_file(&blocked_dir.join("codex-marker"), "1");
+    let info = receive_final_info(&mut client, requested + Duration::from_secs(2));
+    let deadline = requested + Duration::from_millis(3750);
+    let processes_ended = loop {
+        let still_running = [blocked.pid as i32, codex_pid].into_iter().any(|pid| {
+            let running = unsafe { libc::kill(pid, 0) } == 0;
+            if !running {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+            }
+            running
+        });
+        if !still_running || Instant::now() >= deadline {
+            break !still_running;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    fs::write(host.dir.join("read-release"), []).unwrap();
+    let info = info.expect(
+        "the responsive Codex session did not report final info while the other read was blocked",
+    );
+    assert_eq!(info.id, responsive);
+    assert_eq!(info.cwd.as_ref(), Some(&responsive_dir));
+    assert!(info.resume.as_ref().is_some_and(|resume| {
+        resume.line == format!("codex resume {LATEST_ID}")
+            && resume.cwd == responsive_dir
+            && resume.submit
+    }));
+    assert!(
+        processes_ended,
+        "the blocked read kept a session process alive past the shutdown grace"
+    );
+    client.wait_for("shutdown completed", |message| match message {
+        HostMessage::FinalSessionInfo(info) if info.id == blocked.id => {
+            panic!("the blocked read was reported as final")
+        }
+        HostMessage::ShutdownComplete => Some(()),
+        HostMessage::ShutdownIncomplete(remaining) => panic!("shutdown left {remaining:?}"),
+        _ => None,
+    });
+    assert!(host.wait_exit().success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_blocked_codex_reader_does_not_prevent_final_info_for_a_new_rollout() {
+    assert_final_info_with_blocked_codex_reader("read");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_blocked_codex_transcript_read_does_not_prevent_final_info_for_a_new_rollout() {
+    assert_final_info_with_blocked_codex_reader("pread");
+}
+
+#[cfg(target_os = "macos")]
+fn assert_final_info_with_blocked_codex_reader(operation: &str) {
+    use std::io::Write;
+
+    const FIRST_ID: &str = "019abcde-f012-7abc-8def-0123456789ab";
+    const LATEST_ID: &str = "019abcde-f012-7abc-8def-0123456789ac";
+    let mut host = host_with_read_gate(
+        "project/rollout-old.jsonl",
+        operation,
+        Some("session reader"),
+        Some("zsh"),
+        |dir| {
+            prepare_codex_fixture(dir);
+            fs::write(dir.join("read-release"), []).unwrap();
+        },
+    );
+    let project = host.folder("project");
+    write_codex_rollout(&project, "rollout-old.jsonl", FIRST_ID);
+    write_codex_rollout(&project, "rollout-latest.jsonl", LATEST_ID);
+    let (mut client, _) = host.connect();
+    let session = client.create(&project);
+    client.attach(&session);
+    client.input(&session, "codex\r");
+    client.wait_screen(&session, "Codex ready", |screen| {
+        screen.has_line("codex ready")
+    });
+    client.input(&session, "open rollout-old.jsonl\n");
+    client.wait_info(&session, "the first Codex continuation", |info| {
+        info.resume
+            .as_ref()
+            .is_some_and(|resume| resume.line == format!("codex resume {FIRST_ID}"))
+    });
+    fs::remove_file(host.dir.join("read-release")).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(project.join("rollout-old.jsonl"))
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    wait_for_file(&host.dir.join("read-entered"), "1");
+
+    client.input(&session, "open rollout-latest.jsonl\nmark\n");
+    wait_for_file(&project.join("codex-marker"), "1");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    client.send(ClientMessage::Shutdown {
+        only_if_empty: false,
+    });
+    let info = receive_final_info(&mut client, deadline);
+    fs::write(host.dir.join("read-release"), []).unwrap();
+    let info =
+        info.expect("the new rollout did not report final info while the old read was blocked");
+    assert_eq!(info.id, session);
+    assert_eq!(info.cwd.as_ref(), Some(&project));
+    assert!(info.resume.as_ref().is_some_and(|resume| {
+        resume.line == format!("codex resume {LATEST_ID}") && resume.cwd == project && resume.submit
+    }));
+    client.wait_for("shutdown completed", |message| match message {
+        HostMessage::SessionChanged(info) if info.id == session => {
+            panic!("the regular reader published session info after final info: {info:?}")
+        }
+        HostMessage::ShutdownComplete => Some(()),
+        HostMessage::ShutdownIncomplete(remaining) => panic!("shutdown left {remaining:?}"),
+        _ => None,
+    });
+    assert!(host.wait_exit().success());
 }
 
 #[cfg(target_os = "macos")]

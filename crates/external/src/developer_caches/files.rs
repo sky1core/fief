@@ -3,12 +3,10 @@ use super::{
     tools::{QUERY_TIMEOUT, run, same_file},
 };
 use crate::file_deletion::remove_open_directory;
-#[cfg(test)]
-use rustix::fs::Dir;
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
 use std::{
-    collections::HashSet,
-    ffi::{CString, OsStr},
+    collections::{HashMap, HashSet},
+    ffi::{CStr, CString, OsStr},
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read},
     os::unix::{
@@ -24,6 +22,8 @@ use std::{
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 const GO_README: &str = "This directory holds cached build artifacts from the Go build system.";
 const CARGO_COMMENT: &str = "# This file is a cache directory tag created by cargo.";
+const CARGO_LOCK_NAMES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+type AccessTimeFile = fn(&Path, &Metadata) -> bool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectoryKind {
@@ -46,6 +46,10 @@ pub struct DirectoryUsage {
     pub bytes: u64,
     pub last_modified: SystemTime,
     pub last_used: Option<SystemTime>,
+}
+
+pub struct DirectoryCleanup {
+    cargo: Vec<LockedCargoDirectory>,
 }
 
 #[derive(Debug)]
@@ -95,7 +99,7 @@ impl DirectoryCache {
     }
 
     pub fn measure(&self, mut include: impl FnMut(SystemTime) -> bool) -> Option<DirectoryUsage> {
-        let access_time_file: Option<fn(&Path) -> bool> = match self.kind {
+        let access_time_file: Option<AccessTimeFile> = match self.kind {
             DirectoryKind::Rust => Some(cargo_access_file),
             DirectoryKind::GoModules => Some(go_module_access_file),
             DirectoryKind::Xcode => None,
@@ -120,8 +124,13 @@ impl DirectoryCache {
             .walk(
                 &self.path,
                 &self.path,
-                access_time_file,
-                metadata.dev(),
+                &WalkOptions {
+                    access_time_file,
+                    cargo: self.kind == DirectoryKind::Rust,
+                    device: metadata.dev(),
+                },
+                0,
+                false,
                 &mut include,
             )
             .ok()??;
@@ -146,24 +155,38 @@ impl DirectoryCache {
         same_file(&self.identity, &other.identity)
     }
 
-    pub fn lock_for_cleanup(&self) -> Option<Vec<File>> {
-        match self.kind {
-            DirectoryKind::Rust => cargo_locks(&self.path),
-            _ => Some(Vec::new()),
-        }
+    pub fn lock_for_cleanup(&self) -> Option<DirectoryCleanup> {
+        let cargo = match self.kind {
+            DirectoryKind::Rust => cargo_locks(&self.path).ok()??,
+            _ => Vec::new(),
+        };
+        Some(DirectoryCleanup { cargo })
     }
 
     pub fn remove_tree(
         &self,
         usage: &DirectoryUsage,
-        include: impl FnOnce(SystemTime) -> bool,
+        mut cleanup: DirectoryCleanup,
+        mut include: impl FnMut(SystemTime) -> bool,
     ) -> Result<Option<u64>, CacheRemovalError> {
         let measured = usage.directory.metadata()?;
         if self.kind == DirectoryKind::GoModules || !same_file(&self.identity, &measured) {
             return Ok(None);
         }
+        if self.kind == DirectoryKind::Rust {
+            if current_entry(&self.path, &measured).is_none() {
+                return Ok(None);
+            }
+            let Some(current) = self.measure(include) else {
+                return Ok(None);
+            };
+            if current.bytes == 0 || !cargo_cleanup_still_current(&self.path, &cleanup.cargo)? {
+                return Ok(None);
+            }
+            return remove_cargo_artifacts(&mut cleanup.cargo);
+        }
         remove_checked_directory(&self.path, &measured, usage.bytes, |meta| {
-            meta.modified().is_ok_and(include)
+            meta.modified().is_ok_and(&mut include)
         })
     }
 
@@ -255,7 +278,18 @@ fn restored_directory_bytes(path: &Path, expected: &Metadata) -> io::Result<u64>
     let metadata = current_entry(path, expected)
         .ok_or_else(|| io::Error::other("cache directory changed after restoration"))?;
     let mut summary = DirectorySummary::new(&metadata)?;
-    summary.walk(path, path, None, metadata.dev(), &mut |_| true)?;
+    summary.walk(
+        path,
+        path,
+        &WalkOptions {
+            access_time_file: None,
+            cargo: false,
+            device: metadata.dev(),
+        },
+        0,
+        false,
+        &mut |_| true,
+    )?;
     Ok(summary.bytes)
 }
 
@@ -281,6 +315,12 @@ struct DirectorySummary {
     hardlinks: HashSet<(u64, u64)>,
 }
 
+struct WalkOptions {
+    access_time_file: Option<AccessTimeFile>,
+    cargo: bool,
+    device: u64,
+}
+
 impl DirectorySummary {
     fn new(metadata: &Metadata) -> io::Result<Self> {
         Ok(Self {
@@ -295,14 +335,35 @@ impl DirectorySummary {
         &mut self,
         root: &Path,
         path: &Path,
-        access_time_file: Option<fn(&Path) -> bool>,
-        device: u64,
+        options: &WalkOptions,
+        depth: usize,
+        in_profile: bool,
         include: &mut impl FnMut(SystemTime) -> bool,
     ) -> io::Result<Option<()>> {
-        for entry in fs::read_dir(path)? {
+        let mut entries = fs::read_dir(path)?;
+        let mut prefix = Vec::new();
+        let shared = options.cargo && depth == 2 && cargo_shared_subdirectory(root, path);
+        let mut in_profile = in_profile && !shared;
+        if options.cargo && !in_profile && !shared && matches!(depth, 1 | 2) {
+            for entry in entries.by_ref() {
+                let entry = entry?;
+                let name = entry.file_name();
+                if matches!(name.as_bytes(), b".cargo-lock" | b".cargo-build-lock") {
+                    if !entry.file_type()?.is_file() {
+                        return Err(io::Error::other("invalid Cargo lock file"));
+                    }
+                    in_profile = true;
+                }
+                prefix.push(Ok(entry));
+                if in_profile {
+                    break;
+                }
+            }
+        }
+        for entry in prefix.into_iter().chain(entries) {
             let entry = entry?;
             let meta = entry.metadata()?;
-            if meta.dev() != device {
+            if meta.dev() != options.device {
                 return Err(io::Error::other("nested filesystem"));
             }
             let modified = meta.modified()?;
@@ -312,10 +373,14 @@ impl DirectorySummary {
             self.last_modified = self.last_modified.max(modified);
             let path = entry.path();
             if meta.is_file() {
-                if meta.nlink() <= 1 || self.hardlinks.insert((meta.dev(), meta.ino())) {
+                if (!options.cargo || (in_profile && !cargo_lock_name(path.file_name().unwrap())))
+                    && (meta.nlink() <= 1 || self.hardlinks.insert((meta.dev(), meta.ino())))
+                {
                     self.bytes = self.bytes.saturating_add(meta.len());
                 }
-                if access_time_file.is_some_and(|matches| matches(path.strip_prefix(root).unwrap()))
+                if options
+                    .access_time_file
+                    .is_some_and(|matches| matches(path.strip_prefix(root).unwrap(), &meta))
                 {
                     let accessed = meta.accessed()?;
                     if !include(accessed) {
@@ -325,7 +390,7 @@ impl DirectorySummary {
                 }
             } else if meta.is_dir() {
                 if self
-                    .walk(root, &path, access_time_file, device, include)?
+                    .walk(root, &path, options, depth + 1, in_profile, include)?
                     .is_none()
                 {
                     return Ok(None);
@@ -338,14 +403,20 @@ impl DirectorySummary {
     }
 }
 
-fn cargo_access_file(path: &Path) -> bool {
+fn cargo_access_file(path: &Path, metadata: &Metadata) -> bool {
+    if metadata.mode() & 0o111 != 0 {
+        return true;
+    }
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return false;
     };
     if path == Path::new(".rustc_info.json") {
         return true;
     }
-    if name.ends_with(".d") && path.components().count() <= 3 {
+    if name.ends_with(".d") && path.components().count() <= 3
+        || name.ends_with(".dylib")
+        || name.ends_with(".so")
+    {
         return true;
     }
     path.parent()
@@ -412,48 +483,296 @@ fn small_regular_file(path: &Path) -> Option<String> {
     (contents.len() <= 1024).then_some(contents)
 }
 
-fn cargo_locks(path: &Path) -> Option<Vec<File>> {
-    let mut locks = Vec::new();
-    for profile in fs::read_dir(path)
-        .ok()?
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-    {
-        let profile = profile.path();
-        for dir in std::iter::once(profile.clone()).chain(
-            fs::read_dir(profile)
-                .ok()?
-                .flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|entry| entry.path()),
-        ) {
-            for name in [".cargo-lock", ".cargo-build-lock"] {
-                let path = dir.join(name);
-                match fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.is_file() => {
-                        let file = OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                            .open(path)
-                            .ok()?;
-                        if !same_file(&meta, &file.metadata().ok()?)
-                            || unsafe {
-                                libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
-                            } != 0
-                        {
-                            return None;
-                        }
-                        locks.push(file);
-                    }
-                    Ok(_) => return None,
+fn cargo_lock_name(name: &OsStr) -> bool {
+    CARGO_LOCK_NAMES.iter().any(|lock| name == OsStr::new(lock))
+}
+
+fn cargo_shared_subdirectory(root: &Path, path: &Path) -> bool {
+    path.parent().and_then(Path::parent) == Some(root)
+        && path.file_name().is_some_and(|name| {
+            ["doc", "package", "cargo-timings", "tmp", ".metabuild"]
+                .iter()
+                .any(|shared| name.as_bytes().eq_ignore_ascii_case(shared.as_bytes()))
+        })
+}
+
+fn child_directories(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
+fn cargo_profile_paths(root: &Path) -> io::Result<HashSet<PathBuf>> {
+    let mut profiles = HashSet::new();
+    for dir in child_directories(root)? {
+        let is_profile = has_cargo_profile_lock(&dir)?;
+        for path in child_directories(&dir)? {
+            let name = path.file_name().unwrap().as_bytes();
+            let artifact_dir = is_profile
+                && [".fingerprint", "build", "deps", "examples", "incremental"]
+                    .iter()
+                    .any(|artifact| name.eq_ignore_ascii_case(artifact.as_bytes()));
+            if !artifact_dir
+                && !cargo_shared_subdirectory(root, &path)
+                && has_cargo_profile_lock(&path)?
+            {
+                profiles.insert(path);
+            }
+        }
+        if is_profile {
+            profiles.insert(dir);
+        }
+    }
+    Ok(profiles)
+}
+
+fn has_cargo_profile_lock(path: &Path) -> io::Result<bool> {
+    for lock in &CARGO_LOCK_NAMES[..2] {
+        match fs::symlink_metadata(path.join(lock)) {
+            Ok(metadata) if metadata.is_file() => return Ok(true),
+            Ok(_) => return Err(io::Error::other("invalid Cargo lock file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+struct LockedCargoDirectory {
+    path: PathBuf,
+    directory: File,
+    profile: bool,
+    keep_children: bool,
+    locks: [Option<File>; CARGO_LOCK_NAMES.len()],
+}
+
+fn cargo_locks(root: &Path) -> io::Result<Option<Vec<LockedCargoDirectory>>> {
+    let profiles = cargo_profile_paths(root)?;
+    let mut paths = profiles.clone();
+    for profile in &profiles {
+        if profile.parent() == Some(root) {
+            paths.extend(
+                child_directories(profile)?
+                    .into_iter()
+                    .filter(|path| !cargo_shared_subdirectory(root, path)),
+            );
+        }
+    }
+    let mut locked = Vec::new();
+    for path in paths {
+        let directory = open_directory(&path)?;
+        let mut locks: [Option<File>; CARGO_LOCK_NAMES.len()] = Default::default();
+        for (lock, name) in std::iter::zip(&mut locks, CARGO_LOCK_NAMES) {
+            let file = match openat(&directory, name, cargo_lock_flags(), Mode::empty()) {
+                Ok(file) => File::from(file),
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("invalid Cargo lock file"));
+            }
+            if !try_cargo_lock(&file)? {
+                return Ok(None);
+            }
+            *lock = Some(file);
+        }
+        locked.push(LockedCargoDirectory {
+            keep_children: path.parent() == Some(root),
+            profile: profiles.contains(&path),
+            path,
+            directory,
+            locks,
+        });
+    }
+    Ok(Some(locked))
+}
+
+fn cargo_lock_flags() -> OFlags {
+    OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+
+fn try_cargo_lock(file: &File) -> io::Result<bool> {
+    use rustix::fs::{FlockOperation, flock};
+    match flock(file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn cargo_cleanup_still_current(root: &Path, locked: &[LockedCargoDirectory]) -> io::Result<bool> {
+    let profiles = cargo_profile_paths(root)?;
+    if profiles.len() != locked.iter().filter(|dir| dir.profile).count() {
+        return Ok(false);
+    }
+    for dir in locked {
+        if dir.profile != profiles.contains(&dir.path)
+            || current_entry(&dir.path, &dir.directory.metadata()?).is_none()
+        {
+            return Ok(false);
+        }
+        for (lock, name) in std::iter::zip(&dir.locks, CARGO_LOCK_NAMES) {
+            let path = dir.path.join(name);
+            if let Some(file) = lock {
+                if current_entry(&path, &file.metadata()?).is_none() {
+                    return Ok(false);
+                }
+            } else {
+                match fs::symlink_metadata(path) {
+                    Ok(_) => return Ok(false),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) => return None,
+                    Err(error) => return Err(error),
                 }
             }
         }
     }
-    Some(locks)
+    Ok(true)
+}
+
+fn remove_cargo_artifacts(
+    locked: &mut [LockedCargoDirectory],
+) -> Result<Option<u64>, CacheRemovalError> {
+    for dir in locked.iter_mut().filter(|dir| dir.profile) {
+        for (lock, name) in std::iter::zip(&mut dir.locks[..2], &CARGO_LOCK_NAMES[..2]) {
+            if lock.is_some() {
+                continue;
+            }
+            let file = match openat(
+                &dir.directory,
+                *name,
+                cargo_lock_flags() | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
+            ) {
+                Ok(file) => File::from(file),
+                Err(rustix::io::Errno::EXIST) => return Ok(None),
+                Err(error) => return Err(io::Error::from(error).into()),
+            };
+            if !try_cargo_lock(&file)? {
+                return Ok(None);
+            }
+            *lock = Some(file);
+        }
+    }
+    let profiles: HashMap<_, _> = locked
+        .iter()
+        .filter(|dir| dir.profile)
+        .map(|dir| (dir.path.as_path(), &dir.directory))
+        .collect();
+    let mut removed = RemovedCargoFiles::default();
+    for dir in locked.iter() {
+        let result = if dir.profile {
+            removed.unlink(&dir.directory, true, dir.keep_children)
+        } else {
+            let parent = profiles[dir.path.parent().unwrap()];
+            CString::new(dir.path.file_name().unwrap().as_bytes())
+                .map_err(io::Error::from)
+                .and_then(|name| removed.remove_directory(parent, &name, &dir.directory))
+        };
+        if let Err(error) = result {
+            return Err(CacheRemovalError {
+                freed_bytes: (removed.bytes > 0).then_some(removed.bytes),
+                error,
+            });
+        }
+    }
+    Ok((removed.bytes > 0).then_some(removed.bytes))
+}
+
+#[derive(Default)]
+struct RemovedCargoFiles {
+    bytes: u64,
+    hardlinks: HashSet<(rustix::fs::Dev, u64)>,
+}
+
+impl RemovedCargoFiles {
+    fn remove_directory(&mut self, parent: &File, name: &CStr, opened: &File) -> io::Result<()> {
+        let identity = rustix::fs::fstat(opened)?;
+        if identity.st_dev != rustix::fs::fstat(parent)?.st_dev {
+            return Err(io::Error::other("nested filesystem"));
+        }
+        let check_entry = || -> io::Result<()> {
+            let current = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if current.st_dev != identity.st_dev || current.st_ino != identity.st_ino {
+                return Err(io::Error::other("Cargo cache directory changed"));
+            }
+            Ok(())
+        };
+        check_entry()?;
+        self.unlink(opened, false, false)?;
+        check_entry()?;
+        unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    fn unlink(&mut self, dir: &File, keep_locks: bool, keep_children: bool) -> io::Result<()> {
+        let device = rustix::fs::fstat(dir)?.st_dev;
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let lock = cargo_lock_name(OsStr::from_bytes(name.to_bytes()));
+            if matches!(name.to_bytes(), b"." | b"..") || (keep_locks && lock) {
+                continue;
+            }
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if stat.st_dev != device {
+                return Err(io::Error::other("nested filesystem"));
+            }
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                if !keep_children {
+                    let child = File::from(openat(
+                        dir,
+                        name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?);
+                    let opened = rustix::fs::fstat(&child)?;
+                    if opened.st_dev != device || opened.st_ino != stat.st_ino {
+                        return Err(io::Error::other("Cargo cache directory changed"));
+                    }
+                    self.remove_directory(dir, name, &child)?;
+                }
+            } else {
+                unlinkat(dir, name, AtFlags::empty())?;
+                let inode = (device, stat.st_ino);
+                if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                    && !lock
+                    && !self.hardlinks.contains(&inode)
+                {
+                    if stat.st_nlink > 1 {
+                        self.hardlinks.insert(inode);
+                    }
+                    self.bytes = self.bytes.saturating_add(stat.st_size as u64);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct RunningCachePrograms(Vec<PathBuf>);
+
+impl RunningCachePrograms {
+    pub fn read() -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        let paths = crate::macos_process::executable_paths()
+            .ok_or_else(|| io::Error::other("could not list running executables"))?;
+        #[cfg(target_os = "linux")]
+        let paths = fs::read_dir("/proc")?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().as_bytes().iter().all(u8::is_ascii_digit))
+            .filter_map(|entry| fs::read_link(entry.path().join("exe")).ok())
+            .collect();
+        Ok(Self(paths))
+    }
+
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
 }
 
 pub fn rust_caches(home: &Path, roots: &[PathBuf], max_depth: usize, mut visit: impl FnMut(&Path)) {
@@ -646,7 +965,7 @@ fn go_module_downloads(path: &Path) -> bool {
     directory(&download).as_deref() == Some(download.as_path())
 }
 
-fn go_module_access_file(path: &Path) -> bool {
+fn go_module_access_file(path: &Path, _: &Metadata) -> bool {
     let extension = path.extension().and_then(OsStr::to_str);
     matches!(extension, Some("mod" | "ziphash"))
         && path
@@ -721,8 +1040,13 @@ impl GoBuildEntry {
             .walk(
                 &self.path,
                 &self.path,
-                None,
-                self.identity.dev(),
+                &WalkOptions {
+                    access_time_file: None,
+                    cargo: false,
+                    device: self.identity.dev(),
+                },
+                0,
+                false,
                 &mut include,
             )?
             .map(|()| (summary.bytes, summary.last_modified)))
@@ -983,6 +1307,145 @@ mod tests {
     }
 
     #[test]
+    fn recent_access_to_an_executable_keeps_the_rust_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().canonicalize().unwrap().join("target");
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let recent = old + Duration::from_secs(3 * 86_400);
+        for name in [
+            "debug/bin",
+            "debug/examples/example",
+            "debug/deps/test-123",
+            "aarch64-apple-darwin/release/build/pkg/hash/out/test-123",
+        ] {
+            let exe = target.join(name);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            old_file(
+                &target.join("CACHEDIR.TAG"),
+                &format!("{CARGO_TAG}\n{CARGO_COMMENT}\n"),
+                old,
+            );
+            old_file(&exe, "executable", old);
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            for dir in exe
+                .parent()
+                .unwrap()
+                .ancestors()
+                .take_while(|p| p.starts_with(&target))
+            {
+                old_directory(dir, old);
+            }
+            let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
+            assert!(cache.measure(|time| time < recent).is_some());
+            let file = File::open(&exe).unwrap();
+            file.set_times(FileTimes::new().set_accessed(recent))
+                .unwrap();
+            assert!(cache.measure(|time| time < recent).is_none(), "{name}");
+            file.set_times(FileTimes::new().set_accessed(old)).unwrap();
+        }
+    }
+
+    #[test]
+    fn rust_cleanup_leaves_only_cargo_locks_in_profiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().canonicalize().unwrap().join("target");
+        for profile in ["debug", "aarch64-apple-darwin/release"] {
+            for dir in [
+                "build/sample/hash/out",
+                "examples",
+                "incremental/sample/session",
+            ] {
+                fs::create_dir_all(target.join(profile).join(dir)).unwrap();
+            }
+            for lock in CARGO_LOCK_NAMES {
+                fs::write(target.join(profile).join(lock), "").unwrap();
+            }
+            fs::write(target.join(profile).join("sample"), "binary").unwrap();
+            fs::write(
+                target.join(profile).join("build/sample/hash/out/artifact"),
+                "build output",
+            )
+            .unwrap();
+        }
+        fs::write(target.join("debug/build/.cargo-lock"), "").unwrap();
+        fs::write(target.join("debug/build/.cargo-build-lock"), "").unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            format!("{CARGO_TAG}\n{CARGO_COMMENT}\n"),
+        )
+        .unwrap();
+        for doc in ["doc", "aarch64-apple-darwin/doc"] {
+            fs::create_dir(target.join(doc)).unwrap();
+            fs::write(target.join(doc).join("index.html"), "documentation").unwrap();
+        }
+        fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+        let outside = target.parent().unwrap().join("keep");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("data"), "outside target").unwrap();
+        symlink(&outside, target.join("debug/build/link")).unwrap();
+
+        let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
+        let cleanup = cache.lock_for_cleanup().unwrap();
+        let usage = cache.measure(|_| true).unwrap();
+        assert_eq!(
+            cache.remove_tree(&usage, cleanup, |_| true).unwrap(),
+            Some(36)
+        );
+        for profile in ["debug", "aarch64-apple-darwin/release"] {
+            let remaining: HashSet<_> = fs::read_dir(target.join(profile))
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    assert!(entry.file_type().unwrap().is_file(), "{:?}", entry.path());
+                    entry.file_name()
+                })
+                .collect();
+            assert_eq!(remaining, CARGO_LOCK_NAMES.map(Into::into).into());
+        }
+        for doc in ["doc", "aarch64-apple-darwin/doc"] {
+            assert_eq!(
+                fs::read_to_string(target.join(doc).join("index.html")).unwrap(),
+                "documentation"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(target.join(".rustc_info.json")).unwrap(),
+            "{}"
+        );
+        assert!(target.join("CACHEDIR.TAG").is_file());
+        assert_eq!(
+            fs::read_to_string(outside.join("data")).unwrap(),
+            "outside target"
+        );
+    }
+
+    #[test]
+    fn rust_cleanup_leaves_a_profile_locked_after_preparation() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().canonicalize().unwrap().join("target");
+        fs::create_dir_all(target.join("debug")).unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            format!("{CARGO_TAG}\n{CARGO_COMMENT}\n"),
+        )
+        .unwrap();
+        fs::write(target.join("debug/.cargo-lock"), "").unwrap();
+        fs::write(target.join("debug/bin"), "cached").unwrap();
+        let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
+        let cleanup = cache.lock_for_cleanup().unwrap();
+        let usage = cache.measure(|_| true).unwrap();
+
+        let new_profile = target.join("aarch64-apple-darwin/release");
+        fs::create_dir_all(&new_profile).unwrap();
+        let lock_path = new_profile.join(".cargo-build-lock");
+        let lock = File::create(&lock_path).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        assert_eq!(cache.remove_tree(&usage, cleanup, |_| true).unwrap(), None);
+        assert!(lock_path.is_file());
+        assert!(target.join("debug/bin").is_file());
+    }
+
+    #[test]
     fn deletion_restores_a_directory_or_symlink_swapped_in_after_inspection() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -995,29 +1458,27 @@ mod tests {
         )
         .unwrap();
         fs::write(target.join(".rustc_info.json"), "{}").unwrap();
-        let checked = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
-        let usage = checked.measure(|_| true).unwrap();
+        let identity = fs::symlink_metadata(&target).unwrap();
+        let bytes = restored_directory_bytes(&target, &identity).unwrap();
+        let remove = || remove_checked_directory(&target, &identity, bytes, |_| true).unwrap();
         fs::rename(&target, &original).unwrap();
         fs::create_dir(&target).unwrap();
         fs::write(target.join("user.txt"), "keep").unwrap();
-        assert_eq!(checked.remove_tree(&usage, |_| true).unwrap(), None);
+        assert_eq!(remove(), None);
         assert_eq!(fs::read_to_string(target.join("user.txt")).unwrap(), "keep");
         assert!(original.join(".rustc_info.json").exists());
 
         let replacement = root.join("replacement");
         fs::rename(&target, &replacement).unwrap();
         symlink(&replacement, &target).unwrap();
-        assert_eq!(checked.remove_tree(&usage, |_| true).unwrap(), None);
+        assert_eq!(remove(), None);
         assert_eq!(fs::read_link(&target).unwrap(), replacement);
         assert!(replacement.join("user.txt").exists());
 
         fs::remove_file(&target).unwrap();
         fs::rename(&original, &target).unwrap();
         symlink(&replacement, target.join("link")).unwrap();
-        assert_eq!(
-            checked.remove_tree(&usage, |_| true).unwrap(),
-            Some(usage.bytes)
-        );
+        assert_eq!(remove(), Some(bytes));
         assert!(!target.exists());
         assert!(replacement.join("user.txt").exists());
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
@@ -1058,11 +1519,14 @@ mod tests {
         let blocked_dir = File::open(blocked).unwrap();
         let permissions = blocked_dir.metadata().unwrap().permissions();
         let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
-        let usage = cache.measure(|time| time < cutoff).unwrap();
+        let identity = fs::symlink_metadata(&target).unwrap();
+        let bytes = restored_directory_bytes(&target, &identity).unwrap();
         blocked_dir
             .set_permissions(fs::Permissions::from_mode(0o555))
             .unwrap();
-        let removed = cache.remove_tree(&usage, |time| time < cutoff);
+        let removed = remove_checked_directory(&target, &identity, bytes, |meta| {
+            meta.modified().unwrap() < cutoff
+        });
         blocked_dir.set_permissions(permissions).unwrap();
 
         let error = removed.unwrap_err();
@@ -1071,10 +1535,10 @@ mod tests {
         assert!(!first.exists());
         assert!(blocked.join("artifact").is_file());
         assert!(cache.measure(|time| time < cutoff).is_none());
-        let remaining = cache.measure(|_| true).unwrap().bytes;
+        let remaining = restored_directory_bytes(&target, &identity).unwrap();
         let freed = error.freed_bytes.unwrap();
-        assert!(freed > 0 && freed < usage.bytes);
-        assert_eq!(freed, usage.bytes - remaining);
+        assert!(freed > 0 && freed < bytes);
+        assert_eq!(freed, bytes - remaining);
     }
 
     #[test]

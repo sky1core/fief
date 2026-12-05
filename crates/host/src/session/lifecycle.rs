@@ -125,7 +125,6 @@ impl Session {
             input: Mutex::new(Some(input)),
             shell_exited: Mutex::new(false),
             finalizing_pty: Mutex::new(false),
-            foreground_probe: Mutex::default(),
             restoring: Mutex::new(restoring),
             typed: AtomicBool::new(false),
             stop,

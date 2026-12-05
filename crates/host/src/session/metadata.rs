@@ -4,6 +4,8 @@ use super::{
 };
 use crate::{lock, pty};
 use fief_core::protocol::{AgentProgram, QuitProgram, Resume, SessionInfo};
+#[cfg(target_os = "macos")]
+use fief_external::conversation::ConversationReader;
 #[cfg(target_os = "linux")]
 use fief_external::linux_process as process;
 #[cfg(target_os = "macos")]
@@ -16,11 +18,13 @@ use fief_external::{
     process_terminal::{InputMode, ProcessTerminal, device_input_mode, pty_device},
     shell_integration::RunningCommand,
 };
+#[cfg(target_os = "macos")]
+use std::sync::TryLockError;
 use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
 };
 
 pub(super) const PRIVATE_PROGRAM_LABEL: &str = "Running command";
@@ -250,12 +254,22 @@ pub(super) struct ConversationRead {
 
 #[derive(Default)]
 pub(super) struct ForegroundProbe {
+    finalizing: bool,
     #[cfg(target_os = "macos")]
     cache: foreground::ForegroundCache,
     #[cfg(target_os = "macos")]
     codex_headers: codex::RolloutHeaderCache,
     #[cfg(target_os = "macos")]
     codex_title_rollouts: codex::TitleRollouts,
+}
+
+impl ForegroundProbe {
+    pub(super) fn final_lookup() -> Self {
+        Self {
+            finalizing: true,
+            ..Self::default()
+        }
+    }
 }
 
 fn update_foreground(
@@ -535,15 +549,21 @@ impl Session {
         recorded_codex_picker(resume)
     }
 
+    fn lock_pty_for_probe(&self, finalizing: bool) -> Option<MutexGuard<'_, bool>> {
+        let pty = lock(&self.finalizing_pty);
+        (*pty == finalizing).then_some(pty)
+    }
+
     pub(super) fn probe(
         self: &Arc<Self>,
         events: &SessionEventHandler<'_>,
-        master: &File,
         target: ForegroundTarget,
         mode: Option<InputMode>,
-        mut command_reports_unchanged: impl FnMut() -> bool,
-        #[cfg(target_os = "macos")] poll: Option<&mut ForegroundProbe>,
+        mut command_reports_unchanged: impl FnMut(&File) -> bool,
+        probe: &mut ForegroundProbe,
     ) -> Option<bool> {
+        let finalizing = probe.finalizing;
+        let pty = self.lock_pty_for_probe(finalizing)?;
         if lock(&self.info).exit.is_some() {
             return Some(false);
         }
@@ -557,10 +577,11 @@ impl Session {
         let shell_group = target.group == Some(target.shell_pid);
         let reports_may_have_changed =
             original_shell && shell_group && lock(&self.emulator).has_shell_integration();
+        drop(pty);
         let mut unchanged = true;
-        let mut foreground_unchanged = || {
+        let mut foreground_unchanged = |master: &File| {
             unchanged = unchanged
-                && (!reports_may_have_changed || command_reports_unchanged())
+                && (!reports_may_have_changed || command_reports_unchanged(master))
                 && target.outer_group == pty::foreground_group(master)
                 && match target.source {
                     ForegroundSource::InnerTerminal {
@@ -571,10 +592,6 @@ impl Session {
             unchanged
         };
         let cwd = target.cwd();
-        #[cfg(target_os = "macos")]
-        let mut fresh = ForegroundProbe::default();
-        #[cfg(target_os = "macos")]
-        let probe = poll.unwrap_or(&mut fresh);
         let mut foreground = group.filter(|_| !history_excluded).and_then(|group| {
             let restore = cwd.as_deref().and_then(|cwd| match target.source {
                 ForegroundSource::StartupProgram => None,
@@ -602,7 +619,13 @@ impl Session {
                 &mut probe.cache,
                 #[cfg(target_os = "macos")]
                 Some(foreground::AgentLookup {
-                    confirm: &mut foreground_unchanged,
+                    confirm: &mut || {
+                        let Some(_pty) = self.lock_pty_for_probe(finalizing) else {
+                            return false;
+                        };
+                        let master = lock(&self.master).clone();
+                        master.as_deref().is_some_and(&mut foreground_unchanged)
+                    },
                     select_codex: &mut |rollout| {
                         let title = lock(&self.emulator).title_with_time();
                         crate::codex_claims::select(
@@ -613,16 +636,35 @@ impl Session {
                         )
                     },
                     codex_cwd: &mut |rollout| {
-                        lock(&self.transcript)
-                            .read(&rollout.conversation_file(), rollout.version)?
-                            .1
-                            .cwd
-                            .clone()
+                        let read_cwd = |transcript: &mut ConversationReader| {
+                            transcript
+                                .read(&rollout.conversation_file(), rollout.version)?
+                                .1
+                                .cwd
+                                .clone()
+                        };
+                        let mut transcript = if finalizing {
+                            match self.transcript.try_lock() {
+                                Ok(transcript) => transcript,
+                                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                                Err(TryLockError::WouldBlock) => {
+                                    return read_cwd(&mut ConversationReader::default());
+                                }
+                            }
+                        } else {
+                            lock(&self.transcript)
+                        };
+                        read_cwd(&mut transcript)
                     },
                 }),
             )
         });
-        if !foreground_unchanged() {
+        let pty = self.lock_pty_for_probe(finalizing)?;
+        let confirmed = {
+            let master = lock(&self.master).clone()?;
+            foreground_unchanged(&master)
+        };
+        if !confirmed {
             return None;
         }
         let at_prompt = shell_group
@@ -710,7 +752,8 @@ impl Session {
                 agent_program.is_some(),
             )
         };
-        if unlinked {
+        drop(pty);
+        if unlinked && !finalizing {
             lock(&self.transcript).clear();
         }
         if info_changed {

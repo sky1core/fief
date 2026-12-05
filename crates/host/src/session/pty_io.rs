@@ -1,6 +1,6 @@
 use super::{
     FOREGROUND_POLL_INTERVAL, Session, SessionEvent, SessionEventHandler,
-    metadata::StartupShell,
+    metadata::{ForegroundProbe, StartupShell},
     restore::{StartupRestore, TYPEAHEAD_POLL, Typeahead},
 };
 use crate::{
@@ -227,16 +227,14 @@ impl Session {
         events: &SessionEventHandler<'_>,
         deadline: Instant,
     ) -> (Option<libc::pid_t>, SessionInfo) {
-        let mut finalizing = lock(&self.finalizing_pty);
-        *finalizing = true;
-        let _probe = lock(&self.foreground_probe);
-        let Some(master) = lock(&self.master).clone() else {
-            return (None, self.info());
-        };
+        *lock(&self.finalizing_pty) = true;
         let mut buffer = vec![0; READ_BUFFER_BYTES];
         let mut typeahead_pending = self.restore_needs_typeahead();
         let mut group = None;
         let probed = retry_final_probe(deadline, Instant::now, thread::sleep, || {
+            let Some(master) = lock(&self.master).clone() else {
+                return ControlFlow::Break(Some(self.info()));
+            };
             let sampled = pty::foreground_group(&master);
             let mode = pty::input_mode(&master);
             let exec_pending = lock(&self.emulator).shell_exec_pending();
@@ -258,23 +256,22 @@ impl Session {
             group = target.running_group().filter(|&group| {
                 group != self.pid || lock(&self.emulator).active_shell_reference_at().is_none()
             });
+            drop(master);
             if self
                 .probe(
                     events,
-                    &master,
                     target,
                     mode,
-                    || {
+                    |master| {
                         self.drain_readable_output(
                             events,
-                            &master,
+                            master,
                             &mut buffer,
                             &mut typeahead_pending,
                         )
                         .is_ok_and(|output| !output.command_reports)
                     },
-                    #[cfg(target_os = "macos")]
-                    None,
+                    &mut ForegroundProbe::final_lookup(),
                 )
                 .is_some()
             {
@@ -286,7 +283,11 @@ impl Session {
             return (group, info);
         }
         let mut info = self.info();
+        let Some(master) = lock(&self.master).clone() else {
+            return (group, info);
+        };
         let target = self.foreground_target(&master, pty::foreground_group(&master));
+        drop(master);
         info.resume = self.recorded_codex_picker(target);
         if let Some(cwd) = target
             .cwd()
@@ -312,6 +313,7 @@ impl Session {
         mut shell_hooks: Option<ShellHooks>,
     ) {
         let mut buffer = vec![0; READ_BUFFER_BYTES];
+        let mut foreground_probe = ForegroundProbe::default();
         let mut last_probe = Instant::now();
         let (mut probe_due, mut replaced_before_watch) = {
             let emulator = lock(&self.emulator);
@@ -400,10 +402,10 @@ impl Session {
                 typeahead_pending = result != Typeahead::Ended;
             }
             if shell_replaced || probe_due.is_some_and(|due| due <= now) {
-                let mut drain = || {
+                let mut drain = |master: &File| {
                     let output = self.drain_readable_output(
                         events,
-                        &master,
+                        master,
                         &mut buffer,
                         &mut typeahead_pending,
                     )?;
@@ -419,23 +421,20 @@ impl Session {
                     }
                     Ok::<_, io::Error>(output)
                 };
-                let probe_again = drain()
+                let probe_again = drain(&master)
                     .ok()
                     .and_then(|_| {
-                        #[cfg(target_os = "macos")]
-                        let mut probe = lock(&self.foreground_probe);
-                        #[cfg(not(target_os = "macos"))]
-                        let _probe = lock(&self.foreground_probe);
                         let group = pty::foreground_group(&master);
                         let mode = pty::input_mode(&master);
+                        let target = self.foreground_target(&master, group);
+                        drop(master);
+                        drop(finalizing);
                         self.probe(
                             events,
-                            &master,
-                            self.foreground_target(&master, group),
+                            target,
                             mode,
-                            || drain().is_ok_and(|output| !output.command_reports),
-                            #[cfg(target_os = "macos")]
-                            Some(&mut probe),
+                            |master| drain(master).is_ok_and(|output| !output.command_reports),
+                            &mut foreground_probe,
                         )
                     })
                     .unwrap_or(true);
@@ -528,6 +527,29 @@ mod tests {
         assert_eq!(changed.load(Ordering::Relaxed), 1);
         assert_eq!(final_info.resume, None);
         assert_eq!(session.info().resume, None);
+    }
+
+    #[test]
+    fn a_live_probe_cannot_publish_after_the_final_probe_takes_the_pty() {
+        let (master, _slave) = pty::open(SIZE).unwrap();
+        let master = Arc::new(File::from(master));
+        let (stop, _stopped) = UnixStream::pair().unwrap();
+        let session = session_with_master(-1, master.clone(), stop);
+        let target = session.foreground_target(&master, pty::foreground_group(&master));
+        let (_, final_info) =
+            session.probe_final_info(&|_| {}, Instant::now() + Duration::from_secs(1));
+
+        assert_eq!(
+            session.probe(
+                &|_| panic!("a live probe published after the PTY handoff"),
+                target,
+                pty::input_mode(&master),
+                |_| true,
+                &mut ForegroundProbe::default(),
+            ),
+            None
+        );
+        assert_eq!(session.info(), final_info);
     }
 
     #[test]
@@ -714,12 +736,10 @@ mod tests {
         let before_probe = session.frames(&mut None).0.remove(0);
         let probed = session.probe(
             &events,
-            &master,
             session.foreground_target(&master, Some(pid)),
             pty::input_mode(&master),
-            || true,
-            #[cfg(target_os = "macos")]
-            None,
+            |_| true,
+            &mut ForegroundProbe::default(),
         );
         let after_probe = session.frames(&mut None).0.remove(0);
         session.emulate(&events, &master, |emulator, out| {

@@ -649,7 +649,8 @@ mod tests {
     fn automatic_cleanup_uses_the_days_changed_after_scanning(cx: &mut gpui::TestAppContext) {
         let path = std::env::temp_dir().join(format!("fief-cache-{}", uuid::Uuid::new_v4()));
         let target = path.join("project/target");
-        fs::create_dir_all(&target).unwrap();
+        let profile = target.join("debug");
+        fs::create_dir_all(&profile).unwrap();
         let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
         for (name, contents) in [
             (
@@ -657,6 +658,9 @@ mod tests {
                 "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
             ),
             (".rustc_info.json", "{}"),
+            ("debug/.cargo-lock", ""),
+            ("debug/.cargo-build-lock", ""),
+            ("debug/artifact", "cache"),
         ] {
             let file = target.join(name);
             fs::write(&file, contents).unwrap();
@@ -665,7 +669,9 @@ mod tests {
                 .set_times(fs::FileTimes::new().set_accessed(old).set_modified(old))
                 .unwrap();
         }
-        fs::File::open(&target).unwrap().set_modified(old).unwrap();
+        for dir in [&profile, &target] {
+            fs::File::open(dir).unwrap().set_modified(old).unwrap();
+        }
         let path = path.canonicalize().unwrap();
         let mut settings = fief_model::settings::Settings::defaults(&path);
         settings.caches.automatic = true;
@@ -692,7 +698,7 @@ mod tests {
         });
         cx.run_until_parked();
         let report = receive.try_recv().unwrap();
-        let retained = target.exists();
+        let retained = profile.join("artifact").is_file();
         fs::remove_dir_all(path).unwrap();
         assert!(retained);
         assert_eq!(report.skipped, 1);

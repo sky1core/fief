@@ -70,6 +70,21 @@ int main(int argc, char **argv)
     while (fgets(line, sizeof line, stdin)) {
         if (strcmp(line, "quit\n") == 0)
             return 0;
+        if (strcmp(line, "output\n") == 0) {
+            FILE *gate = fopen("codex-output-gate", "r");
+            if (!gate)
+                return 1;
+            int ready = fgetc(gate);
+            if (fclose(gate) == EOF || ready == EOF || puts("pending shutdown output") == EOF)
+                return 1;
+            continue;
+        }
+        if (strcmp(line, "mark\n") == 0) {
+            FILE *marker = fopen("codex-marker", "w");
+            if (!marker || fputs("1", marker) == EOF || fclose(marker) == EOF)
+                return 1;
+            continue;
+        }
         if (strncmp(line, "title ", 6) == 0) {
             char *title = line + 6;
             title[strcspn(title, "\n")] = '\0';
