@@ -5,11 +5,12 @@ use alacritty_terminal::{
     index::{Boundary, Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::{
-        Term,
+        Term, TermMode,
         cell::{Cell, Flags, LineLength},
     },
 };
 use fief_core::protocol::{CellSide, FindStep, SelectAction, SelectionKind, ViewPoint};
+use fief_external::terminal_input::{Phase, encode_copy};
 use std::ops::{Range, RangeInclusive};
 use unicode_normalization::UnicodeNormalization;
 
@@ -413,8 +414,24 @@ impl Session {
         outcome.found
     }
 
-    pub(crate) fn selection_text(&self) -> Option<String> {
-        lock(&self.emulator).selection_text()
+    pub(crate) fn copy_selection(&self, allow_program_input: bool) -> Option<String> {
+        let emulator = lock(&self.emulator);
+        let text = emulator.selection_text();
+        let mode = *emulator.term.mode();
+        if text.is_some()
+            || !allow_program_input
+            || !mode.intersects(TermMode::MOUSE_MODE)
+            || !mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL)
+        {
+            return text;
+        }
+        drop(emulator);
+        let mode = crate::frame::wire_mode(mode);
+        if let Some(mut bytes) = encode_copy(Phase::Press, mode) {
+            bytes.extend(encode_copy(Phase::Release, mode).into_iter().flatten());
+            self.input(bytes);
+        }
+        None
     }
 }
 

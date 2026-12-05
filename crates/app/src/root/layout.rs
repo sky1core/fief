@@ -14,6 +14,24 @@ use std::path::PathBuf;
 use super::Root;
 
 impl Root {
+    pub(crate) fn is_window_visible(&self) -> bool {
+        self.window_visible
+    }
+
+    pub(crate) fn pane_is_visible(&self, id: PaneId) -> bool {
+        self.window_visible
+            && self.workspace.pane_visible(id)
+            && (self.workspace.is_floating(id)
+                || (!self.floating_covers_split_panes()
+                    && self.workspace.zoomed().is_none_or(|zoomed| zoomed == id)))
+    }
+
+    pub(super) fn floating_covers_split_panes(&self) -> bool {
+        self.workspace
+            .floating()
+            .is_some_and(|floating| floating.is_visible() && floating.is_maximized())
+    }
+
     pub(crate) fn pane_is_focused(&self, id: PaneId) -> bool {
         self.workspace.focused() == Some(id)
     }
@@ -32,6 +50,10 @@ impl Root {
 
     pub(crate) fn sidebar_visible(&self) -> bool {
         self.workspace.sidebar_visible
+    }
+
+    pub(crate) fn should_render_sidebar(&self) -> bool {
+        self.sidebar_visible() && !self.floating_covers_split_panes()
     }
 
     pub(crate) fn can_drop_on_tab_bar(&self, tab: TabId, drop: TabBarDrop) -> bool {
@@ -155,6 +177,9 @@ impl Root {
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.workspace.sidebar_visible = !self.workspace.sidebar_visible;
+        if !self.workspace.sidebar_visible {
+            self.sidebar.read(cx).reset_scroll();
+        }
         self.save_later(cx);
         cx.notify();
     }
@@ -345,7 +370,7 @@ impl Root {
                 self.request_active_tab_reveal(source);
             } else {
                 self.panes[&source].terminal.update(cx, |terminal, cx| {
-                    terminal.show_session(None, None, window, cx)
+                    terminal.show_content(crate::terminal_view::Content::Empty, None, window, cx)
                 });
                 self.remove_pane_view(source, floating == Some(source));
             }

@@ -99,6 +99,29 @@ const ALT: u8 = 2;
 const CONTROL: u8 = 4;
 const SUPER: u8 = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaPressEncoding {
+    Always,
+    WithMode(TerminalMode),
+    Never,
+}
+
+pub fn meta_press_encoding(key: &Key<'_>) -> MetaPressEncoding {
+    match Named::parse(key.key) {
+        Some(Named::F(21..=35)) => {
+            MetaPressEncoding::WithMode(TerminalMode::KITTY_KEYBOARD_PROTOCOL)
+        }
+        Some(_) => MetaPressEncoding::Always,
+        None if key.key.chars().count() != 1 => MetaPressEncoding::Never,
+        None if key.modifiers.control && control_byte(key.key).is_none() => {
+            MetaPressEncoding::WithMode(
+                TerminalMode::DISAMBIGUATE_ESC_CODES | TerminalMode::REPORT_ALL_KEYS_AS_ESC,
+            )
+        }
+        None => MetaPressEncoding::Always,
+    }
+}
+
 pub fn encode(
     keystroke: &Key<'_>,
     phase: Phase,
@@ -120,7 +143,12 @@ pub fn encode_copy(phase: Phase, mode: TerminalMode) -> Option<Vec<u8>> {
         key: "c",
         key_char: None,
     };
-    encode_keystroke(&keystroke, phase, mode, false)
+    encode_keystroke(
+        &keystroke,
+        phase,
+        mode | TerminalMode::DISAMBIGUATE_ESC_CODES,
+        false,
+    )
 }
 
 fn encode_keystroke(
@@ -831,6 +859,54 @@ mod tests {
                     assert_eq!(
                         encode(&keystroke, phase, all_events, true).unwrap(),
                         format!("\x1b[{code};{modifier_code}:{event_code}u").as_bytes(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn meta_press_availability_matches_encoding_in_legacy_and_kitty_modes() {
+        use TerminalMode as Mode;
+
+        for (keystroke, expected) in [
+            (key("f", None, OPT), MetaPressEncoding::Always),
+            (key("c", None, OPT_CTRL), MetaPressEncoding::Always),
+            (key("f20", None, OPT), MetaPressEncoding::Always),
+            (key("backspace", None, OPT), MetaPressEncoding::Always),
+            (
+                key("f21", None, OPT),
+                MetaPressEncoding::WithMode(Mode::KITTY_KEYBOARD_PROTOCOL),
+            ),
+            (
+                key("9", None, OPT_CTRL),
+                MetaPressEncoding::WithMode(
+                    Mode::DISAMBIGUATE_ESC_CODES | Mode::REPORT_ALL_KEYS_AS_ESC,
+                ),
+            ),
+            (key("unknown", None, OPT), MetaPressEncoding::Never),
+        ] {
+            assert_eq!(meta_press_encoding(&keystroke), expected);
+            for mode in [
+                Mode::empty(),
+                Mode::APP_CURSOR,
+                Mode::DISAMBIGUATE_ESC_CODES,
+                Mode::REPORT_EVENT_TYPES,
+                Mode::REPORT_ALTERNATE_KEYS,
+                Mode::REPORT_ALL_KEYS_AS_ESC,
+                Mode::REPORT_ASSOCIATED_TEXT,
+                Mode::KITTY_KEYBOARD_PROTOCOL,
+            ] {
+                let available = match expected {
+                    MetaPressEncoding::Always => true,
+                    MetaPressEncoding::WithMode(flags) => mode.intersects(flags),
+                    MetaPressEncoding::Never => false,
+                };
+                for phase in [Phase::Press, Phase::Repeat] {
+                    assert_eq!(
+                        encode(&keystroke, phase, mode, true).is_some(),
+                        available,
+                        "{keystroke:?}, {phase:?}, {mode:?}"
                     );
                 }
             }

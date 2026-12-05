@@ -138,7 +138,7 @@ impl Root {
             .sessions_listed()
             .then(|| self.workspace.pane(id).map(|pane| pane.active_tab()))
             .flatten()
-            .filter(|tab| tab.state == TabState::Live)
+            .filter(|tab| tab.state == TabState::Live && !self.closing.contains(&tab.session))
             .map(|tab| &tab.session);
         match bar.state.search(query, step, live_session) {
             FindAction::Skip => return,
@@ -184,6 +184,7 @@ impl Root {
             .get_mut(&id)
             .and_then(|view| view.find.0.as_mut())
             .and_then(|bar| bar.refinement.take())
+            && !self.closing.contains(&session)
         {
             self.send_find(id, session, query, FindStep::Refine);
         }

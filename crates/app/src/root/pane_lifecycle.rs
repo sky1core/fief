@@ -3,18 +3,33 @@ use super::render::RootRegionView;
 use crate::geometry::FLOATING_INNER_RADIUS;
 use crate::{
     preferences::SettingsGlobal,
-    terminal_view::{PaneEvent, TerminalPane},
+    terminal_view::{Content, PaneEvent, TerminalPane},
 };
 use fief_core::protocol::ClientMessage;
 use fief_model::{
     quit::QuitState,
-    workspace::tabs::{Pane, PaneId, TabState},
+    workspace::tabs::{Pane, PaneId, Tab},
 };
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Focusable, ScrollHandle, Window, px};
 
 use super::{PaneView, Root, RootRegion};
 
 impl Root {
+    pub(super) fn sync_terminal_visibility(&self, window: &Window, cx: &mut Context<Self>) {
+        for (&id, pane) in &self.panes {
+            let visible = self.pane_is_visible(id);
+            pane.terminal.update(cx, |terminal, cx| {
+                if visible
+                    && !terminal.is_visible()
+                    && self.closing.contains(&self.pane(id).active_tab().session)
+                {
+                    return;
+                }
+                terminal.set_visible(visible, window, cx);
+            });
+        }
+    }
+
     pub(crate) fn focused_terminal_handle(&self, cx: &App) -> Option<FocusHandle> {
         self.workspace
             .focused()
@@ -79,8 +94,9 @@ impl Root {
             .expect("view has a pane")
             .active_tab();
         let floating = self.workspace.is_floating(id);
-        let session = (tab.state == TabState::Live && self.workspace.pane_visible(id))
-            .then(|| tab.session.clone());
+        let content = self.tab_content(tab);
+        let session = content.session().cloned();
+        let visible = self.pane_is_visible(id);
         let agent_program = session
             .as_ref()
             .and_then(|session| self.session_info(session))
@@ -94,13 +110,14 @@ impl Root {
         let terminal = cx.new(|cx| {
             let mut terminal = TerminalPane::new(
                 shared,
-                session.clone(),
+                content,
                 font_size,
                 occluding_bounds,
                 bottom_radius,
                 window,
                 cx,
             );
+            terminal.set_visible(visible, window, cx);
             terminal.set_agent_program(agent_program, cx);
             terminal
         });
@@ -162,8 +179,9 @@ impl Root {
             .pane(id)
             .expect("view has a pane")
             .active_tab();
-        let session = (tab.state == TabState::Live && self.workspace.pane_visible(id))
-            .then(|| tab.session.clone());
+        let content = self.tab_content(tab);
+        let session = content.session().cloned();
+        let visible = self.pane_is_visible(id);
         let agent_program = session
             .as_ref()
             .and_then(|session| self.session_info(session))
@@ -182,8 +200,17 @@ impl Root {
         }
         view.find.switch_session(&tab.session);
         view.terminal.update(cx, |terminal, cx| {
-            terminal.show_session(session, agent_program, window, cx)
+            terminal.set_visible(visible, window, cx);
+            terminal.show_content(content, agent_program, window, cx);
         });
+    }
+
+    fn tab_content(&self, tab: &Tab) -> Content {
+        if self.closing.contains(&tab.session) {
+            Content::Empty
+        } else {
+            Content::for_tab(tab)
+        }
     }
 
     pub(super) fn request_active_tab_reveal(&mut self, id: PaneId) {

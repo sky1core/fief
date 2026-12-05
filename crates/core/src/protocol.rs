@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 26;
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LINK_BYTES: usize = 4096;
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
@@ -17,10 +17,10 @@ const MESSAGE_CONTINUES: u32 = 1 << 31;
 #[serde(try_from = "u32", into = "u32")]
 #[repr(u32)]
 pub enum RefreshRate {
+    #[default]
     Hz60 = 60,
     Hz30 = 30,
     Hz15 = 15,
-    #[default]
     Hz10 = 10,
     Hz5 = 5,
 }
@@ -138,9 +138,14 @@ pub enum ClientMessage {
     Attach {
         session: SessionId,
         size: GridSize,
+        request: u64,
     },
     Detach {
         session: SessionId,
+    },
+    PauseFrames {
+        session: SessionId,
+        request: u64,
     },
     Input {
         session: SessionId,
@@ -164,6 +169,7 @@ pub enum ClientMessage {
     },
     CopySelection {
         session: SessionId,
+        allow_program_input: bool,
     },
     MarkSeen {
         session: SessionId,
@@ -190,7 +196,7 @@ pub enum ClientMessage {
         only_if_empty: bool,
     },
     SetAppearance(Appearance),
-    SetRefreshRate(RefreshRate),
+    SetMaxRefreshRate(RefreshRate),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -210,6 +216,14 @@ pub enum HostMessage {
         result: Result<(), String>,
     },
     Frame(Frame),
+    FramesAttached {
+        session: SessionId,
+        request: u64,
+    },
+    FramesPaused {
+        session: SessionId,
+        request: u64,
+    },
     ClipboardPart {
         session: SessionId,
         text: String,
@@ -492,6 +506,7 @@ pub struct Frame {
     pub selection: Option<SelectionSpan>,
     pub has_selection: bool,
     pub full: bool,
+    pub more_parts: bool,
     pub styles: Vec<Style>,
     pub lines: Vec<FrameLine>,
 }
@@ -718,9 +733,9 @@ mod tests {
     }
 
     #[test]
-    fn client_refresh_rates_round_trip_and_unsupported_values_are_rejected() {
+    fn client_maximum_refresh_rates_round_trip_and_unsupported_values_are_rejected() {
         for rate in RefreshRate::ALL {
-            let message = ClientMessage::SetRefreshRate(rate);
+            let message = ClientMessage::SetMaxRefreshRate(rate);
             let mut wire = Vec::new();
             write_client_message(&mut wire, &message).unwrap();
             assert_eq!(read_client_message(&mut wire.as_slice()).unwrap(), message);
@@ -788,6 +803,7 @@ mod tests {
             }),
             has_selection: true,
             full: true,
+            more_parts: false,
             styles: vec![Style {
                 fg: 0xffffff,
                 bg: None,

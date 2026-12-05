@@ -378,9 +378,9 @@ pub fn probe(
         return None;
     }
     let lookup_claude = agent.is_some() && claude::is_program(&name);
-    let rollout_probe = agent
-        .as_ref()
-        .and_then(|_| codex::RolloutProbe::for_program(&name, group, &members));
+    let rollout_probe = agent.as_ref().and_then(|_| {
+        codex::RolloutProbe::for_program(&name, process.pid, &members, &program.invocation)
+    });
     let lookup_codex = rollout_probe.is_some();
     let (claude, claude_version, rollout) = match agent.as_mut() {
         Some(agent) if lookup_claude => {
@@ -408,7 +408,7 @@ pub fn probe(
                 (true, Some(conversation), _) => {
                     RestoreInputs::Claude(cwd.to_owned(), conversation.clone())
                 }
-                (true, None, true) => {
+                (_, None, true) => {
                     let id = rollout.as_ref().and_then(codex::Rollout::conversation_id);
                     let folder = id
                         .and_then(|_| (agent.as_mut()?.codex_cwd)(rollout.as_ref()?))
@@ -466,7 +466,7 @@ fn typed_command(invocation: &Invocation) -> Vec<OsString> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::{claude::claude_options, codex::codex_resume_arguments};
+    use crate::claude::claude_options;
     use std::{
         fs,
         os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::CommandExt},
@@ -717,18 +717,11 @@ mod tests {
     }
 
     #[test]
-    fn only_option_lists_are_rebuilt_into_resume_commands() {
+    fn only_claude_option_lists_are_rebuilt_into_resume_commands() {
         const ID: &str = "0a1b2c3d-4e5f-4061-8723-456789abcdef";
         let words = |args: &[&str]| -> Vec<OsString> { args.iter().map(OsString::from).collect() };
         let claude = |args: &[&str]| {
             claude_options(&words(args)).map(|kept| {
-                kept.into_iter()
-                    .map(|word| word.to_str().unwrap().to_owned())
-                    .collect::<Vec<_>>()
-            })
-        };
-        let codex = |args: &[&str]| {
-            codex_resume_arguments(&words(args), None, false).map(|kept| {
                 kept.into_iter()
                     .map(|word| word.to_str().unwrap().to_owned())
                     .collect::<Vec<_>>()
@@ -776,30 +769,6 @@ mod tests {
         assert_eq!(claude(&["-r", "notes"]), None);
         assert_eq!(claude(&["fix the bug"]), None);
         assert_eq!(claude(&["--verbose", "--", "--resume"]), None);
-
-        assert_eq!(codex(&[]), Some(vec![]));
-        assert_eq!(
-            codex(&["--no-alt-screen"]),
-            Some(vec!["--no-alt-screen".into()])
-        );
-        assert_eq!(
-            codex(&["resume", "--last", "--no-daemon"]),
-            Some(vec!["--no-daemon".into()])
-        );
-        assert_eq!(
-            codex(&["resume", ID, "--search"]),
-            Some(vec![ID.into(), "--search".into()])
-        );
-        assert_eq!(codex(&["--no-daemon", "resume"]), None);
-        assert_eq!(codex(&["--cd", "resume", "resume", "work"]), None);
-        assert_eq!(codex(&["resume", "work"]), None);
-        assert_eq!(
-            codex(&["-m", "o3", "--search"]),
-            Some(vec!["-m".into(), "o3".into(), "--search".into()])
-        );
-        assert_eq!(codex(&["-m", "o3", "fix the bug"]), None);
-        assert_eq!(codex(&["--search", "fix the bug"]), None);
-        assert_eq!(codex(&["--", "resume"]), None);
     }
 
     #[test]

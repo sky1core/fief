@@ -118,11 +118,20 @@ impl Session {
         live_resume: Option<Resume>,
         command_running: bool,
         shell_integration_active: bool,
+        observed_codex: bool,
     ) -> Option<Resume> {
         let mut restoring = lock(&self.restoring);
-        let Some(restore) = restoring.as_ref() else {
+        let Some(restore) = restoring.as_mut() else {
             return live_resume;
         };
+        if observed_codex {
+            match &live_resume {
+                Some(resume) if restore.resume != *resume => restore.resume = resume.clone(),
+                None => *restoring = None,
+                Some(_) => {}
+            }
+            return live_resume;
+        }
         match restore.phase {
             RestorePhase::ShellPrefill | RestorePhase::Kept
                 if command_running && self.typed.load(Ordering::Acquire) =>
@@ -304,6 +313,44 @@ pub(super) fn line_editor_mode(mode: &InputMode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_codex_picker_replaces_the_submitted_resume_in_saved_state() {
+        let (stop, _stopped) = std::os::unix::net::UnixStream::pair().unwrap();
+        let session = crate::session::tests::session(
+            crate::session::tests::info().id,
+            0,
+            None,
+            stop,
+            fief_core::protocol::GridSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+        );
+        let picker = Resume {
+            line: "codex resume --model M".into(),
+            cwd: "/work".into(),
+            program_name: Some("codex".into()),
+            submit: true,
+        };
+        *lock(&session.restoring) = Some(Restoring {
+            resume: Resume {
+                line: "codex resume 019abcde-f012-7abc-8def-0123456789ab --model M".into(),
+                ..picker.clone()
+            },
+            phase: RestorePhase::AutoSubmitted { started: false },
+        });
+        assert_eq!(
+            session.resume_for_save(Some(picker.clone()), true, true, true),
+            Some(picker.clone())
+        );
+        assert_eq!(
+            session.resume_for_save(None, true, true, false),
+            Some(picker)
+        );
+    }
 
     #[test]
     fn startup_restore_reuses_a_waiting_shell_and_checks_replacements_before_typing() {

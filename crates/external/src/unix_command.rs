@@ -79,6 +79,7 @@ pub(crate) fn typed_word(word: &OsStr) -> Option<String> {
         return None;
     }
     let plain = !word.is_empty()
+        && !word.starts_with('=')
         && word
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"%+,-./:=@_".contains(&byte));
@@ -89,9 +90,49 @@ pub(crate) fn typed_word(word: &OsStr) -> Option<String> {
     })
 }
 
+pub(crate) fn literal_command_prefix(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut word_start = 0;
+    for (index, byte) in line.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, byte) {
+            (Some(b'\''), b'\'') | (Some(b'"'), b'"') => quote = None,
+            (Some(b'\''), _) => {}
+            (_, b'\\') => escaped = true,
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (_, b'$' | b'`') | (None, b'~' | b'*' | b'?' | b'[' | b'{') => {
+                return &line[..word_start];
+            }
+            (None, b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' | b'\n') => {
+                return &line[..index];
+            }
+            (None, b' ' | b'\t') => word_start = index + 1,
+            _ => {}
+        }
+    }
+    line
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    #[test]
+    fn a_typed_option_value_survives_zsh_filename_expansion() {
+        for value in ["=zsh", "~", "~/project"] {
+            let word = typed_word(OsStr::new(value)).unwrap();
+            let output = std::process::Command::new("/bin/zsh")
+                .args(["-fc", &format!("printf '%s' {word}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, value.as_bytes());
+        }
+    }
+
     #[test]
     fn words_are_quoted_only_when_the_shell_would_split_or_expand_them() {
         let typed = |word: &str| typed_word(OsStr::new(word));

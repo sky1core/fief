@@ -23,6 +23,19 @@ impl Restore {
             None => &self.cwd,
         }
     }
+
+    pub(super) fn unconfirm_codex(&mut self) {
+        if let Some(resume) = self.resume.as_mut() {
+            unconfirm_codex_resume(resume);
+        }
+    }
+}
+
+pub fn unconfirm_codex_resume(resume: &mut Resume) {
+    if let Some(line) = fief_external::codex::picker_from_command(&resume.line) {
+        resume.line = line;
+        resume.submit = true;
+    }
 }
 
 pub fn session_restore(info: &SessionInfo) -> Option<Restore> {

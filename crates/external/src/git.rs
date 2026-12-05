@@ -93,15 +93,6 @@ pub(crate) struct GitLayout {
 }
 
 pub(crate) fn read_git_layout(cwd: &Path) -> Option<GitLayout> {
-    find_git_layout(cwd, false)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn read_worktree_layout(cwd: &Path) -> Option<GitLayout> {
-    find_git_layout(cwd, true)
-}
-
-fn find_git_layout(cwd: &Path, git_file_only: bool) -> Option<GitLayout> {
     for root in cwd.ancestors() {
         let entry = root.join(".git");
         let metadata = match fs::symlink_metadata(&entry) {
@@ -111,9 +102,6 @@ fn find_git_layout(cwd: &Path, git_file_only: bool) -> Option<GitLayout> {
             Err(_) => return None,
         };
         let git_dir = if metadata.is_dir() {
-            if git_file_only {
-                continue;
-            }
             entry
         } else if metadata.is_file() {
             parse_git_dir(&read_metadata(&entry)?, root)?

@@ -1,9 +1,6 @@
-use crate::{
-    terminal_input::CopyDecision,
-    workspace::{
-        Workspace,
-        tabs::{PaneId, TabId},
-    },
+use crate::workspace::{
+    Workspace,
+    tabs::{PaneId, TabId},
 };
 
 #[derive(Clone, Copy)]
@@ -87,7 +84,6 @@ pub enum Item {
 pub fn menu_items(
     target: TargetKind,
     attached: bool,
-    copy: CopyDecision,
     can_paste: bool,
     alternate_screen: bool,
     tab_count: usize,
@@ -101,7 +97,7 @@ pub fn menu_items(
     };
     match target {
         TargetKind::Pane { can_split } => vec![
-            item("Copy", Copy, copy.menu_enabled()),
+            item("Copy", Copy, attached),
             item("Paste", Paste, attached && can_paste),
             item("Select All", SelectAll, attached),
             Item::Separator,
@@ -127,8 +123,6 @@ pub fn menu_items(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal_input::copy_decision;
-    use fief_core::protocol::TerminalMode;
 
     fn enabled(items: Vec<Item>) -> Vec<Command> {
         items
@@ -152,7 +146,6 @@ mod tests {
             enabled(menu_items(
                 TargetKind::Pane { can_split: true },
                 false,
-                copy_decision(false, true, TerminalMode::empty()),
                 true,
                 false,
                 2
@@ -163,12 +156,12 @@ mod tests {
             enabled(menu_items(
                 TargetKind::Pane { can_split: true },
                 true,
-                copy_decision(true, false, TerminalMode::empty()),
                 true,
                 false,
                 2
             )),
             [
+                Copy,
                 Paste,
                 SelectAll,
                 Find,
@@ -183,14 +176,13 @@ mod tests {
     }
 
     #[test]
-    fn pane_menu_allows_copy_of_a_selection_and_disables_clear_on_the_alternate_screen() {
+    fn pane_menu_allows_copy_and_disables_clear_on_the_alternate_screen() {
         use Command::*;
 
         assert_eq!(
             enabled(menu_items(
                 TargetKind::Pane { can_split: true },
                 true,
-                copy_decision(true, true, TerminalMode::empty()),
                 true,
                 true,
                 2
@@ -202,16 +194,11 @@ mod tests {
     }
 
     #[test]
-    fn pane_menu_allows_copy_when_the_program_receives_it() {
+    fn pane_menu_allows_copy_with_an_empty_clipboard() {
         assert!(
             enabled(menu_items(
                 TargetKind::Pane { can_split: true },
                 true,
-                copy_decision(
-                    true,
-                    false,
-                    TerminalMode::MOUSE_REPORT_CLICK | TerminalMode::DISAMBIGUATE_ESC_CODES
-                ),
                 false,
                 false,
                 1,
@@ -226,7 +213,6 @@ mod tests {
             !enabled(menu_items(
                 TargetKind::Pane { can_split: true },
                 true,
-                copy_decision(true, false, TerminalMode::empty()),
                 false,
                 false,
                 2
@@ -240,25 +226,11 @@ mod tests {
         use Command::*;
 
         assert_eq!(
-            enabled(menu_items(
-                TargetKind::Tab,
-                false,
-                copy_decision(false, false, TerminalMode::empty()),
-                false,
-                false,
-                1
-            )),
+            enabled(menu_items(TargetKind::Tab, false, false, false, 1)),
             [RenameTab, CloseTab, ClosePane],
         );
         assert_eq!(
-            enabled(menu_items(
-                TargetKind::Tab,
-                false,
-                copy_decision(false, false, TerminalMode::empty()),
-                false,
-                false,
-                2
-            )),
+            enabled(menu_items(TargetKind::Tab, false, false, false, 2)),
             [RenameTab, CloseTab, CloseOtherTabs, ClosePane],
         );
     }

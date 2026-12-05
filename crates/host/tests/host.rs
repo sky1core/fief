@@ -510,6 +510,7 @@ impl Client {
     fn copy_selection(&mut self, session: &SessionId) -> (String, usize) {
         self.send(ClientMessage::CopySelection {
             session: session.clone(),
+            allow_program_input: true,
         });
         let mut copied = String::new();
         let mut parts = 0;
@@ -604,6 +605,7 @@ impl Client {
         self.send(ClientMessage::Attach {
             session: session.clone(),
             size: SIZE,
+            request: 0,
         });
         self.wait_screen(session, "prompt", Screen::has_prompt);
     }
@@ -659,6 +661,7 @@ fn shell_output_reaches_frames_and_typing_sends_only_changed_rows() {
     client.send(ClientMessage::Attach {
         session: id.clone(),
         size: SIZE,
+        request: 0,
     });
     let first = client.wait_for("first frame", |message| session_frame(message, &id));
     assert!(first.full);
@@ -2886,6 +2889,7 @@ fn restored_line_skips_a_startup_key_prompt(read: &str, answered: &str) {
     client.send(ClientMessage::Attach {
         session: id.clone(),
         size: SIZE,
+        request: 0,
     });
     client.wait_screen(&id, "the startup key prompt", |screen| {
         screen.has_line("key?")
@@ -3043,8 +3047,8 @@ fn foreground_programs_are_recorded_as_resume_lines() {
         &mut client,
         "the Codex conversation picker",
         Some(Resume {
-            line: "codex agent_process --exact --ignored --nocapture --quiet".into(),
-            submit: false,
+            line: "codex resume".into(),
+            submit: true,
             cwd: project.clone(),
             program_name: None,
         }),
@@ -3118,55 +3122,413 @@ fn claude_agent_status_updates_from_the_transcript_and_clears_at_the_prompt() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn codex_agent_status_uses_the_rollout_open_in_the_foreground_group() {
+fn codex_ignores_a_rollout_opened_by_its_same_group_shell() {
+    let host = start_codex_host();
+    let project = host.folder("project");
+    let rollout = format!(
+        r#"{{"type":"session_meta","payload":{{"id":"019abcde-f012-7abc-8def-0123456789ab","cwd":"{}","originator":"codex-tui"}}}}"#,
+        project.display(),
+    );
+    fs::write(project.join("rollout-shell.jsonl"), format!("{rollout}\n")).unwrap();
+
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.attach(&id);
+    client.input(
+        &id,
+        "unsetopt MONITOR; exec 7>>rollout-shell.jsonl; echo shell-ready\r",
+    );
+    client.wait_screen(&id, "the shell opened the rollout", |screen| {
+        screen.has_line("shell-ready")
+    });
+    client.input(&id, "codex 7>&-\r");
+    client.wait_screen(&id, "Codex ready", |screen| screen.has_line("codex ready"));
+    client.wait_info(&id, "Codex without a directly observed rollout", |info| {
+        info.agent_program == Some(protocol::AgentProgram::Codex)
+            && info
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.line == "codex resume" && resume.submit)
+    });
+    client.input(&id, "quit\n");
+    client.wait_info(&id, "the shell prompt", |info| info.process.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_agent_status_follows_the_direct_conversation_switch() {
     use fief_core::protocol::AgentStatus;
 
-    let host = TestHost::start_with(
-        None,
-        &[(
-            "project/rollout-test.jsonl",
+    let host = start_codex_host();
+    let project = host.folder("project");
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.attach(&id);
+    client.input(&id, "codex\r");
+    client.wait_screen(&id, "Codex ready", |screen| screen.has_line("codex ready"));
+    for (file, thread, model, tokens) in [
+        (
+            "rollout-first.jsonl",
+            "019abcde-f012-7abc-8def-0123456789ab",
+            "gpt-6.2-sol",
+            180593,
+        ),
+        (
+            "rollout-second.jsonl",
+            "019abcde-f012-7abc-8def-0123456789ac",
+            "gpt-6.2-astra",
+            25000,
+        ),
+    ] {
+        let contents = format!(
             concat!(
-                r#"{"timestamp":"2025-01-01T00:00:00.000Z","type":"session_meta","payload":{"id":"019abcde-f012-7abc-8def-0123456789ab","cwd":"/project","originator":"codex-tui"}}"#,
+                r#"{{"type":"session_meta","payload":{{"id":"{0}","cwd":"{1}","originator":"codex-tui"}}}}"#,
                 "\n",
-                r#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"high"}}"#,
+                r#"{{"type":"turn_context","payload":{{"model":"{2}","effort":"high"}}}}"#,
                 "\n",
-                r#"{"timestamp":"2025-01-01T00:00:00.123Z","type":"token_usage_record","payload":{"thread_id":"019abcde-f012-7abc-8def-0123456789ab","response_id":"resp_1","usage":{"total_tokens":180593}}}"#,
+                r#"{{"timestamp":"2025-01-01T00:00:00.123Z","type":"token_usage_record","payload":{{"thread_id":"{0}","response_id":"resp_1","usage":{{"total_tokens":{3}}}}}}}"#,
                 "\n",
-                r#"{"timestamp":"2025-01-01T00:00:20.456Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":180593},"model_context_window":475000}}}"#,
+                r#"{{"timestamp":"2025-01-01T00:00:20.456Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"total_tokens":{3}}},"model_context_window":475000}}}}}}"#,
                 "\n",
             ),
-        )],
-    );
-    let codex = host.dir.join("project/codex");
-    fs::write(
-        &codex,
-        r#"#!/bin/bash
-if [ "$#" -eq 1 ]; then
-    exec -a codex /bin/bash "$0" "$1" waiting
-fi
-/bin/sleep "$1"
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
-    let (mut client, _) = host.connect();
-    let id = client.create(&host.folder("project"));
-    client.attach(&id);
-    client.input(&id, "PATH=\"$PWD:$PATH\" codex 30 3>> rollout-test.jsonl\r");
-    let expected = AgentStatus {
-        model: Some("gpt-6.2-sol".into()),
-        effort: Some("high".into()),
-        context_tokens: Some(180593),
-        context_window: Some(475000),
-        last_response_unix_ms: Some(1_735_689_600_123),
-    };
-    client.wait_info(&id, "Codex rollout status", |info| {
-        info.agent.as_ref() == Some(&expected)
-    });
-    client.input(&id, "\x03");
+            thread,
+            project.display(),
+            model,
+            tokens,
+        );
+        fs::write(project.join(file), contents).unwrap();
+        client.input(&id, &format!("open {file}\n"));
+        let resume = format!("codex resume {thread}");
+        let expected = AgentStatus {
+            model: Some(model.into()),
+            effort: Some("high".into()),
+            context_tokens: Some(tokens),
+            context_window: Some(475000),
+            last_response_unix_ms: Some(1_735_689_600_123),
+        };
+        client.wait_info(&id, file, |info| {
+            info.agent.as_ref() == Some(&expected)
+                && info
+                    .resume
+                    .as_ref()
+                    .is_some_and(|value| value.line == resume && value.submit)
+        });
+    }
+    client.input(&id, "quit\n");
     client.wait_info(&id, "the shell after the rollout closed", |info| {
         info.process.is_none() && info.agent.is_none()
     });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_title_selects_a_conversation_without_an_open_rollout() {
+    const THREAD: &str = "019abcde-f012-7abc-8def-0123456789ab";
+    const TITLE: &str = "Codex | 019abcde-f012-7abc-8def-01234...";
+    let host = start_codex_host();
+    let project = host.folder("project");
+    let day = host.folder("codex-profile/sessions/2025/11/25");
+    fs::write(
+        day.join(format!("rollout-2025-11-25T22-00-00-{THREAD}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"type":"session_meta","payload":{{"id":"{}","cwd":"{}","originator":"codex-tui"}}}}"#,
+                "\n",
+                r#"{{"type":"turn_context","payload":{{"model":"gpt-6.2-sol","effort":"high"}}}}"#,
+                "\n",
+            ),
+            THREAD,
+            project.display(),
+        ),
+    )
+    .unwrap();
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.attach(&id);
+    client.input(&id, "CODEX_HOME=\"$HOME/codex-profile\" codex\r");
+    client.wait_screen(&id, "Codex ready", |screen| screen.has_line("codex ready"));
+    client.input(&id, &format!("title {TITLE}\n"));
+    let resume_command = format!(" codex resume {THREAD}");
+    client.wait_info(&id, "the conversation from the OSC title", |info| {
+        info.title.as_deref() == Some(TITLE)
+            && info.agent.as_ref().and_then(|agent| agent.model.as_deref()) == Some("gpt-6.2-sol")
+            && info.resume.as_ref().is_some_and(|resume| {
+                resume.line.starts_with("CODEX_HOME=")
+                    && resume.line.ends_with(&resume_command)
+                    && resume.submit
+            })
+    });
+    client.input(&id, "quit\n");
+    client.wait_info(&id, "the shell prompt", |info| info.process.is_none());
+}
+
+#[cfg(target_os = "macos")]
+fn start_codex_host() -> TestHost {
+    TestHost::start_prepared(Some("zsh"), |dir| {
+        write_startup_files(
+            dir,
+            &[(
+                "zsh/.zshrc",
+                "export PS1='$ '; export PATH=\"$HOME/bin:$PATH\"\n",
+            )],
+        );
+        let bin = dir.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let compiled = Command::new("/usr/bin/clang")
+            .args(["-std=c17", "-Wall", "-Wextra", "-Werror"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex.c"))
+            .arg("-o")
+            .arg(bin.join("codex"))
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shutdown_saves_and_restores_the_latest_direct_codex_conversation() {
+    const FIRST_ID: &str = "019abcde-f012-7abc-8def-0123456789ab";
+    const SECOND_ID: &str = "019abcde-f012-7abc-8def-0123456789ac";
+    let mut host = start_codex_host();
+    let project = host.folder("switch-codex");
+    for (file, id) in [
+        ("rollout-first.jsonl", FIRST_ID),
+        ("rollout-second.jsonl", SECOND_ID),
+    ] {
+        let header = format!(
+            r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{}","originator":"codex-tui"}}}}"#,
+            project.display(),
+        );
+        fs::write(project.join(file), format!("{header}\n")).unwrap();
+    }
+
+    let (mut client, _) = host.connect();
+    let id = client.create(&project);
+    client.attach(&id);
+    let first_resume = format!("codex resume {FIRST_ID}");
+    client.input(&id, &format!("{first_resume}\r"));
+    client.wait_screen(&id, "Codex ready", |screen| screen.has_line("codex ready"));
+    client.input(&id, "open rollout-first.jsonl\n");
+    client.wait_info(&id, "the first direct conversation", |info| {
+        info.resume
+            .as_ref()
+            .is_some_and(|resume| resume.line == first_resume)
+    });
+    client.input(&id, "canonical\n");
+    client.wait_screen(&id, "Codex in canonical input mode", |screen| {
+        screen.has_line("canonical mode")
+    });
+    client.input(&id, "open rollout-second.jsonl\n");
+    client.wait_screen(&id, "the second rollout opened", |screen| {
+        screen.has_line("rollout-second.jsonl opened")
+    });
+
+    client.send(ClientMessage::Shutdown {
+        only_if_empty: false,
+    });
+    let saved = client.wait_for("final information for Codex", |message| match message {
+        HostMessage::FinalSessionInfo(info) if info.id == id => Some(info.clone()),
+        HostMessage::ShutdownComplete => panic!("shutdown completed before the final Codex probe"),
+        _ => None,
+    });
+    let resume = saved.resume.as_ref().expect("Codex resume command");
+    assert_eq!(resume.line, format!("codex resume {SECOND_ID}"));
+    assert_eq!(resume.cwd, project);
+    assert!(resume.submit);
+    client.wait_for("shutdown completed", |message| {
+        matches!(message, HostMessage::ShutdownComplete).then_some(())
+    });
+    assert!(host.wait_exit().success());
+
+    host.process = start_host_process_with(&host.socket, Some("zsh"));
+    let (mut client, _) = host.connect();
+    let restored = client.create_with(&saved.cwd.unwrap(), saved.resume);
+    client.attach(&restored.id);
+    client.wait_screen(&restored.id, "the second conversation resumed", |screen| {
+        screen.has_line(&format!("resuming {SECOND_ID}"))
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ambiguous_shared_codex_rollouts_stay_out_of_status_and_shutdown_restore() {
+    use std::{
+        io::{BufRead, Write},
+        os::unix::process::CommandExt,
+    };
+
+    const FIRST_ID: &str = "019abcde-f012-7abc-8def-0123456789ab";
+    const SECOND_ID: &str = "019abcde-f012-7abc-8def-0123456789ac";
+    const THIRD_ID: &str = "019abcde-f012-7abc-8def-0123456789ad";
+    let mut host = start_codex_host();
+    let project = host.folder("shared-codex");
+    let sessions = host.folder(".codex/sessions");
+    let header = |id| {
+        format!(
+            concat!(
+                r#"{{"type":"session_meta","payload":{{"id":"{0}","cwd":"{1}","originator":"codex-tui"}}}}"#,
+                "\n",
+                r#"{{"type":"turn_context","payload":{{"model":"gpt-test","effort":"high"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2025-01-01T00:00:20.456Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"total_tokens":42}}}}}}}}"#,
+                "\n",
+            ),
+            id,
+            project.display(),
+        )
+    };
+    let mut backend = Command::new(host.dir.join("bin/codex"));
+    backend
+        .env_clear()
+        .arg("--backend")
+        .arg(sessions.join("rollout-first.jsonl"))
+        .arg(sessions.join("rollout-second.jsonl"))
+        .arg(sessions.join("rollout-third.jsonl"))
+        .arg(header(FIRST_ID))
+        .arg(header(SECOND_ID))
+        .arg(header(THIRD_ID))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    unsafe {
+        backend.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut backend = backend.spawn().unwrap();
+    let mut input = backend.stdin.take().unwrap();
+    let mut output = BufReader::new(backend.stdout.take().unwrap());
+    let mut write_rollout = |action: &str| {
+        writeln!(input, "{action}").unwrap();
+        let mut received = String::new();
+        output.read_line(&mut received).unwrap();
+        assert_eq!(received.trim_end(), action);
+    };
+
+    let (mut client, _) = host.connect();
+    let first = client.create(&project);
+    let second = client.create(&project);
+    for id in [&first, &second] {
+        client.attach(id);
+        client.input(id, "codex\r");
+        client.wait_screen(id, "Codex ready", |screen| screen.has_line("codex ready"));
+        client.wait_info(id, "foreground Codex", |info| {
+            info.process.as_deref() == Some("codex")
+        });
+    }
+    let assert_picker = |info: &SessionInfo| {
+        assert!(info.agent.is_none(), "{info:?}");
+        let resume = info.resume.as_ref().expect("Codex resume command");
+        assert_eq!(resume.line, "codex resume");
+        assert_eq!(resume.cwd, project);
+        assert!(resume.submit);
+    };
+    let assert_live_picker = |host: &TestHost, id: &SessionId| {
+        let (_, sessions) = host.connect();
+        assert_picker(sessions.iter().find(|info| &info.id == id).unwrap());
+    };
+    for id in [&first, &second] {
+        client.input(id, "initial\n");
+    }
+    for id in [&first, &second] {
+        client.wait_screen(id, "initial Codex input", |screen| {
+            screen.has_line("initial input received")
+        });
+    }
+    write_rollout("first");
+    for _ in 0..2 {
+        thread::sleep(Duration::from_secs(6));
+        write_rollout("update");
+        for id in [&first, &second] {
+            assert_live_picker(&host, id);
+        }
+    }
+
+    client.input(&first, "\x1b[D\n");
+    client.wait_screen(&first, "cursor key in Codex", |screen| {
+        screen.has_line("cursor received")
+    });
+    write_rollout("second");
+    thread::sleep(Duration::from_secs(1));
+    assert_live_picker(&host, &first);
+    assert_live_picker(&host, &second);
+
+    client.input(&second, "quit\n");
+    client.wait_info(&second, "the shell after the peer exited", |info| {
+        info.process.is_none()
+    });
+    assert_live_picker(&host, &first);
+    client.input(&second, &format!("codex resume {FIRST_ID}\r"));
+    client.wait_screen(&second, "Codex launched with an explicit ID", |screen| {
+        screen.has_line(&format!("resuming {FIRST_ID}"))
+    });
+    client.wait_info(&second, "unconfirmed explicit resume", |info| {
+        info.process.as_deref() == Some("codex")
+    });
+    assert_live_picker(&host, &second);
+    client.input(&second, "quit\n");
+    client.wait_info(&second, "the shell after explicit resume exited", |info| {
+        info.process.is_none()
+    });
+    write_rollout("third");
+    assert_live_picker(&host, &first);
+    client.input(&first, "quit\n");
+    client.wait_info(&first, "the shell before explicit resume", |info| {
+        info.process.is_none()
+    });
+    client.input(&first, &format!("codex resume --model M {THIRD_ID}\r"));
+    client.wait_screen(
+        &first,
+        "Codex launched with a model and explicit ID",
+        |screen| screen.has_line(&format!("resuming {THIRD_ID}")),
+    );
+    client.wait_info(&first, "Codex picker with the original model", |info| {
+        info.agent.is_none()
+            && info.resume.as_ref().is_some_and(|resume| {
+                resume.line == "codex resume --model M" && resume.cwd == project && resume.submit
+            })
+    });
+    client.input(&first, "canonical\n");
+    client.wait_screen(&first, "Codex in canonical input mode", |screen| {
+        screen.has_line("canonical mode")
+    });
+    write_rollout("close-third");
+    client.send(ClientMessage::Shutdown {
+        only_if_empty: false,
+    });
+    let saved = client.wait_for("final information for Codex", |message| match message {
+        HostMessage::FinalSessionInfo(info) if info.id == first => Some(info.clone()),
+        HostMessage::ShutdownComplete => panic!("shutdown completed before the final Codex probe"),
+        _ => None,
+    });
+    assert!(saved.agent.is_none());
+    let resume = saved.resume.as_ref().expect("Codex resume command");
+    assert_eq!(resume.line, "codex resume --model M");
+    assert_eq!(resume.cwd, project);
+    assert!(resume.submit);
+    client.wait_for("shutdown completed", |message| {
+        matches!(message, HostMessage::ShutdownComplete).then_some(())
+    });
+    assert!(host.wait_exit().success());
+    drop(input);
+    assert!(backend.wait().unwrap().success());
+
+    host.process = start_host_process_with(&host.socket, Some("zsh"));
+    let (mut client, _) = host.connect();
+    let restored = client.create_with(&saved.cwd.unwrap(), saved.resume);
+    client.attach(&restored.id);
+    client.wait_screen(
+        &restored.id,
+        "automatically submitted Codex picker",
+        |screen| screen.has_line("codex resume picker --model M"),
+    );
 }
 
 const BASHRC: &str = r#"PS1='$ '
@@ -4388,6 +4750,7 @@ fn assert_shell_multiline_restore(host: &TestHost, can_paste: impl FnOnce(&Path)
     client.send(ClientMessage::Attach {
         session: id.clone(),
         size: SIZE,
+        request: 0,
     });
     client.wait_screen(&id, "shell after startup", |screen| {
         screen.lines.iter().any(|line| line.starts_with('$'))
@@ -5022,6 +5385,7 @@ fn restored_commands_keep_the_recorded_wrapper_name_for_one_run() {
         client.send(ClientMessage::Attach {
             session: restored.clone(),
             size: SIZE,
+            request: 0,
         });
         if !submit {
             client.wait_screen(&restored, "the prefilled restore line", |screen| {
@@ -5641,6 +6005,7 @@ precmd_functions+=(user_precmd)\n"
     client.send(ClientMessage::Attach {
         session: id.clone(),
         size: SIZE,
+        request: 0,
     });
     client.wait_screen(&id, "the empty vared field", |screen| {
         screen.has_line("name:")
@@ -5879,6 +6244,7 @@ fn an_ended_shell_removes_its_session_unless_it_failed_before_any_input() {
     other.send(ClientMessage::Attach {
         session: id.clone(),
         size: SIZE,
+        request: 0,
     });
     assert!(
         other
@@ -5925,6 +6291,7 @@ fn scroll_position_is_shared_and_input_returns_to_the_bottom() {
     viewer.send(ClientMessage::Attach {
         session: id.clone(),
         size: SIZE,
+        request: 0,
     });
     assert_eq!(
         viewer
@@ -6006,6 +6373,7 @@ fn handshake_rejects_other_versions_and_requests_for_unknown_sessions_fail() {
     client.send(ClientMessage::Attach {
         session: unknown.clone(),
         size: SIZE,
+        request: 0,
     });
     let error = client.wait_for("unknown session error", |message| match message {
         HostMessage::Error { session, message } => Some((session.clone(), message.clone())),

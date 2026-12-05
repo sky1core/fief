@@ -9,8 +9,6 @@ use crate::{
 };
 use fief_core::protocol::SessionInfo;
 use fief_external::shell_integration::{CommandReport, ShellHooks};
-#[cfg(target_os = "macos")]
-use std::time::SystemTime;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -144,11 +142,6 @@ impl Session {
                 if !matches!(pty::wait_writable(master, stopped), Ok(true)) {
                     break 'writer;
                 }
-                #[cfg(target_os = "macos")]
-                if matches!(input, PtyInput::Client(_)) {
-                    self.codex_claims
-                        .record_input(self.pid, &self.id, SystemTime::now());
-                }
                 match master.write(bytes) {
                     Ok(0) => break 'writer,
                     Ok(written) => {
@@ -172,7 +165,7 @@ impl Session {
     }
 
     fn read_output(
-        &self,
+        self: &Arc<Self>,
         events: &SessionEventHandler<'_>,
         master: &File,
         buffer: &mut [u8],
@@ -197,7 +190,7 @@ impl Session {
                     },
                 )
             });
-            events(SessionEvent::RequestMetadataRefresh);
+            events(SessionEvent::RequestMetadataRefresh(self));
         }
         Ok(PtyOutputRead {
             bytes: read,
@@ -206,7 +199,7 @@ impl Session {
     }
 
     fn drain_readable_output(
-        &self,
+        self: &Arc<Self>,
         events: &SessionEventHandler<'_>,
         master: &File,
         buffer: &mut [u8],
@@ -293,15 +286,16 @@ impl Session {
             return (group, info);
         }
         let mut info = self.info();
-        if let Some(cwd) = self
-            .foreground_target(&master, pty::foreground_group(&master))
+        let target = self.foreground_target(&master, pty::foreground_group(&master));
+        info.resume = self.recorded_codex_picker(target);
+        if let Some(cwd) = target
             .cwd()
+            .or_else(|| info.resume.as_ref().map(|resume| resume.cwd.clone()))
         {
             info.cwd = Some(cwd);
         }
         info.process = None;
         info.agent_program = None;
-        info.resume = None;
         info.agent = None;
         (group, info)
     }
@@ -441,7 +435,7 @@ impl Session {
                             mode,
                             || drain().is_ok_and(|output| !output.command_reports),
                             #[cfg(target_os = "macos")]
-                            Some((&mut probe, now)),
+                            Some(&mut probe),
                         )
                     })
                     .unwrap_or(true);
@@ -509,6 +503,31 @@ mod tests {
         );
         assert_eq!(result, None);
         assert_eq!(current.get(), deadline);
+    }
+
+    #[test]
+    fn final_probe_replaces_cached_resume_without_a_periodic_reader() {
+        let (master, _slave) = pty::open(SIZE).unwrap();
+        let (stop, _stopped) = UnixStream::pair().unwrap();
+        let session = session_with_master(-1, Arc::new(File::from(master)), stop);
+        lock(&session.info).resume = Some(fief_core::protocol::Resume {
+            line: "codex resume 019abcde-f012-7abc-8def-0123456789ab".into(),
+            cwd: "/".into(),
+            submit: true,
+            program_name: None,
+        });
+        let changed = AtomicUsize::new(0);
+        let (_, final_info) = session.probe_final_info(
+            &|event| {
+                if matches!(event, SessionEvent::Changed(_)) {
+                    changed.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(changed.load(Ordering::Relaxed), 1);
+        assert_eq!(final_info.resume, None);
+        assert_eq!(session.info().resume, None);
     }
 
     #[test]
@@ -639,7 +658,7 @@ mod tests {
             let requests = AtomicUsize::new(0);
             session.read_loop(
                 &|event| {
-                    if matches!(event, SessionEvent::RequestMetadataRefresh) {
+                    if matches!(event, SessionEvent::RequestMetadataRefresh(_)) {
                         requests.fetch_add(1, Ordering::Relaxed);
                     }
                 },
@@ -659,10 +678,6 @@ mod tests {
             super::super::SpawnOptions {
                 shell: &shell,
                 shell_integration: None,
-                #[cfg(target_os = "macos")]
-                codex_claims: Arc::new(crate::codex_claims::CodexClaims::new(
-                    mpsc::sync_channel(1).0,
-                )),
                 appearance: Appearance::Dark,
                 id: super::super::tests::info().id,
                 cwd: Path::new("/"),

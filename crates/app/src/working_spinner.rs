@@ -16,7 +16,7 @@ use std::{
 };
 
 const STEPS: usize = 12;
-const INTERVAL: Duration = Duration::from_millis(100);
+const PHASE_INTERVAL: Duration = Duration::from_millis(100);
 static DIRECTIONS: LazyLock<[(f32, f32); STEPS]> =
     LazyLock::new(|| std::array::from_fn(|step| (TAU * step as f32 / STEPS as f32).sin_cos()));
 
@@ -80,7 +80,7 @@ struct SpinnerWindow {
     visible: bool,
     phase: usize,
     phase_changed_at: Instant,
-    refresh_rate: RefreshRate,
+    max_refresh_rate: RefreshRate,
     redraw_at: Option<Instant>,
     timer: Option<Task<()>>,
     _visibility: Subscription,
@@ -112,7 +112,7 @@ impl SpinnerClock {
         }
         let now = cx.background_executor().now();
         let phase = clock.phase_at(now);
-        let refresh_rate = cx.global::<SettingsGlobal>().0.refresh_rate;
+        let max_refresh_rate = cx.global::<SettingsGlobal>().0.max_refresh_rate;
         clock.windows.insert(
             handle,
             SpinnerWindow {
@@ -120,8 +120,8 @@ impl SpinnerClock {
                 visible: window.is_visible(),
                 phase,
                 phase_changed_at: now,
-                refresh_rate,
-                redraw_at: Some(now + INTERVAL.max(refresh_rate.interval())),
+                max_refresh_rate,
+                redraw_at: Some(now + PHASE_INTERVAL.max(max_refresh_rate.interval())),
                 timer: None,
                 _visibility: window.observe_window_visibility(|visibility, window, cx| {
                     Self::visibility_changed(window, visibility.is_visible(), cx);
@@ -154,23 +154,23 @@ impl SpinnerClock {
         let Some(state) = clock.windows.get(&handle).filter(|state| state.visible) else {
             return;
         };
-        let refresh_rate = cx.global::<SettingsGlobal>().0.refresh_rate;
+        let max_refresh_rate = cx.global::<SettingsGlobal>().0.max_refresh_rate;
         let now = cx.background_executor().now();
-        let minimum_gap = refresh_rate.interval();
+        let minimum_gap = PHASE_INTERVAL.max(max_refresh_rate.interval());
         let next_phase_at = state.phase_changed_at + minimum_gap;
-        let (phase, redraw_at) = if minimum_gap > INTERVAL && now < next_phase_at {
-            (state.phase, next_phase_at)
+        let phase = if now < next_phase_at {
+            state.phase
         } else {
-            let redraw_at = if state.redraw_at.is_none() && minimum_gap <= INTERVAL {
-                clock.next_step_at(now).max(now + minimum_gap)
-            } else {
-                now + INTERVAL.max(minimum_gap)
-            };
-            (clock.phase_at(now), redraw_at)
+            clock.phase_at(now)
+        };
+        let redraw_at = if minimum_gap > PHASE_INTERVAL && now < next_phase_at {
+            next_phase_at
+        } else {
+            now + minimum_gap
         };
         let state = clock.windows.get_mut(&handle).unwrap();
-        if state.refresh_rate != refresh_rate {
-            state.refresh_rate = refresh_rate;
+        if state.max_refresh_rate != max_refresh_rate {
+            state.max_refresh_rate = max_refresh_rate;
             state.timer = None;
         }
         if state.phase != phase {
@@ -276,8 +276,8 @@ impl SpinnerClock {
                 *started_at = Some(now);
                 state.phase = *phase;
                 state.phase_changed_at = now;
-                state.refresh_rate = cx.global::<SettingsGlobal>().0.refresh_rate;
-                state.redraw_at = Some(now + INTERVAL.max(state.refresh_rate.interval()));
+                state.max_refresh_rate = cx.global::<SettingsGlobal>().0.max_refresh_rate;
+                state.redraw_at = Some(now + PHASE_INTERVAL.max(state.max_refresh_rate.interval()));
             }
             state.arm_timer(handle, cx);
         } else {
@@ -292,8 +292,10 @@ impl SpinnerClock {
         let state = clock.windows.get_mut(&window.window_handle()).unwrap();
         state.visible = visible;
         if visible {
-            state.redraw_at =
-                Some(cx.background_executor().now() + INTERVAL.max(state.refresh_rate.interval()));
+            state.redraw_at = Some(
+                cx.background_executor().now()
+                    + PHASE_INTERVAL.max(state.max_refresh_rate.interval()),
+            );
             for &view in state.views.keys() {
                 cx.notify(view);
             }
@@ -326,14 +328,8 @@ impl SpinnerClock {
 impl ClockState {
     fn phase_at(&self, now: Instant) -> usize {
         let elapsed = self.started_at.map_or(Duration::ZERO, |start| now - start);
-        let steps = elapsed.as_nanos() / INTERVAL.as_nanos();
+        let steps = elapsed.as_nanos() / PHASE_INTERVAL.as_nanos();
         (self.phase + (steps % STEPS as u128) as usize) % STEPS
-    }
-
-    fn next_step_at(&self, now: Instant) -> Instant {
-        let elapsed = self.started_at.map_or(Duration::ZERO, |start| now - start);
-        let remaining = INTERVAL.as_nanos() - elapsed.as_nanos() % INTERVAL.as_nanos();
-        now + Duration::from_nanos(remaining as u64)
     }
 
     fn pause_if_idle(&mut self, cx: &App) {

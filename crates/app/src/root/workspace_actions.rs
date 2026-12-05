@@ -132,22 +132,25 @@ impl Root {
             }))
             .on_action(cx.listener(|root, _: &Copy, _, cx| {
                 if let Some(pane) = root.workspace.focused().and_then(|id| root.panes.get(&id)) {
-                    pane.terminal.read(cx).copy();
+                    pane.terminal.update(cx, |terminal, _| terminal.copy());
                 }
             }))
             .on_action(cx.listener(|root, _: &SelectAll, _, cx| {
                 if let Some(pane) = root.workspace.focused().and_then(|id| root.panes.get(&id)) {
-                    pane.terminal.read(cx).select_all();
+                    pane.terminal
+                        .update(cx, |terminal, _| terminal.select_all());
                 }
             }))
             .on_action(cx.listener(|root, _: &ClearBuffer, _, cx| {
                 if let Some(pane) = root.workspace.focused().and_then(|id| root.panes.get(&id)) {
-                    pane.terminal.read(cx).clear_above_cursor();
+                    pane.terminal
+                        .update(cx, |terminal, _| terminal.clear_above_cursor());
                 }
             }))
             .on_action(cx.listener(|root, action: &ScrollTerminal, _, cx| {
                 if let Some(pane) = root.workspace.focused().and_then(|id| root.panes.get(&id)) {
-                    pane.terminal.read(cx).scroll_primary_screen(action.0);
+                    pane.terminal
+                        .update(cx, |terminal, _| terminal.scroll_primary_screen(action.0));
                 }
             }))
             .on_action(cx.listener(|root, _: &Paste, _, cx| {

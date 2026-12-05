@@ -1,5 +1,6 @@
 use super::Root;
-use fief_external::terminal_input::{ShellPathSyntax, paths_for_paste};
+use fief_core::protocol::SessionId;
+use fief_external::terminal_input::ShellPathSyntax;
 use fief_model::{terminal_input::shell_path_syntax, workspace::tabs::PaneId};
 use gpui::{App, ClipboardItem, Context, ExternalPaths, Window};
 
@@ -23,13 +24,8 @@ impl Clipboard {
 }
 
 impl Root {
-    pub(super) fn pane_path_syntax(&self, id: PaneId, cx: &App) -> ShellPathSyntax {
-        let session = self
-            .panes
-            .get(&id)
-            .and_then(|pane| pane.terminal.read(cx).input_session())
-            .and_then(|session| self.session_info(session));
-        shell_path_syntax(session)
+    pub(super) fn session_path_syntax(&self, session: &SessionId) -> ShellPathSyntax {
+        shell_path_syntax(self.session_info(session))
     }
 
     pub(crate) fn paste_dropped_paths(
@@ -40,10 +36,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.focus_pane(id, window, cx);
-        if let Some(text) = paths_for_paste(paths.paths(), self.pane_path_syntax(id, cx))
-            && let Some(pane) = self.panes.get(&id)
-        {
-            pane.terminal.update(cx, |pane, _| pane.paste(&text));
+        if let Some(pane) = self.panes.get(&id) {
+            pane.terminal.update(cx, |terminal, _| {
+                terminal.paste_paths(paths.paths(), |session| self.session_path_syntax(session));
+            });
         }
     }
 
@@ -51,9 +47,9 @@ impl Root {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(pane) = self.panes.get(&id)
         {
-            let syntax = self.pane_path_syntax(id, cx);
             pane.terminal.update(cx, |terminal, _| {
-                terminal.paste_clipboard(item.entries(), syntax);
+                terminal
+                    .paste_clipboard(item.entries(), |session| self.session_path_syntax(session));
             });
         }
     }

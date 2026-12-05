@@ -16,6 +16,10 @@ use std::collections::HashSet;
 pub(super) struct CloseRequests(PendingCloses);
 
 impl CloseRequests {
+    pub(super) fn contains(&self, session: &SessionId) -> bool {
+        self.0.contains(session)
+    }
+
     pub(super) fn disconnected(&mut self) {
         self.0.disconnected();
     }
@@ -123,9 +127,20 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pending_panes: Vec<_> = sessions
+            .iter()
+            .filter(|session| self.closing.contains(session))
+            .filter_map(|session| self.workspace.find_session(session))
+            .filter_map(|(pane, tab)| (self.pane(pane).active_id() == tab).then_some(pane))
+            .collect();
         let confirmed = self.closing.0.begin_confirmations(sessions, |session| {
             self.workspace.find_session(session).map(|(_, tab)| tab)
         });
+        for pane in pending_panes {
+            if !self.closing.contains(&self.pane(pane).active_tab().session) {
+                self.show_active_tab(pane, window, cx);
+            }
+        }
         let (title, detail, button) = match confirmed.as_slice() {
             [] => return,
             [(session, origin)]
@@ -182,7 +197,17 @@ impl Root {
             let choice = answer.await;
             let _ = this.update_in(cx, |root, window, cx| {
                 for (session, origin) in confirmed {
-                    if !root.closing.0.finish_confirmation(&session, origin) || choice != Ok(0) {
+                    if !root.closing.0.finish_confirmation(&session, origin) {
+                        continue;
+                    }
+                    if choice != Ok(0) {
+                        if let CloseOrigin::Tab(tab) = origin
+                            && let Some((pane, current_tab)) = root.workspace.find_session(&session)
+                            && current_tab == tab
+                            && root.pane(pane).active_id() == tab
+                        {
+                            root.show_active_tab(pane, window, cx);
+                        }
                         continue;
                     }
                     match origin {

@@ -27,7 +27,12 @@ impl QuitState {
     pub fn permits_message(self, message: &ClientMessage) -> bool {
         let terminal_input = matches!(
             message,
-            ClientMessage::Input { .. } | ClientMessage::ForwardImagePaste { .. }
+            ClientMessage::Input { .. }
+                | ClientMessage::ForwardImagePaste { .. }
+                | ClientMessage::CopySelection {
+                    allow_program_input: true,
+                    ..
+                }
         );
         !self.shutdown_started() && (self == Self::Idle || !terminal_input)
     }

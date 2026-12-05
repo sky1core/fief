@@ -183,46 +183,9 @@ pub fn child_terminal(parent: i32, pid: i32) -> Option<ProcessTerminal> {
     (session_id(pid) == Some(pid)).then_some(terminal)
 }
 
-pub(crate) struct UserProcess {
-    pub(crate) pid: i32,
-    pub(crate) group: i32,
-    pub(crate) has_controlling_terminal: bool,
-    pub(crate) started_at: SystemTime,
-}
-
 pub(crate) fn session_id(pid: i32) -> Option<i32> {
     let session = unsafe { libc::getsid(pid) };
     (session > 0).then_some(session)
-}
-
-const PROC_FLAG_CONTROLT: u32 = 0x80;
-
-pub(crate) fn user_processes(euid: u32, command: &str) -> Option<Vec<UserProcess>> {
-    let mib = [
-        libc::CTL_KERN,
-        libc::KERN_PROC,
-        libc::KERN_PROC_UID,
-        euid as i32,
-    ];
-    let candidates = kernel_entries(&mib, |entry| {
-        let name = CStr::from_bytes_until_nul(&entry[KINFO_PROC_COMM])
-            .ok()?
-            .to_bytes();
-        let name = &name[..name.len().min(libc::MAXCOMLEN - 1)];
-        (name == command.as_bytes() && entry[KINFO_PROC_STAT] != ZOMBIE).then(|| {
-            i32::from_ne_bytes(
-                entry[KINFO_PROC_PID..KINFO_PROC_PID + 4]
-                    .try_into()
-                    .unwrap(),
-            )
-        })
-    })?;
-    Some(
-        candidates
-            .into_iter()
-            .filter_map(|pid| user_process(pid, euid, Some(command)))
-            .collect(),
-    )
 }
 
 fn listed_pids(kind: u32, argument: u32) -> Option<Vec<i32>> {
@@ -248,47 +211,7 @@ fn listed_pids(kind: u32, argument: u32) -> Option<Vec<i32>> {
     }
 }
 
-pub(crate) fn process_for_user(pid: i32, euid: u32) -> Option<UserProcess> {
-    user_process(pid, euid, None)
-}
-
-fn user_process(pid: i32, euid: u32, command: Option<&str>) -> Option<UserProcess> {
-    let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let written = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if written != size {
-        return None;
-    }
-    let info = unsafe { info.assume_init() };
-    let name = info.pbi_comm.map(|byte| byte as u8);
-    (info.pbi_uid == euid
-        && info.pbi_status != u32::from(ZOMBIE)
-        && command.is_none_or(|command| {
-            CStr::from_bytes_until_nul(&name)
-                .is_ok_and(|name| name.to_bytes() == command.as_bytes())
-        }))
-    .then_some(UserProcess {
-        pid,
-        group: info.pbi_pgid as i32,
-        has_controlling_terminal: info.pbi_flags & PROC_FLAG_CONTROLT != 0
-            && info.e_tdev != u32::MAX,
-        started_at: UNIX_EPOCH
-            + Duration::from_secs(info.pbi_start_tvsec)
-            + Duration::from_micros(info.pbi_start_tvusec),
-    })
-}
-
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
-
-const FWRITE: u32 = 0x2;
 
 #[repr(C)]
 struct ProcFileInfo {
@@ -305,13 +228,23 @@ struct VnodeFdInfoWithPath {
     vnode: libc::vnode_info_path,
 }
 
-pub(crate) fn writable_files(pid: i32) -> Option<impl Iterator<Item = PathBuf>> {
-    Some(
-        file_descriptors(pid)?
-            .into_iter()
-            .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
-            .filter_map(move |fd| regular_file_path_open_for_writing(pid, fd.proc_fd)),
-    )
+pub(crate) fn visit_open_files(
+    pid: i32,
+    mut visit: impl FnMut(PathBuf, u32, u64) -> std::ops::ControlFlow<()>,
+) -> Option<std::ops::ControlFlow<()>> {
+    use std::ops::ControlFlow;
+
+    for fd in file_descriptors(pid)? {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+            continue;
+        }
+        if let Some((path, device, inode)) = open_regular_file(pid, fd.proc_fd).ok()?
+            && visit(path, device, inode).is_break()
+        {
+            return Some(ControlFlow::Break(()));
+        }
+    }
+    Some(ControlFlow::Continue(()))
 }
 
 fn file_descriptors(pid: i32) -> Option<Vec<libc::proc_fdinfo>> {
@@ -322,7 +255,7 @@ fn file_descriptors(pid: i32) -> Option<Vec<libc::proc_fdinfo>> {
         let mut fds = Vec::<libc::proc_fdinfo>::with_capacity(capacity as usize);
         let size = capacity.checked_mul(libc::PROC_PIDLISTFD_SIZE)?;
         let written = list(fds.as_mut_ptr().cast(), size);
-        if written <= 0 || written > size {
+        if written <= 0 || written > size || written % libc::PROC_PIDLISTFD_SIZE != 0 {
             return None;
         }
         if written < size {
@@ -333,7 +266,7 @@ fn file_descriptors(pid: i32) -> Option<Vec<libc::proc_fdinfo>> {
     }
 }
 
-fn regular_file_path_open_for_writing(pid: i32, fd: i32) -> Option<PathBuf> {
+fn open_regular_file(pid: i32, fd: i32) -> Result<Option<(PathBuf, u32, u64)>, ()> {
     let mut info = MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
     let size = size_of::<VnodeFdInfoWithPath>() as libc::c_int;
     let written = unsafe {
@@ -346,15 +279,15 @@ fn regular_file_path_open_for_writing(pid: i32, fd: i32) -> Option<PathBuf> {
         )
     };
     if written != size {
-        return None;
+        return Err(());
     }
     let info = unsafe { info.assume_init() };
-    if info.file.open_flags & FWRITE == 0
-        || info.vnode.vip_vi.vi_stat.vst_mode & libc::S_IFMT != libc::S_IFREG
-    {
-        return None;
+    let stat = &info.vnode.vip_vi.vi_stat;
+    if stat.vst_mode & libc::S_IFMT != libc::S_IFREG {
+        return Ok(None);
     }
-    vnode_path(&info.vnode)
+    let path = vnode_path(&info.vnode).ok_or(())?;
+    Ok(Some((path, stat.vst_dev, stat.vst_ino)))
 }
 
 fn kernel_processes(mib: &[libc::c_int]) -> Option<Vec<Process>> {
@@ -392,12 +325,6 @@ fn kernel_process(entry: &[u8]) -> Option<Process> {
         return None;
     }
     let bytes = |at: usize| -> [u8; 4] { entry[at..at + 4].try_into().unwrap() };
-    let seconds = i64::from_ne_bytes(
-        entry[KINFO_PROC_START_SECONDS..KINFO_PROC_START_SECONDS + 8]
-            .try_into()
-            .unwrap(),
-    );
-    let micros = i32::from_ne_bytes(bytes(KINFO_PROC_START_MICROS));
     let command = &entry[KINFO_PROC_COMM];
     let command = &command[..command.iter().position(|&byte| byte == 0)?];
     Some(Process {
@@ -406,9 +333,23 @@ fn kernel_process(entry: &[u8]) -> Option<Process> {
         group: i32::from_ne_bytes(bytes(KINFO_PROC_PGID)),
         euid: u32::from_ne_bytes(bytes(KINFO_PROC_EUID)),
         did_exec: u32::from_ne_bytes(bytes(KINFO_PROC_FLAGS)) & P_EXEC != 0,
-        started_unix_us: u64::try_from(seconds).ok()? * 1_000_000 + u64::try_from(micros).ok()?,
+        started_unix_us: kernel_process_start(entry)?,
         command: String::from_utf8_lossy(command).into_owned(),
     })
+}
+
+fn kernel_process_start(entry: &[u8]) -> Option<u64> {
+    let seconds = i64::from_ne_bytes(
+        entry[KINFO_PROC_START_SECONDS..KINFO_PROC_START_SECONDS + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let micros = i32::from_ne_bytes(
+        entry[KINFO_PROC_START_MICROS..KINFO_PROC_START_MICROS + 4]
+            .try_into()
+            .unwrap(),
+    );
+    Some(u64::try_from(seconds).ok()? * 1_000_000 + u64::try_from(micros).ok()?)
 }
 
 pub(crate) struct Invocation {
@@ -530,7 +471,6 @@ mod tests {
         let after = now_us();
         let pid = child.id() as i32;
         let found = process(pid);
-        let listed = user_processes(unsafe { libc::geteuid() }, "sleep");
         let invocation = invocation(pid);
         let group = group_processes(unsafe { libc::getpgrp() }).unwrap();
         child.kill().unwrap();
@@ -544,16 +484,6 @@ mod tests {
         assert!(found.did_exec);
         assert_eq!(found.command, "sleep");
         assert!((before..=after).contains(&found.started_unix_us));
-        let listed = listed.unwrap();
-        let listed = listed.iter().find(|process| process.pid == pid).unwrap();
-        assert_eq!(
-            listed
-                .started_at
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_micros(),
-            u128::from(found.started_unix_us)
-        );
         assert!(group.iter().any(|process| process.pid == pid));
 
         let invocation = invocation.unwrap();

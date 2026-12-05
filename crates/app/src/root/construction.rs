@@ -46,6 +46,7 @@ impl Root {
         let mut root = Self {
             shared,
             workspace,
+            window_visible: window.is_visible(),
             panes: HashMap::new(),
             shown_sessions: HashMap::new(),
             sidebar: crate::sidebar::Sidebar::new(cx),
@@ -124,6 +125,19 @@ impl Root {
             }
         });
         root._subscriptions.push(activation);
+        let visible_root = cx.weak_entity();
+        root._subscriptions
+            .push(window.observe_window_visibility(move |_, window, cx| {
+                if let Some(root) = visible_root.upgrade() {
+                    root.update(cx, |root, cx| {
+                        root.window_visible = window.is_visible();
+                        root.sync_terminal_visibility(window, cx);
+                        if root.window_visible {
+                            cx.notify();
+                        }
+                    });
+                }
+            }));
         #[cfg(target_os = "macos")]
         root._subscriptions
             .push(cx.observe_self(Self::update_focused_disk_folder));
@@ -135,15 +149,15 @@ impl Root {
         root._subscriptions.push(moved);
         let settings = &cx.global::<SettingsGlobal>().0;
         let mut accent = settings.accent;
-        let mut refresh_rate = settings.refresh_rate;
+        let mut max_refresh_rate = settings.max_refresh_rate;
         let settings = cx.observe_global::<SettingsGlobal>(move |root, cx| {
             let settings = &cx.global::<SettingsGlobal>().0;
             let accent_changed = settings.accent != accent;
             accent = settings.accent;
-            if refresh_rate != settings.refresh_rate {
-                refresh_rate = settings.refresh_rate;
+            if max_refresh_rate != settings.max_refresh_rate {
+                max_refresh_rate = settings.max_refresh_rate;
                 root.shared
-                    .send(ClientMessage::SetRefreshRate(refresh_rate));
+                    .send(ClientMessage::SetMaxRefreshRate(max_refresh_rate));
             }
             let terminal_font_family = terminal_font_family(settings, cx.text_system()).to_owned();
             for pane in root.panes.values() {

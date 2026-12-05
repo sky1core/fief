@@ -41,14 +41,14 @@ use fief_model::{
     },
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, AtlasKey, AtlasTile, Bounds, ClipboardItem, DevicePixels,
-    Entity, EntityInputHandler, HeadlessAppContext, InputEvent, KeyContext, KeyDownEvent,
-    KeyUpEvent, Keystroke, MenuItem, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NoopTextSystem, OsAction, ParentElement, Pixels, PlatformAtlas,
-    PlatformHeadlessRenderer, PlatformInput, Point, Quad, Scene, ScrollDelta, ScrollWheelEvent,
-    Size, Styled, StyledText, TestAppContext, TouchPhase, VisualTestContext, WindowBounds,
-    WindowHandle, WindowOptions, WindowVisibility, canvas, div, linear_color_stop, linear_gradient,
-    point, px, size,
+    AnyWindowHandle, App, AppContext, AtlasKey, AtlasTile, BorrowAppContext, Bounds, ClipboardItem,
+    DevicePixels, Entity, EntityInputHandler, HeadlessAppContext, InputEvent, KeyContext,
+    KeyDownEvent, KeyUpEvent, Keystroke, MenuItem, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, OsAction, ParentElement, Pixels,
+    PlatformAtlas, PlatformHeadlessRenderer, PlatformInput, Point, Quad, Scene, ScrollDelta,
+    ScrollWheelEvent, Size, Styled, StyledText, TestAppContext, TouchPhase, VisualTestContext,
+    WindowBounds, WindowHandle, WindowOptions, WindowVisibility, canvas, div, linear_color_stop,
+    linear_gradient, point, px, size,
 };
 use std::{
     borrow::Cow,
@@ -313,6 +313,10 @@ impl Gui {
     }
 
     fn attachment(&self, session: &SessionId) -> GridSize {
+        self.attachment_request(session).0
+    }
+
+    fn attachment_request(&self, session: &SessionId) -> (GridSize, u64) {
         let requests = self.requests();
         requests
             .iter()
@@ -320,7 +324,8 @@ impl Gui {
                 ClientMessage::Attach {
                     session: attached,
                     size,
-                } if attached == session => Some(*size),
+                    request,
+                } if attached == session => Some((*size, *request)),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no Attach for {session} in {requests:?}"))
@@ -428,9 +433,14 @@ impl Gui {
         cwd: Option<PathBuf>,
         lines: &[(&str, &[Hyperlink])],
     ) {
-        self.feed(HostMessage::Frame(Self::terminal_frame(
+        self.feed_frame(Self::terminal_frame(
             session, grid, mode, selection, cwd, lines,
-        )));
+        ));
+    }
+
+    fn feed_frame(&mut self, frame: Frame) {
+        self.host.send_frame(frame);
+        self.refresh();
     }
 
     fn terminal_frame(
@@ -462,6 +472,7 @@ impl Gui {
             }),
             has_selection: selection,
             full: true,
+            more_parts: false,
             styles: vec![Style {
                 fg: theme.terminal_foreground,
                 bg: None,
@@ -526,6 +537,7 @@ fn select(session: &SessionId, action: SelectAction) -> ClientMessage {
 fn copy_selection(session: &SessionId) -> ClientMessage {
     ClientMessage::CopySelection {
         session: session.clone(),
+        allow_program_input: true,
     }
 }
 
@@ -737,7 +749,7 @@ fn stationary_terminal_url_hover_survives_an_update_to_its_row(cx: &mut TestAppC
         None,
         &[("https://example.com progress:1", &[])],
     );
-    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.feed_frame(frame.clone());
     let url = gui.cell(2, 0, grid);
     gui.window.simulate_mouse_move(url, None, Modifiers::none());
     gui.refresh();
@@ -745,7 +757,7 @@ fn stationary_terminal_url_hover_survives_an_update_to_its_row(cx: &mut TestAppC
 
     frame.full = false;
     frame.lines[0].cells["https://example.com progress:".len()].ch = '2';
-    gui.feed(HostMessage::Frame(frame));
+    gui.feed_frame(frame);
     assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
 }
 
@@ -766,7 +778,7 @@ fn command_after_a_terminal_url_row_update_restores_stationary_hover(cx: &mut Te
         platform: true,
         ..Modifiers::none()
     };
-    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.feed_frame(frame.clone());
     let url = gui.cell(2, 0, grid);
     gui.window.simulate_mouse_move(url, None, command);
     gui.refresh();
@@ -777,7 +789,7 @@ fn command_after_a_terminal_url_row_update_restores_stationary_hover(cx: &mut Te
 
     frame.full = false;
     frame.lines[0].cells["https://example.com progress:".len()].ch = '2';
-    gui.feed(HostMessage::Frame(frame));
+    gui.feed_frame(frame);
     assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
     gui.window.simulate_modifiers_change(command);
     gui.refresh();
@@ -798,7 +810,7 @@ fn terminal_path_hover_survives_updates_to_other_rows(cx: &mut TestAppContext) {
         Some(gui.state.0.clone()),
         &[("see notes.txt here", &[]), ("working", &[])],
     );
-    gui.feed(HostMessage::Frame(initial.clone()));
+    gui.feed_frame(initial.clone());
     let hit = gui.cell(6, 0, grid);
     gui.window.simulate_mouse_move(hit, None, Modifiers::none());
     gui.refresh();
@@ -808,12 +820,12 @@ fn terminal_path_hover_survives_updates_to_other_rows(cx: &mut TestAppContext) {
     let mut status = initial.clone();
     status.lines.remove(0);
     status.lines[0].cells[0].ch = 'W';
-    gui.feed(HostMessage::Frame(status));
+    gui.feed_frame(status);
     assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
 
     initial.lines.truncate(1);
     initial.lines[0].cells[4].ch = 'v';
-    gui.feed(HostMessage::Frame(initial));
+    gui.feed_frame(initial);
     assert!(gui.window.debug_bounds("terminal-link-hover").is_none());
 }
 
@@ -1108,7 +1120,7 @@ fn terminal_link_menu_survives_updates_only_when_its_target_is_unchanged(cx: &mu
             Some(gui.state.0.clone()),
             &[(original, &[])],
         );
-        gui.feed(HostMessage::Frame(frame.clone()));
+        gui.feed_frame(frame.clone());
         gui.window
             .simulate_mouse_down(hit, MouseButton::Left, plain);
         frame.full = false;
@@ -1130,10 +1142,18 @@ fn terminal_link_menu_survives_updates_only_when_its_target_is_unchanged(cx: &mu
                 );
                 let root = window.root::<Root>().unwrap().unwrap();
                 let terminal = root.read(cx).pane_terminal(PaneId(1)).clone();
-                terminal.update(cx, |pane, cx| pane.apply_frame(frame, cx).unwrap());
+                terminal.update(cx, |pane, cx| {
+                    pane.apply_frame(
+                        frame,
+                        |_| fief_external::terminal_input::ShellPathSyntax::AnsiC,
+                        window,
+                        cx,
+                    )
+                    .unwrap()
+                });
             });
         } else {
-            gui.feed(HostMessage::Frame(frame));
+            gui.feed_frame(frame);
             gui.window.simulate_mouse_up(hit, MouseButton::Left, plain);
         }
         gui.refresh();
@@ -1267,7 +1287,7 @@ fn terminal_link_press_and_lookup_follow_shortcuts_and_modifier_changes(cx: &mut
         (
             mouse_capture() | Mode::DISAMBIGUATE_ESC_CODES,
             Some("cmd-c"),
-            Some(input(&info.id, b"\x1b[99;9u")),
+            Some(copy_selection(&info.id)),
         ),
         (
             Mode::empty(),
@@ -1358,7 +1378,7 @@ fn terminal_link_menu_copies_absolute_paths_below_the_clicked_row(cx: &mut TestA
         Some(gui.state.0.clone()),
         &[("notes.txt", &[]), ("no-link-here", &[]), ("working", &[])],
     );
-    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.feed_frame(frame.clone());
     let hit = gui.cell(2, 0, grid);
     gui.window
         .simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
@@ -1366,7 +1386,7 @@ fn terminal_link_menu_copies_absolute_paths_below_the_clicked_row(cx: &mut TestA
     let mut status = frame.clone();
     status.lines.drain(..2);
     status.lines[0].cells[0].ch = 'W';
-    gui.feed(HostMessage::Frame(status));
+    gui.feed_frame(status);
     gui.window
         .simulate_mouse_up(hit, MouseButton::Left, Modifiers::none());
     gui.refresh();
@@ -1401,7 +1421,7 @@ fn terminal_link_menu_copies_absolute_paths_below_the_clicked_row(cx: &mut TestA
         .simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
     frame.lines.truncate(1);
     frame.lines[0].cells[0].ch = 'v';
-    gui.feed(HostMessage::Frame(frame));
+    gui.feed_frame(frame);
     gui.window
         .simulate_mouse_up(hit, MouseButton::Left, Modifiers::none());
     gui.refresh();
@@ -1444,7 +1464,7 @@ fn terminal_path_menu_fits_above_a_row_near_the_window_bottom(cx: &mut TestAppCo
         &[("notes.txt", &[])],
     );
     frame.lines[0].row = row;
-    gui.feed(HostMessage::Frame(frame));
+    gui.feed_frame(frame);
     let hit = gui.cell(2, row, grid);
     let row_top = hit.y - px(f32::from(grid.cell_height) / 4.);
     gui.window.simulate_click(hit, Modifiers::none());
@@ -1555,7 +1575,15 @@ fn a_hovered_terminal_path_paints_the_two_joined_pieces() {
     let handle = cx
         .open_window(size(px(360.), px(200.)), |window, cx| {
             cx.new(|cx| {
-                TerminalPane::new(shared, Some(session.clone()), 15., None, px(0.), window, cx)
+                TerminalPane::new(
+                    shared,
+                    crate::terminal_view::Content::Session(session.clone()),
+                    15.,
+                    None,
+                    px(0.),
+                    window,
+                    cx,
+                )
             })
         })
         .unwrap();
@@ -1584,8 +1612,14 @@ fn a_hovered_terminal_path_paints_the_two_joined_pieces() {
     );
     cx.update(|cx| {
         handle
-            .update(cx, |pane, _, cx| {
-                pane.apply_frame(frame.clone(), cx).unwrap()
+            .update(cx, |pane, window, cx| {
+                pane.apply_frame(
+                    frame.clone(),
+                    |_| fief_external::terminal_input::ShellPathSyntax::AnsiC,
+                    window,
+                    cx,
+                )
+                .unwrap()
             })
             .unwrap()
     });
@@ -1608,7 +1642,15 @@ fn a_hovered_terminal_path_paints_the_two_joined_pieces() {
     frame.lines[0].cells[0].ch = 'W';
     cx.update(|cx| {
         handle
-            .update(cx, |pane, _, cx| pane.apply_frame(frame, cx).unwrap())
+            .update(cx, |pane, window, cx| {
+                pane.apply_frame(
+                    frame,
+                    |_| fief_external::terminal_input::ShellPathSyntax::AnsiC,
+                    window,
+                    cx,
+                )
+                .unwrap()
+            })
             .unwrap()
     });
     cx.run_until_parked();
@@ -1942,28 +1984,24 @@ fn edit_menu_actions_match_the_workspace_key_bindings(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn copy_action_and_menu_follow_selection_and_kitty_mode(cx: &mut TestAppContext) {
+fn copy_actions_send_the_same_request_in_each_screen_mode(cx: &mut TestAppContext) {
     let info = session("copy");
     let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
     let grid = gui.attachment(&info.id);
     let position = gui.cell(1, 1, grid);
     let kitty = mouse_capture() | Mode::DISAMBIGUATE_ESC_CODES;
+    let expected = [copy_selection(&info.id)];
 
-    gui.frame(&info.id, grid, kitty | Mode::REPORT_EVENT_TYPES, true);
-    gui.window.dispatch_action(Copy);
-    assert_eq!(gui.terminal_requests(), [copy_selection(&info.id)]);
-
-    for (mode, expected) in [
-        (kitty, vec![input(&info.id, b"\x1b[99;9u")]),
-        (
-            kitty | Mode::REPORT_EVENT_TYPES,
-            vec![
-                input(&info.id, b"\x1b[99;9u"),
-                input(&info.id, b"\x1b[99;9:3u"),
-            ],
-        ),
+    for (mode, selected) in [
+        (kitty | Mode::REPORT_EVENT_TYPES, true),
+        (kitty, false),
+        (kitty | Mode::REPORT_EVENT_TYPES, false),
+        (mouse_capture(), false),
+        (Mode::empty(), false),
     ] {
-        gui.frame(&info.id, grid, mode, false);
+        gui.frame(&info.id, grid, mode, selected);
+        gui.window.dispatch_action(Copy);
+        assert_eq!(gui.terminal_requests(), expected);
         gui.window.simulate_keystrokes("cmd-c");
         assert_eq!(gui.terminal_requests(), expected);
         gui.secondary_click(position);
@@ -1971,16 +2009,327 @@ fn copy_action_and_menu_follow_selection_and_kitty_mode(cx: &mut TestAppContext)
         assert!(gui.window.debug_bounds("context-menu").is_none());
         assert_eq!(gui.terminal_requests(), expected);
     }
-
-    gui.frame(&info.id, grid, mouse_capture(), false);
-    gui.secondary_click(position);
-    gui.click("context-menu-Copy");
-    gui.bounds("context-menu");
-    assert_eq!(gui.terminal_requests(), []);
 }
 
 #[gpui::test]
-fn an_open_terminal_menu_tracks_mode_only_frames(cx: &mut TestAppContext) {
+fn copying_immediately_after_select_all_uses_the_host_selection(cx: &mut TestAppContext) {
+    let info = session("copy-before-selection-frame");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    let mode = mouse_capture() | Mode::DISAMBIGUATE_ESC_CODES | Mode::REPORT_EVENT_TYPES;
+    gui.frame(&info.id, grid, mode, false);
+
+    gui.window.simulate_keystrokes("cmd-a cmd-c");
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            select(&info.id, SelectAction::All),
+            copy_selection(&info.id),
+        ],
+    );
+}
+
+#[gpui::test]
+fn completed_copy_results_from_two_sessions_write_the_clipboard_in_received_order(
+    cx: &mut TestAppContext,
+) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    for (session, prefix, suffix) in [(first.id, "first ", "copy"), (second.id, "second ", "copy")]
+    {
+        let previous = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        gui.feed(HostMessage::ClipboardPart {
+            session: session.clone(),
+            text: prefix.into(),
+            last: false,
+        });
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            previous
+        );
+        gui.feed(HostMessage::ClipboardPart {
+            session,
+            text: suffix.into(),
+            last: true,
+        });
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some(format!("{prefix}{suffix}"))
+        );
+    }
+}
+
+#[gpui::test]
+fn a_new_tab_queues_input_before_created(cx: &mut TestAppContext) {
+    assert_input_queued_before_created(cx, "cmd-t");
+}
+
+#[gpui::test]
+fn a_new_split_queues_input_before_created(cx: &mut TestAppContext) {
+    assert_input_queued_before_created(cx, "cmd-d");
+}
+
+fn assert_input_queued_before_created(cx: &mut TestAppContext, shortcut: &str) {
+    let info = session("existing");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(&info.id, grid, Mode::empty(), false);
+    gui.window.simulate_keystrokes(shortcut);
+    gui.refresh();
+    let created = created_session_request(&mut gui);
+
+    gui.window.simulate_keystrokes("up");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("paste".into())));
+    gui.window.dispatch_action(Paste);
+    gui.window.simulate_keystrokes("down");
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.feed(HostMessage::Created {
+        session: created.clone(),
+        result: Ok(()),
+    });
+    let grid = gui.attachment(&created);
+    assert!(gui.terminal_requests().is_empty());
+    gui.frame(
+        &created,
+        grid,
+        Mode::APP_CURSOR | Mode::BRACKETED_PASTE,
+        false,
+    );
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            input(&created, b"\x1bOA"),
+            input(&created, b"\x1b[200~paste\x1b[201~"),
+            input(&created, b"\x1bOB"),
+        ],
+        "{shortcut}"
+    );
+}
+
+fn created_session_request(gui: &mut Gui) -> SessionId {
+    gui.requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Create { session, .. } => Some(session),
+            _ => None,
+        })
+        .expect("new shell request")
+}
+
+#[gpui::test]
+fn a_starting_tab_quotes_queued_paste_and_drop_with_its_shell(cx: &mut TestAppContext) {
+    let info = session("existing");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(&info.id, grid, Mode::empty(), false);
+    gui.window.simulate_keystrokes("cmd-t");
+    gui.refresh();
+    let created = created_session_request(&mut gui);
+
+    let paths = gpui::ExternalPaths([PathBuf::from("/tmp/paste\nfile")].into_iter().collect());
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui::ClipboardEntry::ExternalPaths(paths).into());
+    });
+    gui.window.simulate_keystrokes("cmd-v");
+    gui.refresh();
+    let paths = gpui::ExternalPaths([PathBuf::from("/tmp/drop\nfile")].into_iter().collect());
+    let position = gui.bounds("pane-body-1").center();
+    gui.window
+        .simulate_mouse_move(position, None, Modifiers::none());
+    gui.window.update(|window, cx| {
+        window.dispatch_event(
+            gpui::FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+    });
+    gui.refresh();
+    gui.window.update(|window, cx| {
+        window.dispatch_event(
+            gpui::FileDropEvent::Submit { position }.to_platform_input(),
+            cx,
+        );
+    });
+    gui.refresh();
+    assert!(gui.terminal_requests().is_empty());
+
+    let fish = SessionInfo {
+        id: created.clone(),
+        shell: "fish".into(),
+        ..session("fish")
+    };
+    gui.feed(HostMessage::SessionChanged(Box::new(fish)));
+    gui.feed(HostMessage::Created {
+        session: created.clone(),
+        result: Ok(()),
+    });
+    let grid = gui.attachment(&created);
+    assert!(gui.terminal_requests().is_empty());
+    gui.frame(&created, grid, Mode::BRACKETED_PASTE, false);
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            input(&created, b"\x1b[200~/tmp/paste\\x0Afile \x1b[201~"),
+            input(&created, b"\x1b[200~/tmp/drop\\x0Afile \x1b[201~"),
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_failed_shell_does_not_replay_its_input_into_a_replacement(cx: &mut TestAppContext) {
+    let info = session("existing");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(&info.id, grid, Mode::empty(), false);
+    gui.window.simulate_keystrokes("cmd-t");
+    gui.refresh();
+    let failed = created_session_request(&mut gui);
+    gui.window.simulate_keystrokes("up");
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.feed(HostMessage::Created {
+        session: failed.clone(),
+        result: Err("Cannot start shell".into()),
+    });
+    let body = gui.bounds("pane-body-1");
+    let restart = gui.window.update(|window, cx| {
+        let border_color = hsla(crate::appearance::theme(cx).border_strong);
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| quad.border_color == border_color)
+            .map(|quad| {
+                let center = quad.bounds.center();
+                point(px(center.x.0 / scale), px(center.y.0 / scale))
+            })
+            .find(|center| body.contains(center))
+            .expect("restart button in the failed pane")
+    });
+    gui.click_at(restart);
+    let replacement = created_session_request(&mut gui);
+    assert_ne!(replacement, failed);
+    gui.feed(HostMessage::Created {
+        session: replacement.clone(),
+        result: Ok(()),
+    });
+    let grid = gui.attachment(&replacement);
+    gui.frame(&replacement, grid, Mode::APP_CURSOR, false);
+    assert!(gui.terminal_requests().is_empty());
+}
+
+#[gpui::test]
+fn closing_a_split_drops_input_queued_before_created(cx: &mut TestAppContext) {
+    let info = session("surviving");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(&info.id, grid, Mode::empty(), false);
+    gui.window.simulate_keystrokes("cmd-d");
+    gui.refresh();
+    let closed = created_session_request(&mut gui);
+    gui.window.simulate_keystrokes("up");
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.window.simulate_keystrokes("cmd-w");
+    gui.refresh();
+    assert!(gui.requests().contains(&ClientMessage::Close {
+        sessions: vec![closed.clone()],
+    }));
+    gui.feed(HostMessage::Created {
+        session: closed.clone(),
+        result: Ok(()),
+    });
+    let requests = gui.requests();
+    assert!(
+        !requests.iter().any(|request| matches!(request,
+            ClientMessage::Attach { session, .. } | ClientMessage::Input { session, .. }
+                if *session == closed
+        )),
+        "requests while closing: {requests:?}"
+    );
+    gui.feed(HostMessage::SessionRemoved(closed));
+    assert!(gui.window.debug_bounds("pane-body-2").is_none());
+    gui.frame(&info.id, grid, Mode::APP_CURSOR, false);
+    assert!(gui.terminal_requests().is_empty());
+    gui.window.simulate_keystrokes("down");
+    assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1bOB")]);
+}
+
+#[gpui::test]
+fn moving_a_closing_tab_into_a_new_split_does_not_attach_or_send_input(cx: &mut TestAppContext) {
+    let info = session("surviving");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(&info.id, grid, Mode::empty(), false);
+    gui.window.simulate_keystrokes("cmd-t");
+    gui.refresh();
+    let closing = created_session_request(&mut gui);
+    gui.window.simulate_keystrokes("up cmd-w");
+    gui.refresh();
+    assert!(gui.requests().contains(&ClientMessage::Close {
+        sessions: vec![closing.clone()],
+    }));
+    gui.feed(HostMessage::Created {
+        session: closing.clone(),
+        result: Ok(()),
+    });
+
+    gui.window.simulate_keystrokes("shift-alt-cmd-right");
+    gui.refresh();
+    gui.bounds("pane-body-2");
+    gui.window.simulate_keystrokes("down cmd-a cmd-c cmd-f a");
+    gui.refresh();
+    let requests = gui.requests();
+    assert!(
+        !requests.iter().any(|request| matches!(request,
+            ClientMessage::Attach { session, .. }
+                | ClientMessage::Input { session, .. }
+                | ClientMessage::Select { session, .. }
+                | ClientMessage::CopySelection { session, .. }
+                | ClientMessage::Find { session, .. } if *session == closing
+        )),
+        "requests for the closing tab: {requests:?}"
+    );
+    gui.feed(HostMessage::SessionRemoved(closing));
+    assert!(gui.window.debug_bounds("pane-body-2").is_none());
+}
+
+#[gpui::test]
+fn a_closing_tab_does_not_reattach_when_the_window_is_shown(cx: &mut TestAppContext) {
+    let info = session("closing");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let grid = gui.attachment(&info.id);
+    gui.frame(&info.id, grid, Mode::empty(), false);
+    gui.requests();
+    gui.window.simulate_keystrokes("cmd-w");
+    gui.refresh();
+    assert_eq!(
+        gui.requests(),
+        [ClientMessage::Close {
+            sessions: vec![info.id.clone()],
+        }]
+    );
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Hidden);
+    gui.refresh();
+    gui.requests();
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Visible);
+    gui.refresh();
+    gui.window.simulate_keystrokes("up");
+    let requests = gui.requests();
+    assert!(
+        !requests.iter().any(|request| matches!(request,
+            ClientMessage::Attach { session, .. } | ClientMessage::Input { session, .. }
+                if *session == info.id
+        )),
+        "requests after showing the closing tab: {requests:?}"
+    );
+}
+
+#[gpui::test]
+fn an_open_terminal_menu_copies_after_a_mode_only_frame(cx: &mut TestAppContext) {
     let info = session("menu-mode");
     let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
     let grid = gui.attachment(&info.id);
@@ -1992,7 +2341,7 @@ fn an_open_terminal_menu_tracks_mode_only_frames(cx: &mut TestAppContext) {
         None,
         &[("output", &[])],
     );
-    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.feed_frame(frame.clone());
     let position = gui.cell(1, 1, grid);
     gui.secondary_click(position);
     let copy = gui.bounds("context-menu-Copy").center();
@@ -2000,9 +2349,9 @@ fn an_open_terminal_menu_tracks_mode_only_frames(cx: &mut TestAppContext) {
     frame.full = false;
     frame.lines.clear();
     frame.mode = frame.mode | Mode::DISAMBIGUATE_ESC_CODES;
-    gui.feed(HostMessage::Frame(frame));
+    gui.feed_frame(frame);
     gui.window.simulate_click(copy, Modifiers::none());
-    assert_eq!(gui.terminal_requests(), [input(&info.id, b"\x1b[99;9u")]);
+    assert_eq!(gui.terminal_requests(), [copy_selection(&info.id)]);
 }
 
 #[gpui::test]
@@ -2076,7 +2425,7 @@ fn selection_drag_stops_scrolling_at_the_history_boundary(cx: &mut TestAppContex
     let above = point(start.x, gui.bounds("pane-body-1").top() - px(2.));
     let mut frame = Gui::terminal_frame(&info.id, grid, Mode::empty(), false, None, &[]);
     frame.history_size = 1;
-    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.feed_frame(frame.clone());
 
     gui.window
         .simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
@@ -2111,12 +2460,12 @@ fn selection_drag_stops_scrolling_at_the_history_boundary(cx: &mut TestAppContex
 
     frame.full = false;
     frame.display_offset = 1;
-    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.feed_frame(frame.clone());
     gui.advance_clock(3 * interval);
     assert!(gui.terminal_requests().is_empty());
 
     frame.history_size += 1;
-    gui.feed(HostMessage::Frame(frame));
+    gui.feed_frame(frame);
     gui.advance_clock(interval);
     assert!(gui.terminal_requests().iter().any(|request| matches!(
         request,
@@ -2185,7 +2534,7 @@ fn an_older_find_result_cannot_replace_the_newer_query_or_its_highlight(cx: &mut
     let grid = gui.attachment(&info.id);
     let match_cell = gui.cell(1, 0, grid);
     let mut frame = Gui::terminal_frame(&info.id, grid, Mode::empty(), false, None, &[("ab", &[])]);
-    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.feed_frame(frame.clone());
     gui.window.simulate_keystrokes("cmd-f a");
     gui.refresh();
     gui.window.simulate_keystrokes("b");
@@ -2225,7 +2574,7 @@ fn an_older_find_result_cannot_replace_the_newer_query_or_its_highlight(cx: &mut
         session: info.id,
         found: true,
     });
-    gui.feed(HostMessage::Frame(frame));
+    gui.feed_frame(frame);
     gui.window.update(|window, _| {
         let point = match_cell.scale(window.scale_factor());
         assert!(window.painted_quads().iter().any(|quad| {
@@ -2256,7 +2605,7 @@ fn ordered_frames_keep_unchanged_rows_and_update_selection_and_link_hover(cx: &m
         col: 0,
         visible_shape: Some(CursorShape::Block),
     });
-    gui.feed(HostMessage::Frame(initial.clone()));
+    gui.feed_frame(initial.clone());
     let row = [
         gui.cell(4, 0, grid),
         gui.cell(2, 1, grid),
@@ -2275,7 +2624,7 @@ fn ordered_frames_keep_unchanged_rows_and_update_selection_and_link_hover(cx: &m
     metadata.lines.clear();
     metadata.mode = Mode::BRACKETED_PASTE;
     metadata.history_size += 1;
-    gui.host.send(HostMessage::Frame(metadata.clone()));
+    gui.host.send_frame(metadata.clone());
 
     let mut delta = metadata;
     delta.styles[0].bg = Some(new_color);
@@ -2287,7 +2636,7 @@ fn ordered_frames_keep_unchanged_rows_and_update_selection_and_link_hover(cx: &m
     });
     delta.has_selection = true;
     delta.cursor.as_mut().unwrap().row = 1;
-    gui.host.send(HostMessage::Frame(delta));
+    gui.host.send_frame(delta);
     gui.refresh();
     assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
 
@@ -2406,7 +2755,7 @@ fn status_line_controls_toggle_sidebar_and_floating_pane(cx: &mut TestAppContext
             .contains(&gui.bounds("label-2").center())
     );
     assert!(gui.requests().iter().any(|request| matches!(request,
-        ClientMessage::Detach { session } if session == *floating
+        ClientMessage::PauseFrames { session, .. } if session == *floating
     )));
     gui.click("status-floating");
     gui.bounds("floating-pane");
@@ -3165,6 +3514,48 @@ fn status_line_displays_location_and_agent_updates_for_the_active_tab(cx: &mut T
 }
 
 #[gpui::test]
+fn status_line_follows_codex_conversation_updates_from_the_host(cx: &mut TestAppContext) {
+    let mut info = session("codex");
+    info.agent_program = Some(AgentProgram::Codex);
+    let mut gui = Gui::with_tabs(cx, &[info.clone()]);
+    let status_line = gui.bounds("status-line");
+    let mut previous = None;
+    for (model, tokens, labels) in [
+        (
+            "gpt-6.2-sol",
+            180_593,
+            ["label-gpt-6.2-sol", "label-181k (38%)"],
+        ),
+        (
+            "gpt-6.2-astra",
+            25_000,
+            ["label-gpt-6.2-astra", "label-25k (5%)"],
+        ),
+    ] {
+        info.agent = Some(AgentStatus {
+            model: Some(model.into()),
+            context_tokens: Some(tokens),
+            context_window: Some(475_000),
+            ..AgentStatus::default()
+        });
+        let mut wire = Vec::new();
+        fief_core::protocol::write_message(
+            &mut wire,
+            &HostMessage::SessionChanged(Box::new(info.clone())),
+        )
+        .unwrap();
+        gui.feed(read_host_message(&mut wire.as_slice()).unwrap());
+        for label in previous.into_iter().flatten() {
+            assert!(gui.window.debug_bounds(label).is_none(), "{label}");
+        }
+        for label in labels {
+            assert!(status_line.contains(&gui.bounds(label).center()), "{label}");
+        }
+        previous = Some(labels);
+    }
+}
+
+#[gpui::test]
 fn status_line_shows_the_last_response_age_and_tooltip_when_recorded(cx: &mut TestAppContext) {
     let now = SystemTime::now();
     let response = (now + Duration::from_secs(600))
@@ -3622,6 +4013,65 @@ fn sidebar_opens_an_unassigned_session_in_a_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn close_refused_restores_the_tab_opened_from_the_sidebar(cx: &mut TestAppContext) {
+    let first = session("first");
+    let mut other = session("other");
+    other.cwd = first.cwd.clone();
+    other.process = Some("editor".into());
+    let mut gui = Gui::with_tabs(cx, &[first]);
+    gui.feed(HostMessage::SessionChanged(Box::new(other.clone())));
+    gui.bounds("sidebar-no-tab-other");
+    gui.requests();
+
+    gui.click("close-session-other");
+    assert_eq!(
+        gui.requests(),
+        [ClientMessage::Close {
+            sessions: vec![other.id.clone()],
+        }]
+    );
+    gui.click("session-other");
+    gui.bounds("tab-2");
+    gui.window.simulate_keystrokes("up");
+    assert!(!gui.requests().iter().any(|request| matches!(
+        request,
+        ClientMessage::Attach { session, .. } | ClientMessage::Input { session, .. }
+            if session == &other.id
+    )));
+
+    gui.feed(HostMessage::CloseRefused {
+        sessions: vec![other.id.clone()],
+        running: vec![RunningProgram {
+            session: other.id.clone(),
+            program: "editor".into(),
+        }],
+    });
+    assert!(!gui.window.has_pending_prompt());
+    let grid = gui.attachment(&other.id);
+    let background = 0x204090;
+    let mut frame = Gui::terminal_frame(
+        &other.id,
+        grid,
+        Mode::APP_CURSOR,
+        false,
+        None,
+        &[("editor output", &[])],
+    );
+    frame.styles[0].bg = Some(background);
+    gui.feed_frame(frame);
+    let body = gui.bounds("pane-body-1");
+    assert!(gui.window.update(|window, _| {
+        let body = body.scale(window.scale_factor());
+        window.painted_quads().iter().any(|quad| {
+            quad.background == hsla(background).into() && body.contains(&quad.bounds.center())
+        })
+    }));
+    assert!(gui.terminal_requests().is_empty());
+    gui.window.simulate_keystrokes("down");
+    assert_eq!(gui.terminal_requests(), [input(&other.id, b"\x1bOB")]);
+}
+
+#[gpui::test]
 fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAppContext) {
     const TUNING: &str = "feature/invoice-retry-backoff-tuning";
     const METRICS: &str = "feature/invoice-retry-backoff-metrics";
@@ -3887,7 +4337,7 @@ fn cached_session_chrome_updates_after_output_in_another_pane(cx: &mut TestAppCo
     let first_grid = requests
         .iter()
         .find_map(|request| match request {
-            ClientMessage::Attach { session, size } if *session == first.id => Some(*size),
+            ClientMessage::Attach { session, size, .. } if *session == first.id => Some(*size),
             _ => None,
         })
         .unwrap();
@@ -3910,14 +4360,14 @@ fn cached_session_chrome_updates_after_output_in_another_pane(cx: &mut TestAppCo
     unchanged_display.pid += 1;
     gui.host
         .send(HostMessage::SessionChanged(Box::new(unchanged_display)));
-    gui.host.send(HostMessage::Frame(Gui::terminal_frame(
+    gui.host.send_frame(Gui::terminal_frame(
         &first.id,
         first_grid,
         Mode::empty(),
         false,
         None,
         &[("output", &[])],
-    )));
+    ));
     gui.refresh();
     assert!(!before_output.is_empty());
     assert_eq!(painted_chrome(&mut gui), before_output);
@@ -3989,7 +4439,7 @@ fn cached_terminal_repaints_for_focus_font_theme_and_split_size(cx: &mut TestApp
         let grid = requests
             .iter()
             .find_map(|request| match request {
-                ClientMessage::Attach { session, size } if *session == info.id => Some(*size),
+                ClientMessage::Attach { session, size, .. } if *session == info.id => Some(*size),
                 _ => None,
             })
             .unwrap();
@@ -4015,7 +4465,7 @@ fn cached_terminal_repaints_for_focus_font_theme_and_split_size(cx: &mut TestApp
         (left, right)
     };
     for frame in &frames {
-        gui.host.send(HostMessage::Frame(frame.clone()));
+        gui.host.send_frame(frame.clone());
     }
     gui.refresh();
     let (left, right) = cursors(&mut gui);
@@ -4023,7 +4473,7 @@ fn cached_terminal_repaints_for_focus_font_theme_and_split_size(cx: &mut TestApp
     assert!(!right.border_color.is_transparent());
 
     frames[0].cursor.as_mut().unwrap().col += 1;
-    gui.host.send(HostMessage::Frame(frames[0].clone()));
+    gui.host.send_frame(frames[0].clone());
     gui.refresh();
     let (updated_left, cached_right) = cursors(&mut gui);
     assert!(updated_left.bounds.left() > left.bounds.left());
@@ -4109,7 +4559,7 @@ fn working_badges_rotate_together_and_stop_when_idle(cx: &mut TestAppContext) {
     let mut first = session("first");
     first.cwd = None;
     let mut gui = Gui::with_tabs(cx, &[first.clone()]);
-    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.refresh_rate = RefreshRate::Hz30);
+    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.max_refresh_rate = RefreshRate::Hz30);
     assert!(!cx.dispatcher.advance_clock_to_next_timer());
     first.status = Some(ProgramStatus {
         state: ProgramState::Working,
@@ -4202,7 +4652,7 @@ impl gpui::Render for FrameCounter {
 }
 
 #[gpui::test]
-fn settings_apply_the_refresh_rate_to_the_connected_host_and_working_badges(
+fn settings_apply_the_maximum_refresh_rate_to_the_connected_host_and_working_badges(
     cx: &mut TestAppContext,
 ) {
     let mut info = session("working");
@@ -4210,7 +4660,7 @@ fn settings_apply_the_refresh_rate_to_the_connected_host_and_working_badges(
     let mut gui = Gui::with_tabs(cx, &[info.clone()]);
     assert_eq!(
         gui.requests().first(),
-        Some(&ClientMessage::SetRefreshRate(RefreshRate::Hz10)),
+        Some(&ClientMessage::SetMaxRefreshRate(RefreshRate::Hz60)),
     );
 
     let frames = Rc::new(Cell::new(0));
@@ -4243,11 +4693,11 @@ fn settings_apply_the_refresh_rate_to_the_connected_host_and_working_badges(
     let mut settings = VisualTestContext::from_window(settings_handle, cx);
     settings.update(|window, cx| window.simulate_next_frame(cx));
     for selector in [
-        "refresh-rate-60",
-        "refresh-rate-30",
-        "refresh-rate-15",
-        "refresh-rate-10",
-        "refresh-rate-5",
+        "max-refresh-rate-60",
+        "max-refresh-rate-30",
+        "max-refresh-rate-15",
+        "max-refresh-rate-10",
+        "max-refresh-rate-5",
     ] {
         assert!(settings.debug_bounds(selector).is_some());
     }
@@ -4258,16 +4708,16 @@ fn settings_apply_the_refresh_rate_to_the_connected_host_and_working_badges(
         settings.run_until_parked();
         settings.update(|window, cx| window.simulate_next_frame(cx));
     };
-    choose(&mut settings, "refresh-rate-5");
+    choose(&mut settings, "max-refresh-rate-5");
     gui.refresh();
     assert_eq!(
         gui.requests(),
-        [ClientMessage::SetRefreshRate(RefreshRate::Hz5)]
+        [ClientMessage::SetMaxRefreshRate(RefreshRate::Hz5)]
     );
     let Loaded::Saved(saved) = Settings::load(&gui.state.0.join("settings.json")).unwrap() else {
-        panic!("the refresh rate should be saved");
+        panic!("the maximum refresh rate should be saved");
     };
-    assert_eq!(saved.refresh_rate, RefreshRate::Hz5);
+    assert_eq!(saved.max_refresh_rate, RefreshRate::Hz5);
 
     let check_phase = |gui: &mut Gui, step| {
         let angle = std::f32::consts::TAU * step as f32 / 12.;
@@ -4285,11 +4735,11 @@ fn settings_apply_the_refresh_rate_to_the_connected_host_and_working_badges(
         check_phase(&mut gui, step);
     }
 
-    choose(&mut settings, "refresh-rate-30");
+    choose(&mut settings, "max-refresh-rate-30");
     gui.refresh();
     assert_eq!(
         gui.requests(),
-        [ClientMessage::SetRefreshRate(RefreshRate::Hz30)]
+        [ClientMessage::SetMaxRefreshRate(RefreshRate::Hz30)]
     );
     let before = frames.get();
     gui.advance_clock(Duration::from_millis(99));
@@ -4304,7 +4754,7 @@ fn working_badges_share_frames_with_output_in_another_pane(cx: &mut TestAppConte
     let mut first = session("working");
     let second = session("output");
     let mut gui = Gui::with_split(cx, &first, &second);
-    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.refresh_rate = RefreshRate::Hz30);
+    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.max_refresh_rate = RefreshRate::Hz30);
     let grid = gui.attachment(&second.id);
     let frames = Rc::new(Cell::new(0));
     gui.window.update(|window, cx| {
@@ -4332,7 +4782,7 @@ fn working_badges_share_frames_with_output_in_another_pane(cx: &mut TestAppConte
         .center();
     assert!(gui.window.debug_bounds("working-spinner-head-14").is_some());
 
-    let mut step = 0;
+    let mut last_repaint = 0;
     for elapsed in (20..=1_200).step_by(20) {
         let previous = frames.get();
         gui.advance_clock(Duration::from_millis(20));
@@ -4350,9 +4800,9 @@ fn working_badges_share_frames_with_output_in_another_pane(cx: &mut TestAppConte
             &[(&line, &[])],
         );
         assert_eq!(frames.get(), previous + 1, "output at {elapsed} ms");
-        let expected_step = elapsed / 100;
         let head = gui.window.debug_bounds("working-spinner-head-14");
-        if expected_step != step {
+        if elapsed - last_repaint >= 100 {
+            let expected_step = elapsed / 100;
             let angle = std::f32::consts::TAU * expected_step as f32 / 12.;
             let offset = head.unwrap().center() - spinner;
             let expected = point(px(4.9 * angle.sin()), px(-4.9 * angle.cos()));
@@ -4361,7 +4811,7 @@ fn working_badges_share_frames_with_output_in_another_pane(cx: &mut TestAppConte
                     && (f32::from(offset.y - expected.y)).abs() < 1.,
                 "spinner at {elapsed} ms: {offset:?}, expected {expected:?}",
             );
-            step = expected_step;
+            last_repaint = elapsed;
         } else {
             assert!(head.is_none(), "spinner view repainted at {elapsed} ms");
         }
@@ -4380,7 +4830,7 @@ fn working_badges_at_five_hertz_keep_their_position_between_updates(cx: &mut Tes
     let mut first = session("working");
     let second = session("output");
     let mut gui = Gui::with_split(cx, &first, &second);
-    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.refresh_rate = RefreshRate::Hz5);
+    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.max_refresh_rate = RefreshRate::Hz5);
     let grid = gui.attachment(&second.id);
     first.status = Some(ProgramStatus {
         state: ProgramState::Working,
@@ -4456,7 +4906,7 @@ fn working_badges_leave_unrelated_views_cached_and_accept_updates(cx: &mut TestA
         &[("https://example.com", &[])],
     );
     frame.styles[0].bg = Some(cell_background);
-    gui.feed(HostMessage::Frame(frame.clone()));
+    gui.feed_frame(frame.clone());
     let cell = right.origin + point(px(12.), px(10.));
     gui.window
         .simulate_mouse_move(cell, None, Modifiers::none());
@@ -4484,7 +4934,7 @@ fn working_badges_leave_unrelated_views_cached_and_accept_updates(cx: &mut TestA
     frame.lines[0].cells.truncate(1);
     frame.styles[0].bg = Some(updated_background);
     second.title = Some("New title".into());
-    gui.host.send(HostMessage::Frame(frame));
+    gui.host.send_frame(frame);
     gui.host.send(HostMessage::SessionChanged(Box::new(second)));
     gui.refresh();
     assert!(sidebar.contains(&gui.bounds("label-New title").center()));
@@ -4494,6 +4944,1028 @@ fn working_badges_leave_unrelated_views_cached_and_accept_updates(cx: &mut TestA
     gui.advance_clock(Duration::from_millis(100));
     assert_ne!(gui.bounds("working-spinner-head-14"), new_head);
     assert!(painted_background(&mut gui, updated_background));
+}
+
+#[gpui::test]
+fn zoomed_panes_pause_hidden_terminals_and_reattach_when_revealed(cx: &mut TestAppContext) {
+    let first = session("visible");
+    let mut second = session("hidden-by-zoom");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    gui.requests();
+
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
+    let requests = gui.requests();
+    assert!(requests.iter().any(|request| matches!(request,
+        ClientMessage::PauseFrames { session, .. } if session == &second.id
+    )));
+    assert!(!requests.iter().any(|request| matches!(request,
+        ClientMessage::PauseFrames { session, .. } if session == &first.id
+    )));
+    assert!(gui.window.debug_bounds("pane-body-2").is_none());
+    second.process = Some("updated-while-zoomed".into());
+    gui.feed(HostMessage::SessionChanged(Box::new(second.clone())));
+
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Hidden);
+    gui.window.run_until_parked();
+    let requests = gui.requests();
+    assert!(requests.iter().any(|request| matches!(request,
+        ClientMessage::PauseFrames { session, .. } if session == &first.id
+    )));
+    assert!(!requests.iter().any(|request| matches!(request,
+        ClientMessage::PauseFrames { session, .. } if session == &second.id
+    )));
+
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Visible);
+    gui.refresh();
+    let requests = gui.requests();
+    assert!(requests.iter().any(|request| matches!(request,
+        ClientMessage::Attach { session, .. } if session == &first.id
+    )));
+    assert!(!requests.iter().any(|request| matches!(request,
+        ClientMessage::Attach { session, .. } if session == &second.id
+    )));
+
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
+    gui.attachment(&second.id);
+    gui.bounds("pane-body-2");
+    assert!(
+        gui.bounds("tab-2")
+            .contains(&gui.bounds("label-updated-while-zoomed").center())
+    );
+}
+
+#[gpui::test]
+fn maximized_floating_pane_pauses_covered_terminals_until_revealed(cx: &mut TestAppContext) {
+    let first = session("covered");
+    let mut second = session("also-covered");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    let before = gui.attachment(&first.id);
+    gui.click("status-floating");
+    let floating = gui
+        .requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Create { session, .. } => Some(session),
+            _ => None,
+        })
+        .unwrap();
+    gui.feed(HostMessage::Created {
+        session: floating.clone(),
+        result: Ok(()),
+    });
+    gui.attachment(&floating);
+
+    gui.click("floating-zoom");
+    let requests = gui.requests();
+    for covered in [&first.id, &second.id] {
+        assert!(
+            requests.iter().any(|message| matches!(message,
+                ClientMessage::PauseFrames { session, .. } if session == covered
+            )),
+            "{covered} was still subscribed: {requests:?}"
+        );
+    }
+    assert!(!requests.iter().any(|message| matches!(message,
+        ClientMessage::PauseFrames { session, .. } if session == &floating
+    )));
+    assert!(gui.window.debug_bounds("tab-bar-1").is_none());
+    gui.bounds("floating-pane");
+    second.process = Some("updated-while-covered".into());
+    gui.feed(HostMessage::SessionChanged(Box::new(second.clone())));
+    assert!(gui.window.debug_bounds("tab-bar-2").is_none());
+    gui.feed(HostMessage::ClipboardPart {
+        session: first.id.clone(),
+        text: "copied while covered".into(),
+        last: true,
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().unwrap().text())
+            .as_deref(),
+        Some("copied while covered")
+    );
+    gui.window.simulate_resize(size(px(1060.), px(640.)));
+    gui.refresh();
+    assert!(gui.requests().iter().all(|message| !matches!(message,
+        ClientMessage::Attach { session, .. } | ClientMessage::Resize { session, .. }
+            if session == &first.id || session == &second.id
+    )));
+    gui.click("floating-zoom");
+    let requests = gui.requests();
+    for covered in [&first.id, &second.id] {
+        assert!(requests.iter().any(|message| matches!(message,
+            ClientMessage::Attach { session, size, .. } if session == covered && *size != before
+        )));
+    }
+    gui.bounds("tab-bar-1");
+    assert!(
+        gui.bounds("tab-2")
+            .contains(&gui.bounds("label-updated-while-covered").center())
+    );
+}
+
+#[gpui::test]
+fn switching_tabs_clears_the_previous_output_while_waiting_for_the_next_frame(
+    cx: &mut TestAppContext,
+) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone()]);
+    let grid = gui.attachment(&first.id);
+    let second_tab = gui.bounds("tab-2").center();
+    let body = gui.bounds("pane-body-1");
+    let paints_background = |gui: &mut Gui, color| {
+        gui.window.update(|window, _| {
+            let body = body.scale(window.scale_factor());
+            window.painted_quads().iter().any(|quad| {
+                quad.background == hsla(color).into() && body.contains(&quad.bounds.center())
+            })
+        })
+    };
+    let first_background = 0xc06020;
+    let mut first_frame = Gui::terminal_frame(
+        &first.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("output from first", &[])],
+    );
+    first_frame.styles[0].bg = Some(first_background);
+    gui.feed_frame(first_frame.clone());
+    assert!(paints_background(&mut gui, first_background));
+
+    gui.click_at(second_tab);
+    let grid = gui.attachment(&second.id);
+    assert!(
+        !paints_background(&mut gui, first_background),
+        "the first session's output is still painted under the second tab"
+    );
+    gui.feed_frame(first_frame);
+    assert!(!paints_background(&mut gui, first_background));
+
+    let second_background = 0x204090;
+    let mut second_frame = Gui::terminal_frame(
+        &second.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("output from second", &[])],
+    );
+    second_frame.styles[0].bg = Some(second_background);
+    gui.feed_frame(second_frame);
+    assert!(paints_background(&mut gui, second_background));
+    assert!(!paints_background(&mut gui, first_background));
+}
+
+#[gpui::test]
+fn switched_tabs_replay_keys_and_paste_in_order_using_the_destination_mode(
+    cx: &mut TestAppContext,
+) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone()]);
+    let grid = gui.attachment(&first.id);
+    let second_tab = gui.bounds("tab-2").center();
+    gui.frame(&first.id, grid, Mode::empty(), false);
+
+    gui.click_at(second_tab);
+    let grid = gui.attachment(&second.id);
+    gui.window.simulate_keystrokes("up");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("queued paste".into())));
+    gui.window.dispatch_action(Paste);
+    gui.window.simulate_keystrokes("down");
+    gui.refresh();
+    assert!(gui.terminal_requests().is_empty());
+
+    let mut delta = Gui::terminal_frame(&second.id, grid, Mode::empty(), false, None, &[]);
+    delta.full = false;
+    gui.feed_frame(delta);
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.frame(
+        &second.id,
+        grid,
+        Mode::APP_CURSOR | Mode::BRACKETED_PASTE,
+        false,
+    );
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            input(&second.id, b"\x1bOA"),
+            input(&second.id, b"\x1b[200~queued paste\x1b[201~"),
+            input(&second.id, b"\x1bOB"),
+        ]
+    );
+}
+
+#[gpui::test]
+fn terminal_pointer_events_before_the_first_frame_send_no_requests(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone()]);
+    let grid = gui.attachment(&first.id);
+    let second_tab = gui.bounds("tab-2").center();
+    gui.frame(&first.id, grid, Mode::empty(), false);
+    gui.click_at(second_tab);
+    let grid = gui.attachment(&second.id);
+    let from = gui.cell(2, 1, grid);
+    let to = gui.cell(5, 2, grid);
+    gui.click_at(from);
+    gui.drag(from, to);
+    gui.wheel_over("pane-body-1", ScrollDelta::Lines(point(0., 2.)));
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.frame(
+        &second.id,
+        grid,
+        mouse_capture() | Mode::MOUSE_MOTION,
+        false,
+    );
+    assert_eq!(gui.terminal_requests(), []);
+}
+
+#[gpui::test]
+fn a_click_before_the_first_frame_cannot_open_a_link_menu_or_move_focus(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    let grid = gui.attachment(&first.id);
+    let hit = gui.cell(2, 0, grid);
+    gui.click_at(hit);
+    gui.click("pane-body-2");
+    let second_focused = |gui: &mut Gui| {
+        gui.window.update(|window, cx| {
+            let root = window.root::<Root>().unwrap().unwrap();
+            let pane = root.read(cx).pane_terminal(PaneId(2)).read(cx);
+            gpui::Focusable::focus_handle(pane, cx).is_focused(window)
+        })
+    };
+    assert!(second_focused(&mut gui));
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.frame_with_text(
+        &first.id,
+        grid,
+        Mode::empty(),
+        false,
+        None,
+        &[("https://example.com", &[])],
+    );
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    assert!(second_focused(&mut gui));
+    assert_eq!(gui.terminal_requests(), []);
+}
+
+#[gpui::test]
+fn a_delayed_snapshot_from_an_earlier_visit_cannot_release_input(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone()]);
+    let (earlier_grid, earlier_request) = gui.attachment_request(&first.id);
+    let first_tab = gui.bounds("tab-1").center();
+    gui.click("tab-2");
+    let (second_grid, second_request) = gui.attachment_request(&second.id);
+    gui.click_at(first_tab);
+    let (current_grid, current_request) = gui.attachment_request(&first.id);
+
+    gui.window.simulate_keystrokes("up");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("one\ntwo".into())));
+    gui.window.dispatch_action(Paste);
+    gui.window.simulate_keystrokes("down");
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.feed(HostMessage::FramesAttached {
+        session: first.id.clone(),
+        request: earlier_request,
+    });
+    let mut delayed = Gui::terminal_frame(&first.id, earlier_grid, Mode::empty(), false, None, &[]);
+    delayed.more_parts = true;
+    gui.feed(HostMessage::Frame(delayed.clone()));
+    delayed.full = false;
+    delayed.more_parts = false;
+    gui.feed(HostMessage::Frame(delayed));
+    assert_eq!(
+        gui.terminal_requests(),
+        [],
+        "the earlier visit released queued input"
+    );
+    gui.feed(HostMessage::FramesAttached {
+        session: second.id.clone(),
+        request: second_request,
+    });
+    gui.feed(HostMessage::Frame(Gui::terminal_frame(
+        &second.id,
+        second_grid,
+        Mode::empty(),
+        false,
+        None,
+        &[],
+    )));
+    assert!(gui.terminal_requests().is_empty());
+    gui.feed(HostMessage::FramesAttached {
+        session: first.id.clone(),
+        request: current_request,
+    });
+    assert!(gui.terminal_requests().is_empty());
+    gui.feed(HostMessage::Frame(Gui::terminal_frame(
+        &first.id,
+        current_grid,
+        Mode::APP_CURSOR | Mode::BRACKETED_PASTE,
+        false,
+        None,
+        &[],
+    )));
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            input(&first.id, b"\x1bOA"),
+            input(&first.id, b"\x1b[200~one\ntwo\x1b[201~"),
+            input(&first.id, b"\x1bOB"),
+        ],
+    );
+}
+
+fn assert_queued_meta_key_and_ime_commit_match_live_input(
+    cx: &mut TestAppContext,
+    range: Option<std::ops::Range<usize>>,
+    next_mark: Option<&str>,
+    commit: &str,
+) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone()]);
+    let second_tab = gui.bounds("tab-2").center();
+    cx.update(|cx| {
+        cx.update_global::<SettingsGlobal, _>(|settings, _| {
+            settings.0.option_as_meta = true;
+        })
+    });
+    let enter_input = |gui: &mut Gui| {
+        gui.window.update(|window, cx| {
+            let root = window.root::<Root>().unwrap().unwrap();
+            let terminal = root.read(cx).pane_terminal(PaneId(1)).clone();
+            terminal.update(cx, |pane, cx| {
+                pane.replace_and_mark_text_in_range(None, "한", None, window, cx);
+                assert_eq!(pane.marked_text_range(window, cx), Some(0..1));
+            });
+            let keystroke = Keystroke::parse("alt-f").unwrap();
+            window.dispatch_event(
+                ModifiersChangedEvent {
+                    modifiers: keystroke.modifiers,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(ModifiersChangedEvent::default().to_platform_input(), cx);
+            terminal.update(cx, |pane, cx| {
+                let text = if let Some(mark) = next_mark {
+                    pane.replace_and_mark_text_in_range(range.clone(), mark, None, window, cx);
+                    ""
+                } else {
+                    commit
+                };
+                pane.replace_text_in_range(range.clone(), text, window, cx);
+                assert_eq!(pane.marked_text_range(window, cx), None);
+            });
+        })
+    };
+    let grid = gui.attachment(&first.id);
+    gui.frame(&first.id, grid, Mode::empty(), false);
+    enter_input(&mut gui);
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            input(&first.id, "한".as_bytes()),
+            input(&first.id, b"\x1bf"),
+            input(&first.id, commit.as_bytes()),
+        ],
+        "live input"
+    );
+
+    gui.click_at(second_tab);
+    let grid = gui.attachment(&second.id);
+    enter_input(&mut gui);
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.frame(&second.id, grid, Mode::empty(), false);
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            input(&second.id, "한".as_bytes()),
+            input(&second.id, b"\x1bf"),
+            input(&second.id, commit.as_bytes()),
+        ],
+        "queued input"
+    );
+}
+
+#[gpui::test]
+fn queued_meta_key_preserves_an_ime_commit_matching_the_marked_text(cx: &mut TestAppContext) {
+    assert_queued_meta_key_and_ime_commit_match_live_input(cx, None, None, "한");
+}
+
+#[gpui::test]
+fn queued_meta_key_preserves_an_ime_commit_differing_from_the_marked_text(cx: &mut TestAppContext) {
+    assert_queued_meta_key_and_ime_commit_match_live_input(cx, None, None, "韓");
+}
+
+#[gpui::test]
+fn queued_meta_key_preserves_an_ime_commit_with_a_replacement_range(cx: &mut TestAppContext) {
+    assert_queued_meta_key_and_ime_commit_match_live_input(cx, Some(0..0), None, "韓");
+}
+
+#[gpui::test]
+fn queued_meta_key_preserves_a_new_ime_composition(cx: &mut TestAppContext) {
+    assert_queued_meta_key_and_ime_commit_match_live_input(cx, Some(1..1), Some("글"), "글");
+}
+
+fn assert_mode_dependent_meta_key_preserves_ime_input(
+    cx: &mut TestAppContext,
+    waiting: bool,
+    commit_before_frame: bool,
+) {
+    for mode in [Mode::empty(), Mode::DISAMBIGUATE_ESC_CODES] {
+        let info = session("mode-dependent-meta");
+        let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+        let grid = gui.attachment(&info.id);
+        let platform = Rc::new(RecordingPlatform::default());
+        cx.update(|cx| {
+            cx.set_global(AppPlatform(platform.clone()));
+            cx.global_mut::<SettingsGlobal>().0.option_as_meta = true;
+        });
+        if !waiting {
+            gui.frame(&info.id, grid, mode, false);
+        }
+        gui.window.update(|window, cx| {
+            let root = window.root::<Root>().unwrap().unwrap();
+            let terminal = root.read(cx).pane_terminal(PaneId(1)).clone();
+            terminal.update(cx, |pane, cx| {
+                pane.replace_and_mark_text_in_range(None, "한", None, window, cx);
+            });
+        });
+        gui.window.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("ctrl-alt-9").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        let kitty = mode.contains(Mode::DISAMBIGUATE_ESC_CODES);
+        let mut expected = if kitty {
+            vec![
+                input(&info.id, "한".as_bytes()),
+                input(&info.id, b"\x1b[57;7u"),
+            ]
+        } else {
+            vec![]
+        };
+        let committed = if kitty { "글" } else { "한글" };
+        let commit = |gui: &mut Gui, marked_range| {
+            gui.window.update(|window, cx| {
+                let root = window.root::<Root>().unwrap().unwrap();
+                let terminal = root.read(cx).pane_terminal(PaneId(1)).clone();
+                terminal.update(cx, |pane, cx| {
+                    assert_eq!(pane.marked_text_range(window, cx), marked_range);
+                    pane.replace_text_in_range(Some(1..1), "글", window, cx);
+                });
+            });
+        };
+        if waiting {
+            if commit_before_frame {
+                commit(&mut gui, Some(0..1));
+                expected.push(input(&info.id, committed.as_bytes()));
+            }
+            assert!(gui.terminal_requests().is_empty());
+            gui.frame(&info.id, grid, mode, false);
+        }
+        assert_eq!(gui.terminal_requests(), expected, "mode {mode:?}");
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            platform
+                .0
+                .borrow()
+                .contains(&PlatformCall::DiscardMarkedText),
+            kitty && !commit_before_frame
+        );
+        if !commit_before_frame {
+            commit(&mut gui, (!kitty).then_some(0..1));
+            assert_eq!(
+                gui.terminal_requests(),
+                [input(&info.id, committed.as_bytes())]
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn live_mode_dependent_meta_key_preserves_ime_input(cx: &mut TestAppContext) {
+    assert_mode_dependent_meta_key_preserves_ime_input(cx, false, false);
+}
+
+#[gpui::test]
+fn queued_mode_dependent_meta_key_preserves_ime_input(cx: &mut TestAppContext) {
+    assert_mode_dependent_meta_key_preserves_ime_input(cx, true, false);
+}
+
+#[gpui::test]
+fn a_commit_before_the_first_frame_uses_the_composition_left_by_the_meta_key(
+    cx: &mut TestAppContext,
+) {
+    assert_mode_dependent_meta_key_preserves_ime_input(cx, true, true);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn queued_meta_key_cannot_discard_the_focused_panes_composition(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    for (waiting, binding, key_bytes, expected_discards) in [
+        (false, "alt-f", b"\x1b[102;3u".as_slice(), 1),
+        (true, "alt-f", b"\x1b[102;3u".as_slice(), 1),
+        (true, "ctrl-alt-9", b"\x1b[57;7u".as_slice(), 0),
+    ] {
+        let mut gui = Gui::with_split(cx, &first, &second);
+        let platform = Rc::new(RecordingPlatform::default());
+        cx.update(|cx| {
+            cx.set_global(AppPlatform(platform.clone()));
+            cx.global_mut::<SettingsGlobal>().0.option_as_meta = true;
+        });
+        let requests = gui.requests();
+        let grid = |id: &SessionId| {
+            requests
+                .iter()
+                .find_map(|request| match request {
+                    ClientMessage::Attach { session, size, .. } if session == id => Some(*size),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let mode = Mode::DISAMBIGUATE_ESC_CODES;
+        gui.frame(&second.id, grid(&second.id), mode, false);
+        if !waiting {
+            gui.frame(&first.id, grid(&first.id), mode, false);
+        }
+
+        let mark = |gui: &mut Gui, pane_id, text: &str| {
+            gui.window.update(|window, cx| {
+                let root = window.root::<Root>().unwrap().unwrap();
+                let terminal = root.read(cx).pane_terminal(pane_id).clone();
+                terminal.update(cx, |pane, cx| {
+                    assert!(gpui::Focusable::focus_handle(pane, cx).is_focused(window));
+                    pane.replace_and_mark_text_in_range(None, text, None, window, cx);
+                    assert_eq!(pane.marked_text_range(window, cx), Some(0..1));
+                });
+            });
+        };
+        mark(&mut gui, PaneId(1), "한");
+        gui.window.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse(binding).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        let discards = || {
+            platform
+                .0
+                .borrow()
+                .iter()
+                .filter(|call| **call == PlatformCall::DiscardMarkedText)
+                .count()
+        };
+        let before_focus_change = discards();
+        let mut sent = gui.terminal_requests();
+        if waiting {
+            assert!(sent.is_empty());
+        }
+        gui.click("pane-body-2");
+        mark(&mut gui, PaneId(2), "글");
+        gui.terminal_requests();
+
+        if waiting {
+            gui.frame(&first.id, grid(&first.id), mode, false);
+            sent = gui.terminal_requests();
+        }
+        assert_eq!(
+            discards(),
+            before_focus_change,
+            "a frame for the first pane discarded the current input context of the second pane",
+        );
+        assert_eq!(before_focus_change, expected_discards);
+        assert_eq!(
+            sent,
+            [
+                input(&first.id, "한".as_bytes()),
+                input(&first.id, key_bytes)
+            ],
+        );
+    }
+}
+
+#[gpui::test]
+fn rapid_tab_switches_only_replay_input_for_the_active_tab(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let third = session("third");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone(), third.clone()]);
+    let grid = gui.attachment(&first.id);
+    let second_tab = gui.bounds("tab-2").center();
+    let third_tab = gui.bounds("tab-3").center();
+    gui.frame(&first.id, grid, Mode::empty(), false);
+
+    gui.click_at(second_tab);
+    gui.window.simulate_keystrokes("up");
+    gui.refresh();
+    assert!(gui.terminal_requests().is_empty());
+    gui.click_at(third_tab);
+    gui.window.simulate_keystrokes("down");
+    gui.refresh();
+    assert!(gui.terminal_requests().is_empty());
+
+    for session in [&first.id, &second.id] {
+        gui.host.send_frame(Gui::terminal_frame(
+            session,
+            grid,
+            Mode::empty(),
+            false,
+            None,
+            &[],
+        ));
+    }
+    gui.refresh();
+    assert!(gui.terminal_requests().is_empty());
+    gui.frame(&third.id, grid, Mode::APP_CURSOR, false);
+    assert_eq!(gui.terminal_requests(), [input(&third.id, b"\x1bOB")]);
+}
+
+#[gpui::test]
+fn a_tab_that_ends_while_waiting_cannot_send_its_input_to_the_surviving_tab(
+    cx: &mut TestAppContext,
+) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second.clone()]);
+    let grid = gui.attachment(&first.id);
+    let second_tab = gui.bounds("tab-2").center();
+    gui.frame(&first.id, grid, Mode::empty(), false);
+
+    gui.click_at(second_tab);
+    gui.window.simulate_keystrokes("up");
+    gui.refresh();
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.feed(HostMessage::SessionRemoved(second.id.clone()));
+    assert!(gui.window.debug_bounds("tab-2").is_none());
+    assert!(gui.terminal_requests().is_empty());
+    gui.frame(&second.id, grid, Mode::APP_CURSOR, false);
+    gui.frame(&first.id, grid, Mode::empty(), false);
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.window.simulate_keystrokes("down");
+    gui.refresh();
+    assert_eq!(gui.terminal_requests(), [input(&first.id, b"\x1b[B")]);
+}
+
+#[gpui::test]
+fn a_host_disconnect_discards_waiting_input_and_the_tab_accepts_input_after_reconnect(
+    cx: &mut TestAppContext,
+) {
+    let first = session("first");
+    let second = session("second");
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    workspace.add_tab(Some(PaneId(1)), second.id.clone(), None, TabState::Live);
+    workspace.activate_tab(PaneId(1), TabId(1));
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &first.id)]);
+    state.store_layout(&workspace);
+
+    let (connect, host) = MemoryHost::pair();
+    let (reconnect, reconnected_host) = MemoryHost::pair();
+    let (events, incoming) = async_channel::unbounded();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let mut gui = Gui::open_with_host(
+        cx,
+        state,
+        false,
+        Arc::new(move |confirmed, appearance, replaced| {
+            match attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                0 => {
+                    let (connection, _) = connect(confirmed, appearance, replaced)?;
+                    Ok((connection, incoming.clone()))
+                }
+                1 => Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()),
+                _ => reconnect(confirmed, appearance, replaced),
+            }
+        }),
+        host,
+    );
+    let sessions = vec![first.clone(), second.clone()];
+    events
+        .try_send(HostEvent::Message(HostMessage::Sessions(sessions.clone())))
+        .unwrap();
+    gui.refresh();
+    let grid = gui.attachment(&first.id);
+    let second_tab = gui.bounds("tab-2").center();
+    events
+        .try_send(HostEvent::Message(HostMessage::Frame(Gui::terminal_frame(
+            &first.id,
+            grid,
+            Mode::empty(),
+            false,
+            None,
+            &[],
+        ))))
+        .unwrap();
+    gui.refresh();
+    gui.click_at(second_tab);
+    gui.attachment(&second.id);
+    gui.window.simulate_keystrokes("up");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("old paste".into())));
+    gui.window.dispatch_action(Paste);
+    gui.refresh();
+    assert!(gui.terminal_requests().is_empty());
+
+    events
+        .try_send(HostEvent::Disconnected("host connection lost".into()))
+        .unwrap();
+    gui.refresh();
+    assert!(gui.terminal_requests().is_empty());
+    gui.bounds("tab-2");
+
+    let reconnect_button = |gui: &mut Gui| {
+        gui.window.update(|window, _| {
+            let theme = Appearance::Dark.theme();
+            let quads = window.painted_quads();
+            let banner = quads
+                .iter()
+                .find(|quad| quad.background == hsla(theme.error_surface).into())
+                .unwrap();
+            let button = quads
+                .iter()
+                .find(|quad| {
+                    quad.border_color == hsla(theme.border_strong)
+                        && banner.bounds.contains(&quad.bounds.center())
+                })
+                .unwrap();
+            let center = button.bounds.center();
+            let scale = window.scale_factor();
+            point(px(center.x.0 / scale), px(center.y.0 / scale))
+        })
+    };
+    let button = reconnect_button(&mut gui);
+    gui.click_at(button);
+    assert!(gui.terminal_requests().is_empty());
+    let button = reconnect_button(&mut gui);
+    gui.click_at(button);
+
+    gui.host = reconnected_host;
+    gui.feed(HostMessage::Sessions(sessions));
+    let grid = gui.attachment(&second.id);
+    gui.frame(
+        &second.id,
+        grid,
+        Mode::APP_CURSOR | Mode::BRACKETED_PASTE,
+        false,
+    );
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.window.simulate_keystrokes("down");
+    gui.refresh();
+    assert_eq!(gui.terminal_requests(), [input(&second.id, b"\x1bOB")]);
+}
+
+#[gpui::test]
+fn hidden_windows_replay_input_in_order_after_the_fresh_full_frame(cx: &mut TestAppContext) {
+    let mut info = session("hidden-window");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let before = gui.attachment(&info.id);
+    gui.frame_with_text(
+        &info.id,
+        before,
+        Mode::empty(),
+        true,
+        None,
+        &[("keep", &[])],
+    );
+    gui.requests();
+
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Hidden);
+    gui.window.run_until_parked();
+    let requests = gui.requests();
+    let request = requests
+        .iter()
+        .find_map(|message| match message {
+            ClientMessage::PauseFrames { session, request } if session == &info.id => {
+                Some(*request)
+            }
+            _ => None,
+        })
+        .expect("hidden window pauses terminal frames");
+    assert!(!requests.iter().any(|request| matches!(
+        request,
+        ClientMessage::Select { .. } | ClientMessage::Scroll { .. }
+    )));
+    info.process = Some("vim".into());
+    info.title = Some("resumed".into());
+    gui.host
+        .send(HostMessage::SessionChanged(Box::new(info.clone())));
+    gui.host.send(HostMessage::ClipboardPart {
+        session: info.id.clone(),
+        text: "copied while hidden".into(),
+        last: true,
+    });
+    gui.window.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().unwrap().text())
+            .as_deref(),
+        Some("copied while hidden"),
+    );
+    gui.window.simulate_resize(size(px(1100.), px(640.)));
+
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Visible);
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("first".into())));
+    gui.window.dispatch_action(Paste);
+    gui.refresh();
+    let (grid, attachment_request) = gui.attachment_request(&info.id);
+    assert_ne!(grid, before);
+    gui.bounds("label-vim");
+    gui.bounds("label-resumed");
+    let mut frame =
+        Gui::terminal_frame(&info.id, grid, Mode::empty(), true, None, &[("kept", &[])]);
+    gui.window.simulate_keystrokes("up a");
+    gui.window.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("a").unwrap(),
+    });
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("paste".into())));
+    gui.window.dispatch_action(Paste);
+    let point = gui.cell(2, 1, grid);
+    gui.window
+        .simulate_mouse_down(point, MouseButton::Left, Modifiers::none());
+    gui.window
+        .simulate_mouse_up(point, MouseButton::Left, Modifiers::none());
+    gui.window.simulate_keystrokes("cmd-a cmd-c");
+    assert!(gui.terminal_requests().is_empty());
+
+    gui.feed(HostMessage::Frame(frame.clone()));
+    assert!(gui.terminal_requests().is_empty());
+    gui.feed(HostMessage::FramesPaused {
+        session: info.id.clone(),
+        request,
+    });
+    gui.feed(HostMessage::FramesAttached {
+        session: info.id.clone(),
+        request: attachment_request,
+    });
+    frame.full = false;
+    gui.feed(HostMessage::Frame(frame.clone()));
+    assert!(gui.terminal_requests().is_empty());
+
+    frame.full = true;
+    frame.more_parts = true;
+    frame.mode = Mode::APP_CURSOR
+        | Mode::BRACKETED_PASTE
+        | Mode::REPORT_ALL_KEYS_AS_ESC
+        | Mode::REPORT_EVENT_TYPES
+        | mouse_capture();
+    gui.feed(HostMessage::Frame(frame.clone()));
+    assert!(gui.terminal_requests().is_empty());
+    frame.full = false;
+    frame.more_parts = false;
+    frame.lines.clear();
+    gui.feed(HostMessage::Frame(frame));
+    assert_eq!(
+        gui.terminal_requests(),
+        [
+            ClientMessage::Select {
+                session: info.id.clone(),
+                action: SelectAction::Clear,
+            },
+            input(&info.id, b"\x1b[200~first\x1b[201~"),
+            input(&info.id, b"\x1bOA"),
+            input(&info.id, b"\x1b[97u"),
+            input(&info.id, b"\x1b[97;1:3u"),
+            input(&info.id, b"\x1b[200~paste\x1b[201~"),
+            ClientMessage::Select {
+                session: info.id.clone(),
+                action: SelectAction::All,
+            },
+            copy_selection(&info.id),
+        ],
+    );
+}
+
+#[gpui::test]
+fn hidden_sidebar_displays_the_latest_session_when_reopened(cx: &mut TestAppContext) {
+    let mut info = session("hidden-sidebar");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    gui.window.simulate_keystrokes("cmd-b");
+    gui.refresh();
+    assert!(gui.window.debug_bounds("sidebar-sessions").is_none());
+    info.title = Some("new title".into());
+    gui.feed(HostMessage::SessionChanged(Box::new(info)));
+    assert!(gui.window.debug_bounds("label-new title").is_none());
+
+    gui.window.simulate_keystrokes("cmd-b");
+    gui.refresh();
+    assert!(
+        gui.bounds("sidebar-sessions")
+            .contains(&gui.bounds("label-new title").center())
+    );
+}
+
+#[gpui::test]
+fn maximized_floating_pane_pauses_the_sidebar_until_revealed(cx: &mut TestAppContext) {
+    let mut main = session("main");
+    main.cwd = None;
+    let mut working = session("sidebar-only");
+    working.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: Some(42),
+        seen: false,
+    });
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
+    gui.feed(HostMessage::Sessions(vec![main, working.clone()]));
+    let sidebar = gui.bounds("sidebar-sessions");
+    assert!(sidebar.contains(&gui.bounds("sidebar-status-Working 42%").center()));
+    gui.bounds("working-spinner-head-16");
+    assert!(gui.window.debug_bounds("working-spinner-14").is_none());
+
+    gui.click("status-floating");
+    gui.click("floating-zoom");
+    let maximized = gui.bounds("floating-pane");
+    assert_eq!(sidebar.intersect(&maximized), sidebar);
+    gui.window
+        .simulate_mouse_move(maximized.center(), None, Modifiers::none());
+    working.status.as_mut().unwrap().progress = Some(78);
+    gui.feed(HostMessage::SessionChanged(Box::new(working)));
+    let covered_sidebar = gui.window.debug_bounds("sidebar-sessions");
+    let covered_update = gui.window.debug_bounds("sidebar-status-Working 78%");
+    gui.advance_clock(Duration::from_millis(600));
+    assert_eq!(
+        (
+            covered_sidebar,
+            covered_update,
+            cx.dispatcher.advance_clock_to_next_timer(),
+        ),
+        (None, None, false),
+        "covered sidebar, updated row, and pending spinner timer"
+    );
+
+    gui.click("floating-zoom");
+    assert_eq!(gui.bounds("sidebar-sessions"), sidebar);
+    assert!(sidebar.contains(&gui.bounds("sidebar-status-Working 78%").center()));
+    let head = gui.bounds("working-spinner-head-16");
+    gui.advance_clock(Duration::from_millis(100));
+    assert_ne!(gui.bounds("working-spinner-head-16"), head);
+}
+
+#[gpui::test]
+fn maximized_floating_pane_preserves_sidebar_scroll_position(cx: &mut TestAppContext) {
+    let main = session("main");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
+    let sessions = std::iter::once(main.clone())
+        .chain((0..30).map(|index| {
+            let mut info = session(&format!("extra-{index:02}"));
+            info.cwd = main.cwd.clone();
+            info
+        }))
+        .collect();
+    gui.feed(HostMessage::Sessions(sessions));
+
+    let floating_toggle = gui.bounds("status-floating").center();
+    let before = gui.bounds("session-extra-10");
+    gui.wheel_over(
+        "sidebar-sessions",
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    let scrolled = gui.bounds("session-extra-10");
+    assert!(scrolled.top() < before.top());
+
+    gui.click_at(floating_toggle);
+    gui.click("floating-zoom");
+    gui.click("floating-zoom");
+    assert_eq!(gui.bounds("session-extra-10"), scrolled);
+
+    gui.click("status-sidebar");
+    gui.click("status-sidebar");
+    assert_eq!(gui.bounds("session-extra-10"), before);
 }
 
 #[gpui::test]
@@ -4850,7 +6322,7 @@ fn dragging_nested_dividers_resizes_only_the_target_split(cx: &mut TestAppContex
         let grid = requests
             .iter()
             .find_map(|request| match request {
-                ClientMessage::Attach { session, size } if *session == info.id => Some(*size),
+                ClientMessage::Attach { session, size, .. } if *session == info.id => Some(*size),
                 _ => None,
             })
             .expect("each pane attaches its terminal");
@@ -5869,10 +7341,31 @@ fn system_quit_saves_final_info_and_keeps_the_last_confirmed_unreported_tab(
 ) {
     let state = StateDir::new();
     let mut workspace = state.load_layout();
-    let first = session("first");
+    let mut first = session("first");
     let second = session("second");
+    let mut unreported = session("unreported-codex");
+    unreported.agent_program = Some(AgentProgram::Codex);
+    unreported.resume = Some(Resume {
+        cwd: unreported.cwd.clone().unwrap(),
+        line: "codex --profile P resume 019abcde-f012-7abc-8def-0123456789ac".into(),
+        program_name: Some("codex".into()),
+        submit: true,
+    });
+    first.resume = Some(Resume {
+        cwd: first.cwd.clone().unwrap(),
+        line: "codex resume 019abcde-f012-7abc-8def-0123456789ab".into(),
+        program_name: Some("codex".into()),
+        submit: true,
+    });
     assign_saved_sessions(&mut workspace, &[(TabId(1), &first.id)]);
+    workspace.update_session_restore(&first);
     workspace.add_tab(Some(PaneId(1)), second.id.clone(), None, TabState::Live);
+    workspace.add_tab(
+        Some(PaneId(1)),
+        unreported.id.clone(),
+        fief_model::workspace::restore::session_restore(&unreported),
+        TabState::Live,
+    );
     state.store_layout(&workspace);
 
     let (connect, host) = MemoryHost::pair();
@@ -5891,6 +7384,7 @@ fn system_quit_saves_final_info_and_keeps_the_last_confirmed_unreported_tab(
         .try_send(HostEvent::Message(HostMessage::Sessions(vec![
             first.clone(),
             second.clone(),
+            unreported.clone(),
         ])))
         .unwrap();
     gui.refresh();
@@ -5900,9 +7394,9 @@ fn system_quit_saves_final_info_and_keeps_the_last_confirmed_unreported_tab(
         cwd: "/gui/final".into(),
         resume: Some(Resume {
             cwd: "/gui/command".into(),
-            line: "editor notes".into(),
-            program_name: Some("editor".into()),
-            submit: false,
+            line: "codex resume".into(),
+            program_name: Some("codex".into()),
+            submit: true,
         }),
     };
     let mut final_info = first;
@@ -5931,10 +7425,37 @@ fn system_quit_saves_final_info_and_keeps_the_last_confirmed_unreported_tab(
     );
     let saved = gui.state.load_layout();
     let pane = saved.pane(PaneId(1)).unwrap();
-    assert_eq!(pane.tabs()[0].restore, Some(final_restore));
+    assert_eq!(pane.tabs()[0].restore.as_ref(), Some(&final_restore));
+    let second_cwd = second.cwd.unwrap();
     assert_eq!(
         pane.tabs()[1].restore,
-        Some(Restore::shell_in(second.cwd.unwrap()))
+        Some(Restore::shell_in(second_cwd.clone()))
+    );
+    let unreported_cwd = unreported.cwd.unwrap();
+    let unreported_resume = unreported.resume.unwrap();
+    assert_eq!(
+        pane.tabs()[2].restore.as_ref().unwrap().resume.as_ref(),
+        Some(&unreported_resume)
+    );
+
+    let mut restarted_app = cx.new_app();
+    let mut restarted = Gui::open(&mut restarted_app, gui.state, false);
+    restarted.feed(HostMessage::Sessions(vec![]));
+    let creates: Vec<_> = restarted
+        .requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientMessage::Create { cwd, resume, .. } => Some((cwd, resume)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        creates,
+        [
+            (final_restore.shell_cwd().to_owned(), final_restore.resume),
+            (second_cwd, None),
+            (unreported_cwd, Some(unreported_resume)),
+        ]
     );
 }
 

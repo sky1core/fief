@@ -48,12 +48,11 @@ impl FileVersion {
     }
 
     pub(crate) fn same_file(self, other: Self) -> bool {
-        (self.device, self.inode) == (other.device, other.inode)
+        self.identity() == other.identity()
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn modified(self) -> SystemTime {
-        self.modified
+    pub(crate) fn identity(self) -> (u64, u64) {
+        (self.device, self.inode)
     }
 }
 
@@ -150,7 +149,13 @@ impl ConversationReader {
                 .map(|transcript| (transcript.version, &transcript.details));
         }
         let mut input = open(file.path())?;
-        let version = FileVersion::from_metadata(&input.metadata().ok()?)?;
+        let opened_version = FileVersion::from_metadata(&input.metadata().ok()?)?;
+        if matches!(file, ConversationFile::Codex { .. })
+            && observed.is_some_and(|observed| observed != opened_version)
+        {
+            return None;
+        }
+        let version = opened_version;
         let previous = (self.file.as_ref() == Some(file))
             .then_some(self.transcript.as_ref())
             .flatten()
@@ -447,6 +452,30 @@ mod tests {
         assert_eq!(later.status.last_response_unix_ms, None);
         assert_eq!(later.cwd, None);
         assert_eq!(later.status.model.as_deref(), Some("model-a"));
+    }
+
+    #[test]
+    fn codex_status_does_not_read_a_replacement_for_the_observed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        fs::write(&path, format!("{MODEL}\n")).unwrap();
+        let observed = FileVersion::read(&path).unwrap();
+        let replacement = dir.path().join("replacement");
+        fs::write(
+            &replacement,
+            format!("{}\n", MODEL.replace("model-a", "model-b")),
+        )
+        .unwrap();
+        fs::rename(replacement, &path).unwrap();
+
+        let file = ConversationFile::Codex {
+            path: path.clone(),
+            thread_id: Some(THREAD_ID.into()),
+        };
+        let mut reader = ConversationReader::default();
+        assert!(reader.read(&file, Some(observed)).is_none());
+        let (_, details) = reader.read(&file, FileVersion::read(&path)).unwrap();
+        assert_eq!(details.status.model.as_deref(), Some("model-b"));
     }
 
     #[test]

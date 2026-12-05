@@ -141,8 +141,8 @@ impl Root {
                 } else {
                     self.connection.host_connect_status = HostConnectStatus::Idle;
                 }
-                connection.send(ClientMessage::SetRefreshRate(
-                    cx.global::<SettingsGlobal>().0.refresh_rate,
+                connection.send(ClientMessage::SetMaxRefreshRate(
+                    cx.global::<SettingsGlobal>().0.max_refresh_rate,
                 ));
                 self.shared.install(connection);
                 let incoming = events.clone();

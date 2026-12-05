@@ -33,8 +33,6 @@ impl Session {
         let SpawnOptions {
             shell,
             shell_integration,
-            #[cfg(target_os = "macos")]
-            codex_claims,
             appearance,
             id,
             cwd,
@@ -124,8 +122,6 @@ impl Session {
             transcript: Mutex::default(),
             master: Mutex::new(Some(master.clone())),
             input: Mutex::new(Some(input)),
-            #[cfg(target_os = "macos")]
-            codex_claims,
             shell_exited: Mutex::new(false),
             finalizing_pty: Mutex::new(false),
             foreground_probe: Mutex::default(),
@@ -135,15 +131,11 @@ impl Session {
             subscribers: Mutex::default(),
         });
 
-        #[cfg(target_os = "macos")]
-        session.codex_claims.register(pid, &session.id);
         let (waiting, waiter_events) = (session.clone(), event_handler());
         if let Err(error) = thread::Builder::new()
             .name("session waiter".into())
             .spawn(move || waiting.wait_loop(&*waiter_events, child))
         {
-            #[cfg(target_os = "macos")]
-            session.codex_claims.unregister(pid, &session.id);
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
                 libc::waitpid(pid, std::ptr::null_mut(), 0);
@@ -234,8 +226,6 @@ impl Session {
 
     fn release_pty(&self) {
         self.stop_pty_input();
-        #[cfg(target_os = "macos")]
-        self.codex_claims.unregister(self.pid, &self.id);
         lock(&self.master).take();
     }
 

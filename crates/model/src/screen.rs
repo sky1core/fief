@@ -1688,6 +1688,7 @@ mod tests {
             selection: None,
             has_selection: false,
             full,
+            more_parts: false,
             styles: vec![Style {
                 fg: 1,
                 bg: None,

@@ -241,7 +241,7 @@ impl TerminalPane {
     ) -> PaintPlan {
         let screen = &self.screen;
         let font_family = &self.terminal_font_family;
-        let marked_text = &self.marked_text;
+        let marked_text = self.marked_text.text();
         let colors = screen.colors(theme);
         let cache = &mut self.row_paint;
         if !cache

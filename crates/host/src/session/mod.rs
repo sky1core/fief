@@ -4,8 +4,6 @@ mod pty_io;
 mod restore;
 mod terminal;
 
-#[cfg(target_os = "macos")]
-use crate::codex_claims::CodexClaims;
 use crate::{lock, server::Outbox, shell::Shell};
 use fief_core::{
     protocol::{GridSize, Resume, SessionId, SessionInfo},
@@ -32,8 +30,6 @@ pub(crate) const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(500)
 pub(crate) struct SpawnOptions<'a> {
     pub(crate) shell: &'a Shell,
     pub(crate) shell_integration: Option<&'a ShellIntegration>,
-    #[cfg(target_os = "macos")]
-    pub(crate) codex_claims: Arc<CodexClaims>,
     pub(crate) appearance: Appearance,
     pub(crate) id: SessionId,
     pub(crate) cwd: &'a Path,
@@ -44,7 +40,7 @@ pub(crate) struct SpawnOptions<'a> {
 
 pub(crate) enum SessionEvent<'a> {
     Changed(&'a Session),
-    RequestMetadataRefresh,
+    RequestMetadataRefresh(&'a Arc<Session>),
     RequestAgentStatusRefresh(&'a Arc<Session>),
     Remove(&'a Session),
 }
@@ -68,15 +64,65 @@ pub(crate) struct Session {
     transcript: Mutex<ConversationReader>,
     master: Mutex<Option<Arc<File>>>,
     input: Mutex<Option<PtyInputQueue>>,
-    #[cfg(target_os = "macos")]
-    codex_claims: Arc<CodexClaims>,
     shell_exited: Mutex<bool>,
     finalizing_pty: Mutex<bool>,
     foreground_probe: Mutex<ForegroundProbe>,
     restoring: Mutex<Option<Restoring>>,
     typed: AtomicBool,
     stop: UnixStream,
-    subscribers: Mutex<Vec<Arc<Outbox>>>,
+    subscribers: Mutex<Subscribers>,
+}
+
+#[derive(Default)]
+struct Subscribers {
+    outboxes: Vec<Arc<Outbox>>,
+    frame_subscriber_count: usize,
+}
+
+impl Subscribers {
+    fn position(&self, outbox: &Arc<Outbox>) -> Option<usize> {
+        self.outboxes
+            .iter()
+            .position(|entry| Arc::ptr_eq(entry, outbox))
+    }
+
+    fn set_frames(&mut self, outbox: &Arc<Outbox>, frames: bool) {
+        let index = self.position(outbox).unwrap_or_else(|| {
+            self.outboxes.push(outbox.clone());
+            self.outboxes.len() - 1
+        });
+        if frames && index >= self.frame_subscriber_count {
+            self.outboxes.swap(index, self.frame_subscriber_count);
+            self.frame_subscriber_count += 1;
+        } else if !frames && index < self.frame_subscriber_count {
+            self.frame_subscriber_count -= 1;
+            self.outboxes.swap(index, self.frame_subscriber_count);
+        }
+    }
+
+    fn remove(&mut self, outbox: &Arc<Outbox>) {
+        if let Some(mut index) = self.position(outbox) {
+            if index < self.frame_subscriber_count {
+                self.frame_subscriber_count -= 1;
+                self.outboxes.swap(index, self.frame_subscriber_count);
+                index = self.frame_subscriber_count;
+            }
+            self.outboxes.swap_remove(index);
+        }
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Arc<Outbox>> + '_ {
+        self.frame_subscriber_count = 0;
+        self.outboxes.drain(..)
+    }
+
+    fn frames(&self) -> &[Arc<Outbox>] {
+        &self.outboxes[..self.frame_subscriber_count]
+    }
+
+    fn events(&self) -> &[Arc<Outbox>] {
+        &self.outboxes
+    }
 }
 
 impl Session {
@@ -88,36 +134,41 @@ impl Session {
         lock(&self.info).clone()
     }
 
-    pub(crate) fn subscribe(self: &Arc<Self>, outbox: &Arc<Outbox>) {
+    pub(crate) fn subscribe(self: &Arc<Self>, outbox: &Arc<Outbox>, request: u64) {
+        self.update_subscriber(outbox, true, || outbox.subscribe(self.clone(), request));
+    }
+
+    pub(crate) fn pause_frames(&self, outbox: &Arc<Outbox>, request: u64) {
+        self.update_subscriber(outbox, false, || {
+            outbox.stop_frames(self.id.clone(), Some(request));
+        });
+    }
+
+    fn update_subscriber(&self, outbox: &Arc<Outbox>, frames: bool, enqueue: impl FnOnce()) {
         let mut subscribers = lock(&self.subscribers);
-        if !subscribers
-            .iter()
-            .any(|subscriber| Arc::ptr_eq(subscriber, outbox))
-        {
-            subscribers.push(outbox.clone());
-        }
-        outbox.subscribe(self.clone());
+        subscribers.set_frames(outbox, frames);
+        enqueue();
     }
 
     pub(crate) fn remove_subscriber(&self, outbox: &Arc<Outbox>) {
-        lock(&self.subscribers).retain(|subscriber| !Arc::ptr_eq(subscriber, outbox));
+        lock(&self.subscribers).remove(outbox);
     }
 
     pub(crate) fn unsubscribe_all(&self) {
-        for subscriber in lock(&self.subscribers).drain(..) {
-            subscriber.unsubscribe(self.id.clone());
+        for outbox in lock(&self.subscribers).drain() {
+            outbox.stop_frames(self.id.clone(), None);
         }
     }
 
     fn mark_dirty(&self) {
-        for outbox in lock(&self.subscribers).iter() {
+        for outbox in lock(&self.subscribers).frames() {
             outbox.mark_dirty(&self.id);
         }
     }
 
     fn mark_interactive(&self, changed: bool) {
         self.interaction_revision.fetch_add(1, Ordering::Relaxed);
-        for outbox in lock(&self.subscribers).iter() {
+        for outbox in lock(&self.subscribers).frames() {
             outbox.mark_interactive(&self.id, changed);
         }
     }
@@ -150,8 +201,6 @@ pub(crate) mod tests {
             transcript: Mutex::default(),
             master: Mutex::new(master),
             input: Mutex::default(),
-            #[cfg(target_os = "macos")]
-            codex_claims: Arc::new(CodexClaims::new(std::sync::mpsc::sync_channel(1).0)),
             shell_exited: Mutex::default(),
             finalizing_pty: Mutex::default(),
             foreground_probe: Mutex::default(),
@@ -167,6 +216,17 @@ pub(crate) mod tests {
         session.emulate(&|_| {}, &master, |emulator, out| {
             emulator.process(bytes, || None, out, |_| {});
         });
+    }
+
+    pub(crate) fn capture_client_input(session: &Session) -> impl Fn() -> Option<Vec<u8>> {
+        let (input, receiver, _stopped) = PtyInputQueue::channel().unwrap();
+        *lock(&session.input) = Some(input);
+        move || {
+            receiver.try_recv().ok().map(|input| match input {
+                pty_io::PtyInput::Client(bytes) => bytes,
+                pty_io::PtyInput::Generated(_) => panic!("expected client input"),
+            })
+        }
     }
 
     pub(super) fn info() -> SessionInfo {

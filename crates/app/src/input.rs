@@ -45,10 +45,7 @@ pub(crate) fn scroll_lines(delta: ScrollDelta, cell_height: gpui::Pixels) -> f32
     }
 }
 
-pub(crate) fn clipboard_paste(
-    entries: &[ClipboardEntry],
-    syntax: external::ShellPathSyntax,
-) -> Option<ClipboardPaste> {
+pub(crate) fn clipboard_paste(entries: &[ClipboardEntry]) -> Option<ClipboardPaste<'_>> {
     let entries: Vec<_> = entries
         .iter()
         .map(|entry| match entry {
@@ -61,7 +58,7 @@ pub(crate) fn clipboard_paste(
             },
         })
         .collect();
-    terminal_input::clipboard_paste(&entries, syntax)
+    terminal_input::clipboard_paste(&entries)
 }
 
 #[cfg(test)]
@@ -71,13 +68,8 @@ mod tests {
     use gpui::{ExternalPaths, Image, ImageFormat};
     use terminal_input::{KeyPress, KeyboardState};
 
-    fn clipboard_paste(entries: &[ClipboardEntry]) -> Option<ClipboardPaste> {
-        super::clipboard_paste(entries, external::ShellPathSyntax::AnsiC)
-    }
-
     fn scroll_from_key(key: &external::Key<'_>, mode: TerminalMode) -> Option<ScrollRequest> {
-        match KeyboardState::default().press(key, external::Phase::Press, mode, false, true, false)
-        {
+        match KeyboardState::default().press(key, external::Phase::Press, mode, false, false) {
             KeyPress::Scroll(request) => Some(request),
             KeyPress::Send { .. } | KeyPress::None => None,
         }
@@ -153,7 +145,7 @@ mod tests {
         ];
         assert_eq!(
             clipboard_paste(&entries),
-            Some(ClipboardPaste::Text(r"/tmp/my\ file ".into()))
+            Some(ClipboardPaste::Paths(&["/tmp/my file".into()]))
         );
         let with_control = [
             ClipboardEntry::ExternalPaths(ExternalPaths(
@@ -163,7 +155,7 @@ mod tests {
         ];
         assert_eq!(
             clipboard_paste(&with_control),
-            Some(ClipboardPaste::Text(r"$'/tmp/line\x0A\x62reak' ".into()))
+            Some(ClipboardPaste::Paths(&["/tmp/line\nbreak".into()]))
         );
     }
 

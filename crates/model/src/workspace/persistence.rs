@@ -171,7 +171,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Workspace, String> {
         return Err("a saved layout must be a JSON object".into());
     }
     let Version { version } = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    if !matches!(version, 1 | 2 | WORKSPACE_VERSION) {
+    if !(1..=WORKSPACE_VERSION).contains(&version) {
         return Err(format!("unsupported workspace version {version}"));
     }
     let depth = json_nesting(bytes);
@@ -202,7 +202,7 @@ fn deserialize_layout<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T
 
 fn decode_layout(bytes: &[u8], version: u32) -> Result<Workspace, String> {
     let parse_error = |error: serde_json::Error| error.to_string();
-    let workspace: Workspace = if version == WORKSPACE_VERSION {
+    let mut workspace: Workspace = if version >= 3 {
         deserialize_layout(bytes).map_err(parse_error)?
     } else {
         let mut layout: Value = deserialize_layout(bytes).map_err(parse_error)?;
@@ -214,11 +214,18 @@ fn decode_layout(bytes: &[u8], version: u32) -> Result<Workspace, String> {
                 .map_err(parse_error)?
                 .migrate()
         } else {
-            layout["version"] = WORKSPACE_VERSION.into();
             serde_json::from_value(layout).map_err(parse_error)?
         }
     };
+    workspace.version = WORKSPACE_VERSION;
     workspace.validate()?;
+    if version < WORKSPACE_VERSION {
+        workspace.for_each_tab_mut(|tab| {
+            if let Some(restore) = tab.restore.as_mut() {
+                restore.unconfirm_codex();
+            }
+        });
+    }
     Ok(workspace)
 }
 
@@ -492,6 +499,43 @@ mod tests {
     }
 
     #[test]
+    fn old_codex_restores_use_the_picker_and_new_ids_survive_loading() {
+        let mut layout = serde_json::to_value(Workspace::new("/tmp/project".into())).unwrap();
+        let mut load = |version: u32, line: &str, submit: bool| {
+            layout["version"] = version.into();
+            layout["root"]["Pane"]["tabs"][0]["restore"]["resume"] = serde_json::json!({
+                "line": line, "submit": submit, "cwd": "/tmp/project"
+            });
+            decode(&serde_json::to_vec(&layout).unwrap())
+                .unwrap()
+                .focused_tab()
+                .unwrap()
+                .restore
+                .clone()
+                .unwrap()
+                .resume
+                .unwrap()
+        };
+        let current = load(WORKSPACE_VERSION, "codex resume B --model M", true);
+        assert_eq!(current.line, "codex resume B --model M");
+        assert!(current.submit);
+
+        for submit in [true, false] {
+            let legacy = load(
+                3,
+                "codex resume B --model M 'a prompt' --image shot.png",
+                submit,
+            );
+            assert_eq!(legacy.line, "codex resume --model M");
+            assert!(legacy.submit);
+
+            let claude = load(3, "claude --resume B", submit);
+            assert_eq!(claude.line, "claude --resume B");
+            assert_eq!(claude.submit, submit);
+        }
+    }
+
+    #[test]
     fn old_restore_commands_use_their_tabs_working_directory() {
         let v1 = br#"{"version":1,"root":{"Pane":{"id":1,"project":"/tmp/project","session":"s",
             "restore":{"cwd":"/tmp/old","resume":{"line":"sleep 30","submit":false}}}},
@@ -523,7 +567,7 @@ mod tests {
             "tabs":[{"id":1,"session":"s","restore":{"cwd":"/tmp/a","resume":null}}]}},
             "focused":1,"font_size":13.0,"sidebar_visible":true,"next_pane":2,"next_tab":2}"#;
         let restored = decode(layout).unwrap();
-        assert_eq!(restored.version, 3);
+        assert_eq!(restored.version, WORKSPACE_VERSION);
         assert_eq!(restored.floating, None);
         assert_eq!(restored.focused_tab().unwrap().name, None);
     }

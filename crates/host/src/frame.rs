@@ -17,9 +17,14 @@ use fief_core::{
     },
     theme::Theme,
 };
-use std::{collections::HashMap, mem, path::PathBuf};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    mem,
+    path::PathBuf,
+};
 
 const MAX_STYLES: usize = u16::MAX as usize + 1;
+const MAX_ADJUSTED_TEXT_COLORS: usize = 1024;
 
 const STYLE_FLAGS: [(Flags, u16); 10] = [
     (Flags::BOLD, style_flags::BOLD),
@@ -162,7 +167,6 @@ pub(crate) fn build<T>(
     let mut changed = Vec::new();
     let since = previous.as_ref().map(|previous| previous.revision);
     if since != Some(damage.revision) {
-        scratch.adjusted_text_colors.clear();
         for (row, line) in lines.iter_mut().enumerate() {
             let grid_row = Line(row as i32 - display_offset as i32);
             if since.is_some_and(|revision| !damage.row_changed(grid_row, revision)) {
@@ -211,26 +215,28 @@ pub(crate) fn build<T>(
     if !unchanged {
         let full = previous.is_none();
         let wire_mode = wire_mode(mode);
-        let frame = |full: bool, styles: Vec<Style>, lines: Vec<FrameLine>| Frame {
-            session: session.clone(),
-            cols,
-            rows,
-            display_offset,
-            history_size,
-            first_row_continues,
-            cwd_change_line,
-            cwd: cwd.cloned(),
-            cursor,
-            mode: wire_mode,
-            background,
-            foreground,
-            cursor_color,
-            selection,
-            has_selection,
-            full,
-            styles,
-            lines,
-        };
+        let frame =
+            |full: bool, more_parts: bool, styles: Vec<Style>, lines: Vec<FrameLine>| Frame {
+                session: session.clone(),
+                cols,
+                rows,
+                display_offset,
+                history_size,
+                first_row_continues,
+                cwd_change_line,
+                cwd: cwd.cloned(),
+                cursor,
+                mode: wire_mode,
+                background,
+                foreground,
+                cursor_color,
+                selection,
+                has_selection,
+                full,
+                more_parts,
+                styles,
+                lines,
+            };
         let mut styles = Vec::new();
         let mut style_index: HashMap<Style, u16> = HashMap::new();
         let mut frame_lines = Vec::new();
@@ -248,6 +254,7 @@ pub(crate) fn build<T>(
             {
                 frames.push(frame(
                     full && frames.is_empty(),
+                    true,
                     mem::take(&mut styles),
                     mem::take(&mut frame_lines),
                 ));
@@ -275,7 +282,7 @@ pub(crate) fn build<T>(
                 links: line.links.clone(),
             });
         }
-        frames.push(frame(full && frames.is_empty(), styles, frame_lines));
+        frames.push(frame(full && frames.is_empty(), false, styles, frame_lines));
     }
     *sent = Some(Sent {
         revision: damage.revision,
@@ -299,7 +306,7 @@ pub(crate) fn build<T>(
     frames
 }
 
-fn wire_mode(mode: TermMode) -> TerminalMode {
+pub(crate) fn wire_mode(mode: TermMode) -> TerminalMode {
     [
         (TermMode::ALT_SCREEN, TerminalMode::ALT_SCREEN),
         (TermMode::ALTERNATE_SCROLL, TerminalMode::ALTERNATE_SCROLL),
@@ -458,9 +465,21 @@ fn style(
     if let Some(background) = bg
         && is_theme_text_color(text_color, colors)
     {
-        fg = *adjusted_text_colors
-            .entry((fg, background))
-            .or_insert_with(|| ensure_text_contrast(fg, background));
+        let full = adjusted_text_colors.len() == MAX_ADJUSTED_TEXT_COLORS;
+        fg = match adjusted_text_colors.entry((fg, background)) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let adjusted = ensure_text_contrast(fg, background);
+                if full {
+                    let key = entry.into_key();
+                    adjusted_text_colors.clear();
+                    adjusted_text_colors.insert(key, adjusted);
+                } else {
+                    entry.insert(adjusted);
+                }
+                adjusted
+            }
+        };
     }
     if cell.flags.contains(Flags::DIM) {
         fg = dim_color(fg, bg.unwrap_or(default_background));
@@ -703,6 +722,50 @@ mod tests {
             (red_to_green * original_red_to_blue - red_to_blue * original_red_to_green).abs()
                 <= original_red_to_blue
         );
+    }
+
+    #[test]
+    fn contrast_cache_reuses_rgb_pairs_across_frames_and_theme_changes() {
+        let mut term = terminal(10, 1);
+        let mut sent = None;
+        for (appearance, output) in [
+            (Appearance::Light, "\x1b[48;2;20;20;20mX"),
+            (Appearance::Light, "\rY"),
+            (Appearance::Dark, "\rZ"),
+            (Appearance::Light, "\rQ"),
+        ] {
+            feed(&mut term, output.as_bytes());
+            let frames = build_with_theme(&term, &id(), &mut sent, appearance.theme());
+            let fresh = build_with_theme(&term, &id(), &mut None, appearance.theme());
+            assert_eq!(frames[0].lines, fresh[0].lines);
+            assert_eq!(frames[0].styles, fresh[0].styles);
+        }
+        assert_eq!(sent.unwrap().scratch.adjusted_text_colors.len(), 2);
+    }
+
+    #[test]
+    fn changing_rgb_backgrounds_cannot_grow_the_contrast_cache_without_bound() {
+        let mut term = terminal(1, 1);
+        let mut sent = None;
+        let theme = Appearance::Light.theme();
+        for color in 0..MAX_ADJUSTED_TEXT_COLORS + 20 {
+            let sequence = format!(
+                "\r\x1b[48;2;{};{};{}mX",
+                color >> 16,
+                color >> 8 & 255,
+                color & 255
+            );
+            feed(&mut term, sequence.as_bytes());
+            let frame = build_with_theme(&term, &id(), &mut sent, theme).remove(0);
+            assert_eq!(
+                style_of(&frame, 0, 0).fg,
+                ensure_text_contrast(theme.terminal_foreground, color as u32)
+            );
+            assert!(
+                sent.as_ref().unwrap().scratch.adjusted_text_colors.len()
+                    <= MAX_ADJUSTED_TEXT_COLORS
+            );
+        }
     }
 
     #[test]
@@ -1377,6 +1440,7 @@ mod tests {
         let frames = build(&term, &id(), &mut None);
         assert_eq!(frames.len(), 2);
         assert!(frames[0].full && !frames[1].full);
+        assert!(frames[0].more_parts && !frames[1].more_parts);
         assert_eq!(
             frames.iter().map(|frame| frame.lines.len()).sum::<usize>(),
             rows

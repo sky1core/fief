@@ -1,5 +1,6 @@
 mod links;
 mod paint;
+mod pending_input;
 
 use super::{
     appearance::theme, client::HostChannel, geometry::FloatingOcclusion, input,
@@ -10,14 +11,15 @@ use fief_core::protocol::TerminalMode;
 use fief_core::protocol::{
     AgentProgram, ClientMessage, GridSize, ScrollRequest, SelectAction, SessionId, ViewPoint,
 };
-use fief_external::terminal_input::{self as encoding, CellPosition, Phase};
+use fief_external::terminal_input::{self as encoding, CellPosition};
 use fief_model::{
     screen::Screen,
     terminal_input::{
-        self, ClipboardPaste, CopyDecision, KeyPress, KeyboardState, LinkTarget, MousePress,
-        MouseState, SelectionMotion, WheelDecision,
+        self, ClipboardPaste, KeyInput, KeyText, KeyboardState, LinkTarget, MarkedText, MousePress,
+        MouseState, PendingCompositionCommit, SelectionMotion, TextReplacement, WheelDecision,
     },
-    text_editing::{replace_utf16, utf16_to_byte},
+    text_editing::utf16_to_byte,
+    workspace::tabs::{Tab, TabState},
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -30,7 +32,8 @@ use gpui::{
 };
 use links::LinkInteraction;
 use paint::{PaintPlan, RowPaintCache};
-use std::{ops::Range, rc::Rc, time::Duration};
+use pending_input::PendingInput;
+use std::{ops::Range, path::PathBuf, rc::Rc, time::Duration};
 
 const HORIZONTAL_PADDING: Pixels = px(6.0);
 const VERTICAL_PADDING: Pixels = px(4.0);
@@ -75,9 +78,40 @@ impl Metrics {
 }
 
 #[derive(PartialEq)]
-enum Content {
+pub(crate) enum Content {
     Empty,
+    Starting(SessionId),
     Session(SessionId),
+}
+
+impl Content {
+    pub(crate) fn for_tab(tab: &Tab) -> Self {
+        match tab.state {
+            TabState::Waiting | TabState::Creating => Self::Starting(tab.session.clone()),
+            TabState::Live => Self::Session(tab.session.clone()),
+            TabState::Failed(_) => Self::Empty,
+        }
+    }
+
+    pub(crate) fn session(&self) -> Option<&SessionId> {
+        match self {
+            Self::Session(session) => Some(session),
+            Self::Empty | Self::Starting(_) => None,
+        }
+    }
+}
+
+enum FrameSubscription {
+    Inactive,
+    Paused,
+    Active { size: GridSize, snapshot: Snapshot },
+}
+
+enum Snapshot {
+    AwaitingAttach(u64),
+    WaitingFull,
+    Receiving,
+    Complete,
 }
 
 pub(crate) enum PaneEvent {
@@ -101,17 +135,21 @@ pub(crate) struct TerminalPane {
     shared: Rc<HostChannel>,
     focus: FocusHandle,
     content: Content,
+    visible: bool,
     agent_program: Option<AgentProgram>,
     screen: Screen,
     row_paint: RowPaintCache,
-    attached: Option<(SessionId, GridSize)>,
+    subscription: FrameSubscription,
+    pause_request: Option<u64>,
     grid_size: Option<GridSize>,
-    awaiting_full: bool,
+    pending_input: Vec<PendingInput>,
+    composition_waits_for_mode: bool,
+    selection_cleared_on_replay: Option<bool>,
     terminal_font_family: SharedString,
     font_size: f32,
     metrics: Option<Metrics>,
-    marked_text: String,
-    marked_selection: Range<usize>,
+    marked_text: MarkedText,
+    awaiting_key_text: Option<String>,
     mouse: MouseState,
     links: LinkInteraction,
     autoscroll: Option<Autoscroll>,
@@ -133,7 +171,7 @@ impl Focusable for TerminalPane {
 impl TerminalPane {
     pub(crate) fn new(
         shared: Rc<HostChannel>,
-        session: Option<SessionId>,
+        content: Content,
         font_size: f32,
         occluding_bounds: Option<FloatingOcclusion>,
         bottom_radius: Pixels,
@@ -174,13 +212,17 @@ impl TerminalPane {
         Self {
             shared,
             focus,
-            content: session.map_or(Content::Empty, Content::Session),
+            content,
+            visible: window.is_visible(),
             agent_program: None,
             screen: Screen::default(),
             row_paint: RowPaintCache::default(),
-            attached: None,
+            subscription: FrameSubscription::Inactive,
+            pause_request: None,
             grid_size: None,
-            awaiting_full: false,
+            pending_input: Vec::new(),
+            composition_waits_for_mode: false,
+            selection_cleared_on_replay: None,
             terminal_font_family: terminal_font_family(
                 &cx.global::<SettingsGlobal>().0,
                 cx.text_system(),
@@ -189,8 +231,8 @@ impl TerminalPane {
             .into(),
             font_size,
             metrics: None,
-            marked_text: String::new(),
-            marked_selection: 0..0,
+            marked_text: MarkedText::default(),
+            awaiting_key_text: None,
             mouse: MouseState::default(),
             links: LinkInteraction::default(),
             keyboard: KeyboardState::default(),
@@ -206,39 +248,93 @@ impl TerminalPane {
         self.grid_size
     }
 
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub(crate) fn set_visible(&mut self, visible: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            // The pane may have changed size while it was outside the rendered layout.
+            // Attach only after measuring its current bounds, requesting a fresh full frame.
+            self.grid_size = None;
+            cx.notify();
+        } else {
+            if self.focus.is_focused(window) {
+                self.report_focus(false);
+            }
+            self.sync_attachment(window);
+            self.end_drag();
+            self.clear_link_hover(cx);
+            self.links.menu_lookup = None;
+        }
+    }
+
     pub(crate) fn invalidate_grid_size(&mut self, cx: &mut Context<Self>) {
         self.grid_size = None;
         cx.notify();
     }
 
-    pub(super) fn input_session(&self) -> Option<&SessionId> {
-        if self.awaiting_full {
-            return None;
-        }
-        self.attached.as_ref().map(|(session, _)| session)
+    fn session(&self) -> Option<&SessionId> {
+        self.content.session()
     }
 
-    pub(crate) fn show_session(
+    pub(super) fn input_target(&self) -> Option<&SessionId> {
+        if !self.visible || !self.shared.sessions_listed() {
+            return None;
+        }
+        match &self.content {
+            Content::Starting(session) | Content::Session(session) => Some(session),
+            Content::Empty => None,
+        }
+    }
+
+    fn input_session(&self) -> Option<&SessionId> {
+        match self.subscription {
+            FrameSubscription::Active {
+                snapshot: Snapshot::Complete,
+                ..
+            } => self.session(),
+            _ => None,
+        }
+    }
+
+    fn waiting_for_input_screen(&self) -> bool {
+        self.input_session().is_none() && self.input_target().is_some()
+    }
+
+    pub(crate) fn show_content(
         &mut self,
-        session: Option<SessionId>,
+        content: Content,
         agent_program: Option<AgentProgram>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let content = session.map_or(Content::Empty, Content::Session);
         let content_changed = self.content != content;
         if content_changed {
-            if self.focus.is_focused(window) {
-                self.report_focus(false);
-            }
-            if let Some((session, _)) = self.attached.take() {
-                self.shared.send(ClientMessage::Detach { session });
+            if !matches!((&self.content, &content),
+                (Content::Starting(waiting), Content::Session(live)) if waiting == live)
+            {
+                if self.focus.is_focused(window) {
+                    self.report_focus(false);
+                }
+                if !matches!(self.subscription, FrameSubscription::Inactive)
+                    && let Some(session) = self.session()
+                {
+                    self.shared.send(ClientMessage::Detach {
+                        session: session.clone(),
+                    });
+                }
+                self.reset_subscription();
+                self.reset_input();
+                self.clear_screen();
             }
             self.content = content;
-            self.reset_input();
         }
         self.sync_attachment(window);
-        self.reconcile_unattached_screen(content_changed);
         self.set_agent_program(agent_program, cx);
         if content_changed {
             cx.notify();
@@ -271,29 +367,38 @@ impl TerminalPane {
         terminal_input::link_menu_reports_mouse(self.screen.mode, self.agent_running())
     }
 
-    fn reconcile_unattached_screen(&mut self, content_changed: bool) {
-        if self.attached.is_some() {
-            return;
-        }
-        let was_awaiting_full = std::mem::take(&mut self.awaiting_full);
-        if content_changed || was_awaiting_full {
-            self.screen = Screen::default();
-            self.row_paint = RowPaintCache::default();
-        }
+    fn clear_screen(&mut self) {
+        self.screen = Screen::default();
+        self.row_paint = RowPaintCache::default();
+    }
+
+    fn reset_subscription(&mut self) {
+        self.subscription = FrameSubscription::Inactive;
+        self.pause_request = None;
+        self.pending_input = Vec::new();
+        self.composition_waits_for_mode = false;
     }
 
     fn reset_input(&mut self) {
         self.end_drag();
         self.marked_text.clear();
-        self.marked_selection = 0..0;
+        self.awaiting_key_text = None;
         self.mouse = MouseState::default();
         self.links = LinkInteraction::default();
         self.keyboard = KeyboardState::default();
     }
 
     pub(crate) fn reset_attachment(&mut self, cx: &mut Context<Self>) {
-        self.attached = None;
-        self.reconcile_unattached_screen(false);
+        if matches!(
+            self.subscription,
+            FrameSubscription::Active {
+                snapshot: Snapshot::AwaitingAttach(_) | Snapshot::WaitingFull | Snapshot::Receiving,
+                ..
+            }
+        ) {
+            self.clear_screen();
+        }
+        self.reset_subscription();
         self.reset_input();
         cx.notify();
     }
@@ -314,27 +419,62 @@ impl TerminalPane {
         }
     }
 
-    pub(crate) fn attached_to(&self, session: &SessionId) -> bool {
-        self.attached.as_ref().is_some_and(|(id, _)| id == session)
+    pub(crate) fn accepts_frame(&self, frame: &fief_core::protocol::Frame) -> bool {
+        self.session() == Some(&frame.session)
+            && self.pause_request.is_none()
+            && match self.subscription {
+                FrameSubscription::Active {
+                    snapshot: Snapshot::WaitingFull,
+                    ..
+                } => frame.full,
+                FrameSubscription::Active {
+                    snapshot: Snapshot::Receiving | Snapshot::Complete,
+                    ..
+                } => true,
+                _ => false,
+            }
     }
 
-    pub(crate) fn mode(&self) -> TerminalMode {
-        self.screen.mode
+    pub(crate) fn frames_attached(&mut self, session: &SessionId, request: u64) {
+        if self.session() == Some(session)
+            && let FrameSubscription::Active { snapshot, .. } = &mut self.subscription
+            && matches!(*snapshot, Snapshot::AwaitingAttach(expected) if expected == request)
+        {
+            *snapshot = Snapshot::WaitingFull;
+        }
+    }
+
+    pub(crate) fn frames_paused(&mut self, session: &SessionId, request: u64) {
+        if self.session() == Some(session) && self.pause_request == Some(request) {
+            self.pause_request = None;
+        }
+    }
+
+    pub(crate) fn on_alternate_screen(&self) -> bool {
+        self.input_session().is_some() && self.screen.mode.contains(TerminalMode::ALT_SCREEN)
     }
 
     pub(crate) fn apply_frame(
         &mut self,
         frame: fief_core::protocol::Frame,
+        path_syntax: impl Fn(&SessionId) -> encoding::ShellPathSyntax,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.awaiting_full && !frame.full {
-            return Ok(());
-        }
+        let more_parts = frame.more_parts;
         let mode_changed = frame.mode != self.screen.mode;
         let menu_allowed =
             terminal_input::link_hover_enabled(frame.mode, false, self.agent_running());
         let changes = self.screen.apply(frame)?;
-        self.awaiting_full = false;
+        if let FrameSubscription::Active { snapshot, .. } = &mut self.subscription
+            && !matches!(snapshot, Snapshot::Complete)
+        {
+            *snapshot = if more_parts {
+                Snapshot::Receiving
+            } else {
+                Snapshot::Complete
+            };
+        }
         self.update_autoscroll(cx);
         if self
             .links
@@ -365,6 +505,9 @@ impl TerminalPane {
         if changes.visible {
             cx.notify();
         }
+        if !self.pending_input.is_empty() && self.input_session().is_some() {
+            self.replay_input(path_syntax, window, cx);
+        }
         Ok(())
     }
 
@@ -381,7 +524,9 @@ impl TerminalPane {
     }
 
     fn report_focus(&self, focused: bool) {
-        if let Some((session, _)) = &self.attached {
+        if matches!(self.subscription, FrameSubscription::Active { .. })
+            && let Some(session) = self.session()
+        {
             self.shared.send(ClientMessage::Focus {
                 session: session.clone(),
                 focused,
@@ -389,87 +534,102 @@ impl TerminalPane {
         }
     }
 
-    fn select(&self, action: SelectAction) {
+    fn select(&mut self, action: SelectAction) {
         if let Some(session) = self.input_session() {
             self.shared.send(ClientMessage::Select {
                 session: session.clone(),
                 action,
             });
+            if let Some(cleared) = &mut self.selection_cleared_on_replay {
+                *cleared = action == SelectAction::Clear;
+            }
         }
     }
 
-    fn clear_selection(&self) {
+    fn clear_selection(&mut self) {
         if let Some(session) = self.input_session()
-            && (self.screen.has_selection || self.shared.selection_requested(session))
+            && ((self.screen.has_selection && self.selection_cleared_on_replay != Some(true))
+                || self.shared.selection_requested(session))
         {
             self.select(SelectAction::Clear);
         }
     }
 
-    pub(crate) fn select_all(&self) {
-        self.select(SelectAction::All);
+    pub(crate) fn select_all(&mut self) {
+        if self.waiting_for_input_screen() {
+            self.pending_input.push(PendingInput::SelectAll);
+        } else {
+            self.select(SelectAction::All);
+        }
     }
 
-    pub(crate) fn clear_above_cursor(&self) {
-        if let Some(session) = self.input_session() {
+    pub(crate) fn clear_above_cursor(&mut self) {
+        if self.waiting_for_input_screen() {
+            self.pending_input.push(PendingInput::ClearAboveCursor);
+        } else if let Some(session) = self.input_session() {
             self.shared.send(ClientMessage::ClearAboveCursor {
                 session: session.clone(),
             });
         }
     }
 
-    pub(crate) fn copy_decision(&self) -> CopyDecision {
-        terminal_input::copy_decision(
-            self.input_session().is_some(),
-            self.screen.has_selection,
-            self.screen.mode,
-        )
-    }
-
-    pub(crate) fn copy(&self) {
-        match self.copy_decision() {
-            CopyDecision::Program => {
-                for phase in [Phase::Press, Phase::Release] {
-                    if let Some(bytes) = encoding::encode_copy(phase, self.screen.mode) {
-                        self.send_input(bytes);
-                    }
-                }
-            }
-            CopyDecision::Selection | CopyDecision::RequestHostSelection => self.copy_selection(),
-            CopyDecision::Unattached => {}
+    pub(crate) fn copy(&mut self) {
+        if self.waiting_for_input_screen() {
+            self.pending_input.push(PendingInput::Copy);
+        } else if let Some(session) = self.input_session() {
+            self.shared.copy_selection(session);
         }
     }
 
-    fn copy_selection(&self) {
-        if let Some(session) = self.input_session() {
-            self.shared.send(ClientMessage::CopySelection {
+    pub(crate) fn paste(&mut self, text: String) {
+        self.cancel_pending_link_menu();
+        if self.waiting_for_input_screen() {
+            self.pending_input.push(PendingInput::Paste(text));
+        } else {
+            self.clear_selection();
+            self.send_input(encoding::paste(&text, self.screen.mode));
+        }
+    }
+
+    fn paste_image(&mut self) {
+        self.cancel_pending_link_menu();
+        if self.waiting_for_input_screen() {
+            self.pending_input.push(PendingInput::ImagePaste);
+        } else if let Some(session) = self.input_session() {
+            self.shared.send(ClientMessage::ForwardImagePaste {
                 session: session.clone(),
             });
         }
     }
 
-    pub(crate) fn paste(&mut self, text: &str) {
-        self.cancel_pending_link_menu();
-        self.clear_selection();
-        self.send_input(encoding::paste(text, self.screen.mode));
-    }
-
     pub(super) fn paste_clipboard(
         &mut self,
         entries: &[ClipboardEntry],
-        syntax: encoding::ShellPathSyntax,
+        path_syntax: impl FnOnce(&SessionId) -> encoding::ShellPathSyntax,
     ) {
-        match input::clipboard_paste(entries, syntax) {
-            Some(ClipboardPaste::Text(text)) => self.paste(&text),
-            Some(ClipboardPaste::Image) => {
-                self.cancel_pending_link_menu();
-                if let Some(session) = self.input_session() {
-                    self.shared.send(ClientMessage::ForwardImagePaste {
-                        session: session.clone(),
-                    });
-                }
-            }
+        match input::clipboard_paste(entries) {
+            Some(ClipboardPaste::Paths(paths)) => self.paste_paths(paths, path_syntax),
+            Some(ClipboardPaste::Text(text)) => self.paste(text),
+            Some(ClipboardPaste::Image) => self.paste_image(),
             None => {}
+        }
+    }
+
+    pub(super) fn paste_paths(
+        &mut self,
+        paths: &[PathBuf],
+        path_syntax: impl FnOnce(&SessionId) -> encoding::ShellPathSyntax,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.waiting_for_input_screen() {
+            self.cancel_pending_link_menu();
+            self.pending_input.push(PendingInput::Paths(paths.to_vec()));
+        } else if let Some(session) = self.input_session()
+            && let Some(text) = encoding::paths_for_paste(paths, path_syntax(session))
+        {
+            self.paste(text);
         }
     }
 
@@ -505,25 +665,37 @@ impl TerminalPane {
         if !self.shared.sessions_listed() {
             return;
         }
-        let (Content::Session(session), Some(size)) = (&self.content, self.grid_size) else {
+        let Content::Session(session) = &self.content else {
             return;
         };
-        match &mut self.attached {
-            Some((_, previous_size)) if *previous_size != size => {
+        if !self.visible {
+            if !matches!(self.subscription, FrameSubscription::Paused) {
+                self.pause_request = Some(self.shared.pause_frames(session));
+                self.subscription = FrameSubscription::Paused;
+            }
+            return;
+        }
+        let Some(size) = self.grid_size else {
+            return;
+        };
+        match &mut self.subscription {
+            FrameSubscription::Active {
+                size: previous_size,
+                ..
+            } if *previous_size != size => {
                 self.shared.send(ClientMessage::Resize {
                     session: session.clone(),
                     size,
                 });
                 *previous_size = size;
             }
-            Some(_) => {}
-            None => {
-                self.shared.send(ClientMessage::Attach {
-                    session: session.clone(),
+            FrameSubscription::Active { .. } => {}
+            FrameSubscription::Inactive | FrameSubscription::Paused => {
+                let request = self.shared.attach_frames(session, size);
+                self.subscription = FrameSubscription::Active {
                     size,
-                });
-                self.attached = Some((session.clone(), size));
-                self.awaiting_full = true;
+                    snapshot: Snapshot::AwaitingAttach(request),
+                };
                 if self.focus.is_focused(window) {
                     self.report_focus(true);
                 }
@@ -748,6 +920,26 @@ impl TerminalPane {
         }
     }
 
+    fn on_drag_motion(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self
+            .links
+            .press
+            .as_ref()
+            .is_some_and(|press| press.position != event.position)
+        {
+            self.links.press = None;
+            self.mouse.cancel_link_click();
+        }
+        match self
+            .mouse
+            .selection_motion(event.pressed_button.map(input::button))
+        {
+            SelectionMotion::Drag => self.drag_selection(event.position, cx),
+            SelectionMotion::EndDrag => self.end_drag(),
+            SelectionMotion::None => {}
+        }
+    }
+
     fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let decision = self.mouse.release(
             input::button(event.button),
@@ -794,8 +986,10 @@ impl TerminalPane {
         }
     }
 
-    pub(crate) fn scroll_primary_screen(&self, scroll: ScrollRequest) {
-        if !self.screen.mode.contains(TerminalMode::ALT_SCREEN) {
+    pub(crate) fn scroll_primary_screen(&mut self, scroll: ScrollRequest) {
+        if self.waiting_for_input_screen() {
+            self.pending_input.push(PendingInput::ScrollPrimary(scroll));
+        } else if !self.screen.mode.contains(TerminalMode::ALT_SCREEN) {
             self.send_scroll(scroll);
         }
     }
@@ -816,49 +1010,82 @@ impl TerminalPane {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.awaiting_key_text = None;
+        let ready = self.input_session().is_some();
+        if !ready && self.input_target().is_none() {
+            return;
+        }
+        let option_as_meta = cx.global::<SettingsGlobal>().0.option_as_meta;
         let (key, phase) = input::key_down(event);
-        let decision = self.keyboard.press(
-            &key,
-            phase,
-            self.screen.mode,
-            cx.global::<SettingsGlobal>().0.option_as_meta,
-            self.input_session().is_some(),
-            !self.marked_text.is_empty(),
-        );
-        match decision {
-            KeyPress::Scroll(scroll) => {
-                self.send_scroll(scroll);
-                cx.stop_propagation();
-            }
-            KeyPress::Send {
-                bytes,
-                commit_marked_text,
-            } => {
-                self.clear_selection();
+        let has_marked_text =
+            !self.marked_text.text().is_empty() && !self.composition_waits_for_mode;
+        let Some(key_input) =
+            terminal_input::terminal_key_input(&key, option_as_meta, has_marked_text)
+        else {
+            return;
+        };
+        let meta = key_input == KeyInput::Meta;
+        let handled = if ready {
+            let press = self.keyboard.press(
+                &key,
+                phase,
+                self.screen.mode,
+                option_as_meta,
+                has_marked_text,
+            );
+            self.transmit_key_press(press, |pane, commit_marked_text| {
                 if commit_marked_text {
-                    self.send_input(self.marked_text.as_bytes().to_vec());
-                    self.marked_text.clear();
-                    self.marked_selection = 0..0;
-                    cx.notify();
-                    #[cfg(target_os = "macos")]
-                    crate::platform::get(cx).discard_marked_text();
+                    let text = pane.marked_text.take();
+                    pane.send_input(text.into_bytes());
+                    pane.discard_marked_text(cx);
                 }
-                self.send_input(bytes);
-                cx.stop_propagation();
-            }
-            KeyPress::None => {}
+            })
+        } else {
+            let text = match terminal_input::pending_composition_commit(&key, has_marked_text) {
+                PendingCompositionCommit::Commit => {
+                    let text = self.marked_text.take();
+                    self.discard_marked_text(cx);
+                    KeyText::Prefix(text)
+                }
+                PendingCompositionCommit::WaitForMode => {
+                    self.pending_input
+                        .push(PendingInput::BeginComposition(self.marked_text.clone()));
+                    self.composition_waits_for_mode = true;
+                    KeyText::None
+                }
+                PendingCompositionCommit::Keep => KeyText::None,
+            };
+            self.pending_input.push(PendingInput::KeyPress {
+                keystroke: event.keystroke.clone(),
+                phase,
+                option_as_meta,
+                text,
+            });
+            meta
+        };
+        if handled {
+            cx.stop_propagation();
+        } else if !meta && key.key_char.is_some() {
+            self.awaiting_key_text = Some(key.key.to_owned());
         }
     }
 
     fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(bytes) = self.keyboard.release(
-            &input::key(&event.keystroke),
-            self.screen.mode,
-            cx.global::<SettingsGlobal>().0.option_as_meta,
-        ) {
-            self.send_input(bytes);
+        let option_as_meta = cx.global::<SettingsGlobal>().0.option_as_meta;
+        if self.waiting_for_input_screen() {
+            self.pending_input.push(PendingInput::KeyRelease(
+                event.keystroke.clone(),
+                option_as_meta,
+            ));
+        } else if self.release_key(&event.keystroke, option_as_meta) {
             cx.stop_propagation();
         }
+    }
+
+    fn discard_marked_text(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        #[cfg(target_os = "macos")]
+        crate::platform::get(cx).discard_marked_text();
     }
 
     fn plan(
@@ -946,27 +1173,7 @@ impl Render for TerminalPane {
                             if phase != DispatchPhase::Bubble {
                                 return;
                             }
-                            dragged.update(cx, |pane, cx| {
-                                if pane
-                                    .links
-                                    .press
-                                    .as_ref()
-                                    .is_some_and(|press| press.position != event.position)
-                                {
-                                    pane.links.press = None;
-                                    pane.mouse.cancel_link_click();
-                                }
-                                match pane
-                                    .mouse
-                                    .selection_motion(event.pressed_button.map(input::button))
-                                {
-                                    SelectionMotion::Drag => {
-                                        pane.drag_selection(event.position, cx)
-                                    }
-                                    SelectionMotion::EndDrag => pane.end_drag(),
-                                    SelectionMotion::None => {}
-                                }
-                            });
+                            dragged.update(cx, |pane, cx| pane.on_drag_motion(event, cx));
                         });
                         plan.paint(window, cx);
                     },
@@ -992,12 +1199,13 @@ impl EntityInputHandler for TerminalPane {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let length = self.marked_text.encode_utf16().count();
+        let marked = self.marked_text.text();
+        let length = marked.encode_utf16().count();
         let range = range.start.min(length)..range.end.min(length);
         *adjusted = Some(range.clone());
-        let start = utf16_to_byte(&self.marked_text, range.start);
-        let end = utf16_to_byte(&self.marked_text, range.end);
-        Some(self.marked_text[start..end.max(start)].to_string())
+        let start = utf16_to_byte(marked, range.start);
+        let end = utf16_to_byte(marked, range.end);
+        Some(marked[start..end.max(start)].to_string())
     }
 
     fn selected_text_range(
@@ -1007,7 +1215,7 @@ impl EntityInputHandler for TerminalPane {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.marked_selection.clone(),
+            range: self.marked_text.selection(),
             reversed: false,
         })
     }
@@ -1017,14 +1225,17 @@ impl EntityInputHandler for TerminalPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        (self.accepts_text_input(window, cx) && !self.marked_text.is_empty())
-            .then(|| 0..self.marked_text.encode_utf16().count())
+        let marked = self.marked_text.text();
+        (self.accepts_text_input(window, cx) && !marked.is_empty())
+            .then(|| 0..marked.encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.marked_text.is_empty() {
+        if self.composition_waits_for_mode {
+            self.pending_input.push(PendingInput::UnmarkText);
+        }
+        if !self.marked_text.text().is_empty() {
             self.marked_text.clear();
-            self.marked_selection = 0..0;
             cx.notify();
         }
     }
@@ -1040,19 +1251,39 @@ impl EntityInputHandler for TerminalPane {
             return;
         }
         self.cancel_pending_link_menu();
-        let had_marked_text = !self.marked_text.is_empty();
-        self.keyboard.committed_text(had_marked_text);
-        let committed = if !had_marked_text {
-            text.to_string()
+        let key = self.awaiting_key_text.take();
+        let (text, key, range) = if self.composition_waits_for_mode {
+            if !self.marked_text.text().is_empty() {
+                self.marked_text.clear();
+                cx.notify();
+            }
+            (text.to_owned(), key, range)
+        } else if self.marked_text.text().is_empty() {
+            (text.to_owned(), key, None)
         } else {
-            replace_utf16(&self.marked_text, range, text)
-        };
-        self.marked_text.clear();
-        self.marked_selection = 0..0;
-        self.clear_selection();
-        self.send_input(committed.into_bytes());
-        if had_marked_text {
+            let text = self.marked_text.commit(range, text);
             cx.notify();
+            (text, None, None)
+        };
+        if self.waiting_for_input_screen() {
+            if let Some(key) = &key
+                && let Some(PendingInput::KeyPress {
+                    keystroke,
+                    text: key_text,
+                    ..
+                }) = self.pending_input.last_mut()
+                && terminal_input::key_matches_committed_text(&input::key(keystroke), key, &text)
+            {
+                *key_text = match range {
+                    Some(range) => KeyText::Replacement(Box::new(TextReplacement { text, range })),
+                    None => KeyText::Character(text),
+                };
+            } else {
+                self.pending_input
+                    .push(PendingInput::Text { text, key, range });
+            }
+        } else {
+            self.transmit_text(text, key);
         }
     }
 
@@ -1064,17 +1295,19 @@ impl EntityInputHandler for TerminalPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.accepts_text_input(window, cx) || self.input_session().is_none() {
+        if !self.accepts_text_input(window, cx) || self.input_target().is_none() {
             return;
         }
         self.cancel_pending_link_menu();
-        self.keyboard.marked_text();
-        let marked = replace_utf16(&self.marked_text, range, text);
-        let length = marked.encode_utf16().count();
-        let selected = selected.unwrap_or(length..length);
-        self.marked_selection = selected.start.min(length)..selected.end.min(length);
-        if self.marked_text != marked {
-            self.marked_text = marked;
+        self.awaiting_key_text = None;
+        if self.composition_waits_for_mode {
+            self.pending_input.push(PendingInput::MarkText {
+                text: text.to_owned(),
+                range: range.clone(),
+                selection: selected.clone(),
+            });
+        }
+        if self.marked_text.mark(range, text, selected) {
             cx.notify();
         }
     }

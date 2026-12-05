@@ -1,43 +1,50 @@
-use crate::conversation::valid_label;
 use crate::timestamp::parse_rfc3339_unix_ms;
 #[cfg(target_os = "macos")]
 use crate::{
-    cli_options::{Takes, conversation_id, listed, option_groups},
+    cli_options::conversation_id,
     conversation::{ConversationFile, FileVersion},
     foreground::RestoreLine,
     macos_process::Invocation,
-    unix_command::{env_prefix, path_lookup, spaced, typed_word, typed_words},
+    unix_command::path_lookup,
+};
+use crate::{
+    cli_options::{listed, option_name},
+    conversation::valid_label,
+    unix_command::typed_word,
 };
 use fief_core::protocol::AgentStatus;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::path::PathBuf;
-#[cfg(target_os = "macos")]
 use std::{
     ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+#[cfg(target_os = "macos")]
+use std::{
     fs,
     io::{self, BufRead, BufReader, Read},
-    os::unix::ffi::OsStrExt,
-    path::Path,
 };
 
 #[cfg(target_os = "macos")]
 mod shared;
 #[cfg(target_os = "macos")]
-pub use shared::{
-    Candidate, HeldRollouts, RolloutFiles, RolloutObservation, RolloutProbe, RolloutSnapshot,
-    Terminal,
-};
+mod title;
+#[cfg(target_os = "macos")]
+pub use shared::{RolloutHeaderCache, RolloutProbe};
+#[cfg(target_os = "macos")]
+pub use title::{TitleRollouts, TitleThreadId};
 
-pub(crate) fn is_program(name: &str) -> bool {
+pub const PICKER_COMMAND: &str = "codex resume";
+
+pub fn is_program(name: &str) -> bool {
     name == "codex"
 }
 
 #[cfg(target_os = "macos")]
 const MANAGED_PACKAGE_ROOT: &str = "CODEX_MANAGED_PACKAGE_ROOT";
 
-#[cfg(target_os = "macos")]
-const CODEX_VALUE: [&str; 18] = [
+const CODEX_VALUE: &[&str] = &[
     "-c",
     "--config",
     "--enable",
@@ -56,6 +63,17 @@ const CODEX_VALUE: [&str; 18] = [
     "--add-dir",
     "-a",
     "--ask-for-approval",
+];
+
+const CODEX_FLAGS: &[&str] = &[
+    "--strict-config",
+    "--oss",
+    "--approve-for-me",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust",
+    "--search",
+    "--no-alt-screen",
+    "--no-daemon",
 ];
 
 #[cfg(target_os = "macos")]
@@ -109,73 +127,148 @@ pub(crate) fn resume_command(
     id: Option<&OsString>,
     folder: Option<&(PathBuf, bool)>,
 ) -> Option<RestoreLine> {
-    let prefix = env_prefix(invocation, "CODEX_HOME")?;
-    let arguments = codex_resume_arguments(&argv[1..], id, folder.is_some());
-    let (arguments, submit) = match (arguments, id) {
-        (Some(arguments), _) => (arguments, true),
-        (None, Some(id)) => (vec![id], false),
-        (None, None) => {
-            let typed = typed_words(argv.iter())?;
-            return Some(RestoreLine::arguments(
-                format!("{prefix}{}", typed.join(" ")),
-                cwd,
-            ));
-        }
-    };
-    let mut words = typed_words(arguments.into_iter())?;
-    if let Some((folder, true)) = folder {
-        words.push("-C".into());
-        words.push(typed_word(folder.as_os_str())?);
-    }
     Some(RestoreLine::continuation(
-        format!("{prefix}{} resume{}", typed_word(&argv[0])?, spaced(words)),
-        submit,
+        restore_line(
+            argv,
+            invocation.var("CODEX_HOME"),
+            id.map(OsString::as_os_str),
+            folder,
+        )?,
+        true,
         cwd,
     ))
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn codex_resume_arguments<'a>(
-    args: &'a [OsString],
-    id: Option<&'a OsString>,
-    replace_cd: bool,
-) -> Option<Vec<&'a OsString>> {
-    let (conversation, options) = split_resume(args);
-    let groups = option_groups(options, |name| {
-        if listed(&CODEX_VALUE, name) {
-            Takes::Value
-        } else {
-            Takes::Nothing
+pub fn picker_from_command(line: &str) -> Option<String> {
+    let mut words = shlex::Shlex::new(crate::unix_command::literal_command_prefix(line))
+        .map(OsString::from)
+        .peekable();
+    let mut home = None;
+    read_shell_assignments(&mut words, &mut home);
+    let _ = words.next_if(|word| word == "command");
+    if words
+        .next_if(|word| Path::new(word).file_name() == Some(OsStr::new("env")))
+        .is_some()
+    {
+        read_shell_assignments(&mut words, &mut home);
+        if words.peek()?.as_bytes().starts_with(b"-") {
+            return None;
         }
-    })?;
-    Some(
-        id.or(conversation)
-            .into_iter()
-            .chain(
-                groups
-                    .into_iter()
-                    .filter(|group| {
-                        let word = group[0].as_bytes();
-                        !matches!(word, b"--last" | b"--worktree")
-                            && (!replace_cd
-                                || (!matches!(word, b"-C" | b"--cd")
-                                    && inline_cd_value(word).is_none()))
-                    })
-                    .flatten(),
-            )
-            .collect(),
-    )
+    }
+    let argv: Vec<_> = words.collect();
+    let program = Path::new(argv.first()?).file_name()?.to_str()?;
+    is_program(program)
+        .then(|| restore_line(&argv, home.as_deref(), None, None))
+        .flatten()
 }
 
-#[cfg(target_os = "macos")]
-fn split_resume(args: &[OsString]) -> (Option<&OsString>, &[OsString]) {
-    match args.split_first() {
-        Some((first, rest)) if first == "resume" => match rest.split_first() {
-            Some((id, options)) if conversation_id(id) => (Some(id), options),
-            _ => (None, rest),
-        },
-        _ => (None, args),
+fn read_shell_assignments(
+    words: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+    home: &mut Option<OsString>,
+) {
+    while let Some((name, value)) = words.peek().and_then(|word| shell_assignment(word)) {
+        if name == b"CODEX_HOME" {
+            *home = Some(OsStr::from_bytes(value).to_owned());
+        }
+        words.next();
     }
+}
+
+fn shell_assignment(word: &OsStr) -> Option<(&[u8], &[u8])> {
+    let word = word.as_bytes();
+    let equals = word.iter().position(|&byte| byte == b'=')?;
+    let (name, value) = (&word[..equals], &word[equals + 1..]);
+    let (first, rest) = name.split_first()?;
+    (first.is_ascii_alphabetic() || *first == b'_')
+        .then_some(())
+        .filter(|_| rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_'))?;
+    Some((name, value))
+}
+
+fn restore_line(
+    argv: &[OsString],
+    home: Option<&OsStr>,
+    id: Option<&OsStr>,
+    folder: Option<&(PathBuf, bool)>,
+) -> Option<String> {
+    let is_option = |word: &OsString| word.as_bytes().starts_with(b"-") && word != "-";
+    let mut words = Vec::new();
+    if let Some(home) = home {
+        words.push(format!("CODEX_HOME={}", typed_word(home)?));
+    }
+    words.push(typed_word(argv.first()?)?);
+    let id = match id {
+        Some(id) => Some(typed_word(id)?),
+        None => None,
+    };
+    let mut selector_at = None;
+    let mut first_positional = true;
+    let mut has_cd = false;
+    let mut args = argv[1..].iter().peekable();
+    while let Some(word) = args.next() {
+        if word == "--" {
+            break;
+        }
+        if !is_option(word) {
+            if first_positional && word == "resume" {
+                selector_at = Some(words.len());
+            }
+            first_positional = false;
+            continue;
+        }
+
+        let bytes = word.as_bytes();
+        let name = if bytes.starts_with(b"--") {
+            option_name(word)
+        } else {
+            &bytes[..2]
+        };
+        let attached = bytes.len() != name.len();
+        if matches!(name, b"-i" | b"--image") {
+            if !attached {
+                while args.next_if(|word| !is_option(word)).is_some() {}
+            }
+            continue;
+        }
+        let value = if !attached && listed(CODEX_VALUE, name) {
+            let Some(value) = args
+                .next_if(|word| !is_option(word))
+                .and_then(|word| typed_word(word))
+            else {
+                break;
+            };
+            Some(value)
+        } else if listed(CODEX_VALUE, name) || (!attached && listed(CODEX_FLAGS, name)) {
+            None
+        } else {
+            break;
+        };
+        if let Some((folder, needs_cd)) = folder
+            && matches!(name, b"-C" | b"--cd")
+        {
+            if *needs_cd {
+                words.extend(["-C".to_owned(), typed_word(folder.as_os_str())?]);
+            }
+            has_cd = true;
+            continue;
+        }
+        let Some(option) = typed_word(word) else {
+            break;
+        };
+        words.push(option);
+        words.extend(value);
+    }
+    let selector_at = selector_at.unwrap_or(words.len());
+    words.splice(
+        selector_at..selector_at,
+        std::iter::once("resume".to_owned()).chain(id),
+    );
+    if let Some((folder, true)) = folder
+        && !has_cd
+    {
+        words.extend(["-C".to_owned(), typed_word(folder.as_os_str())?]);
+    }
+    Some(words.join(" "))
 }
 
 #[cfg(target_os = "macos")]
@@ -208,60 +301,14 @@ fn is_rollout(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn inline_cd_value(arg: &[u8]) -> Option<&[u8]> {
-    arg.strip_prefix(b"--cd=").or_else(|| {
-        let value = arg.strip_prefix(b"-C")?;
-        (!value.is_empty()).then(|| value.strip_prefix(b"=").unwrap_or(value))
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn terminal_cd(argv: &[OsString]) -> Option<Option<&Path>> {
-    let mut args = argv.iter().skip(1).take_while(|arg| *arg != "--");
-    let mut folder = None;
-    while let Some(arg) = args.next() {
-        let arg = arg.as_bytes();
-        if matches!(arg, b"-C" | b"--cd") {
-            folder = Some(args.next()?.as_os_str());
-        } else if let Some(value) = inline_cd_value(arg) {
-            folder = Some(OsStr::from_bytes(value));
-        }
-    }
-    match folder {
-        Some(folder) if folder.is_empty() => None,
-        Some(folder) => Some(Some(Path::new(folder))),
-        None => Some(None),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn terminal_folder(cwd: &Path, cd: Option<&Path>) -> Option<PathBuf> {
-    match cd {
-        Some(cd) => cwd.join(cd).canonicalize().ok(),
-        None => cwd.canonicalize().ok(),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn worktree_owner(bytes: &[u8]) -> Option<String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Owner {
-        version: u8,
-        owner_thread_id: String,
-    }
-    let owner: Owner = serde_json::from_slice(bytes).ok()?;
-    (owner.version == 1 && !owner.owner_thread_id.is_empty()).then_some(owner.owner_thread_id)
-}
-
-#[cfg(target_os = "macos")]
 const SESSION_META_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
 struct SessionMeta {
     id: String,
     cwd: PathBuf,
-    originator: String,
+    #[serde(rename = "originator")]
+    _originator: String,
 }
 
 #[cfg(target_os = "macos")]
@@ -271,7 +318,7 @@ fn read_session_header(reader: impl Read) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn read_session_meta(reader: impl Read) -> io::Result<Option<SessionMeta>> {
     Ok(read_session_header(reader)?
         .strip_suffix(b"\n")
@@ -540,7 +587,7 @@ mod tests {
         let meta = read_session_meta(input.as_bytes()).unwrap().unwrap();
         assert_eq!(meta.id, THREAD_ID);
         assert_eq!(meta.cwd, Path::new("/work"));
-        assert_eq!(meta.originator, "codex-tui");
+        assert_eq!(meta._originator, "codex-tui");
 
         let oversized = format!("{line}{}\n", " ".repeat(SESSION_META_LIMIT as usize));
         for invalid in [
@@ -551,50 +598,6 @@ mod tests {
         ] {
             assert!(read_session_meta(invalid.as_bytes()).unwrap().is_none());
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn terminal_folder_resolves_cd_arguments() {
-        let cwd = fs::canonicalize(std::env::temp_dir()).unwrap();
-        let parent = cwd.parent().unwrap();
-        let absolute = parent.to_str().unwrap();
-        for (args, expected) in [
-            (vec!["resume"], cwd.as_path()),
-            (vec!["-C", ".."], parent),
-            (vec!["-C.."], parent),
-            (vec!["-C=.."], parent),
-            (vec!["--cd", absolute], parent),
-            (vec!["--cd=.."], parent),
-            (vec!["-C..", "--cd=."], cwd.as_path()),
-            (vec!["-C..", "--", "--cd=."], parent),
-        ] {
-            let argv: Vec<_> = ["-C.."]
-                .into_iter()
-                .chain(args)
-                .map(OsString::from)
-                .collect();
-            assert_eq!(
-                terminal_cd(&argv)
-                    .and_then(|cd| terminal_folder(&cwd, cd))
-                    .as_deref(),
-                Some(expected),
-                "{argv:?}"
-            );
-        }
-        let missing = format!("--cd={}", uuid::Uuid::new_v4());
-        let argv = [OsString::from("codex"), OsString::from(missing)];
-        assert!(
-            terminal_cd(&argv)
-                .and_then(|cd| terminal_folder(&cwd, cd))
-                .is_none()
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn worktree_owner_requires_a_nonempty_thread_id() {
-        assert!(worktree_owner(br#"{"version":1,"ownerThreadId":""}"#).is_none());
     }
 
     #[cfg(target_os = "macos")]
@@ -630,7 +633,7 @@ mod tests {
         };
         let expected = |folder: &Path| {
             format!(
-                "codex resume {THREAD_ID} --model o3 -C '{}'",
+                "codex --model o3 -C '{}' resume {THREAD_ID}",
                 folder.display()
             )
         };
@@ -642,9 +645,10 @@ mod tests {
             vec!["--cd", "old"],
             vec!["--cd=old"],
         ] {
-            let argv = ["codex", "--worktree", "--model", "o3"]
+            let argv = ["codex", "--model", "o3"]
                 .into_iter()
                 .chain(cd)
+                .chain(["--worktree"])
                 .map(OsString::from)
                 .collect::<Vec<_>>();
             let invocation = Invocation {
@@ -670,11 +674,11 @@ mod tests {
             assert_eq!(restore(&start), expected(&settings));
             assert_eq!(
                 restore(&alias),
-                format!("codex resume {THREAD_ID} --model o3")
+                format!("codex --model o3 resume {THREAD_ID}")
             );
         }
 
-        let argv = ["codex", "--worktree", "--model", "o3", "prompt"].map(OsString::from);
+        let argv = ["codex", "--model", "o3", "prompt"].map(OsString::from);
         let invocation = Invocation {
             argv: argv.to_vec(),
             env: vec![],
@@ -689,7 +693,7 @@ mod tests {
         .unwrap()
         {
             RestoreLine::Continuation(value) => {
-                assert!(!value.submit);
+                assert!(value.submit);
                 value.line
             }
             RestoreLine::Arguments(_) => panic!("expected a Codex continuation"),
@@ -704,17 +708,15 @@ mod tests {
                 serde_json::json!({"type": "message", "payload": payload}),
             ],
         );
-        assert_eq!(
-            restore(),
-            format!("codex resume {THREAD_ID} -C '{}'", turn.display())
+        let expected_turn = format!(
+            "codex --model o3 resume {THREAD_ID} -C '{}'",
+            turn.display()
         );
+        assert_eq!(restore(), expected_turn);
 
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         std::io::Write::write_all(&mut file, records[1].to_string().as_bytes()).unwrap();
-        assert_eq!(
-            restore(),
-            format!("codex resume {THREAD_ID} -C '{}'", turn.display())
-        );
+        assert_eq!(restore(), expected_turn);
 
         write_rollout(
             &path,
@@ -724,12 +726,12 @@ mod tests {
                 serde_json::json!({"type": "turn_context", "payload": {"cwd": 7}}),
             ],
         );
-        assert_eq!(restore(), format!("codex resume {THREAD_ID}"));
+        assert_eq!(restore(), format!("codex --model o3 resume {THREAD_ID}"));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn undetermined_rollout_drops_the_worktree_flag_only_from_resume_lines() {
+    fn undetermined_rollout_uses_the_picker_and_drops_worktree() {
         let restore = |args: &[&str]| {
             let invocation = Invocation {
                 argv: args.iter().map(OsString::from).collect(),
@@ -749,9 +751,9 @@ mod tests {
             panic!("expected a Codex continuation")
         };
         assert!(value.submit);
-        assert_eq!(value.line, "codex resume -C src");
+        assert_eq!(value.line, "codex resume");
 
-        let RestoreLine::Arguments(value) = restore(&[
+        let RestoreLine::Continuation(value) = restore(&[
             "codex",
             "-c",
             "--worktree",
@@ -760,12 +762,10 @@ mod tests {
             "--",
             "--worktree",
         ]) else {
-            panic!("expected a Codex argument line")
+            panic!("expected a Codex continuation")
         };
-        assert_eq!(
-            value.line,
-            "codex -c --worktree --worktree prompt -- --worktree"
-        );
+        assert!(value.submit);
+        assert_eq!(value.line, "codex resume");
     }
 
     #[cfg(target_os = "macos")]
@@ -778,7 +778,7 @@ mod tests {
             id: Some(THREAD_ID.into()),
         };
         let invocation = Invocation {
-            argv: ["codex", "resume", "--last", "--worktree", "-C", "src"]
+            argv: ["codex", "resume", "-C", "src", "--last", "--worktree"]
                 .map(OsString::from)
                 .to_vec(),
             env: vec![],
@@ -814,7 +814,7 @@ mod tests {
             })],
         );
         let invocation = Invocation {
-            argv: ["codex", "resume", "--last", "--worktree", "--cd=src"]
+            argv: ["codex", "resume", "--cd=src", "--last", "--worktree"]
                 .map(OsString::from)
                 .to_vec(),
             env: vec![],
@@ -847,9 +847,10 @@ mod tests {
 
         for (cd, expected_suffix) in [(&["-C", "src"][..], " -C src"), (&[][..], "")] {
             let invocation = Invocation {
-                argv: ["codex", "resume", "--last"]
+                argv: ["codex", "resume"]
                     .into_iter()
                     .chain(cd.iter().copied())
+                    .chain(["--last"])
                     .map(OsString::from)
                     .collect(),
                 env: vec![],
@@ -918,53 +919,6 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn managed_worktree_fixture(repo: &Path, checkout: &Path) -> PathBuf {
-        git(
-            repo.parent().unwrap(),
-            &["init", "-q", repo.to_str().unwrap()],
-        );
-        let tree = git(repo, &["mktree"]);
-        let commit = git(repo, &["commit-tree", &tree, "-m", "fixture"]);
-        git(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                "--no-checkout",
-                checkout.to_str().unwrap(),
-                &commit,
-            ],
-        );
-        PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"])).join("codex-thread.json")
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn git(cwd: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_OBJECT_DIRECTORY")
-            .env("GIT_AUTHOR_NAME", "Fief Test")
-            .env("GIT_AUTHOR_EMAIL", "fief@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Fief Test")
-            .env("GIT_COMMITTER_EMAIL", "fief@example.invalid")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap().trim_end().into()
-    }
-
-    #[cfg(target_os = "macos")]
     pub(super) fn write_rollout(path: &Path, cwd: &Path, records: &[serde_json::Value]) {
         let meta = serde_json::json!({
             "type": "session_meta",
@@ -976,6 +930,134 @@ mod tests {
             lines.push('\n');
         }
         fs::write(path, lines).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codex_resume_discards_user_content_and_keeps_only_session_options() {
+        let confirmed = OsString::from(THREAD_ID);
+        let mut failures = Vec::new();
+        for (args, before, after, resuming) in [
+            (&["resume", "--image=shot.png", "A"][..], "", "", false),
+            (&["resume", "--image=shot.png", "A"][..], "", "", true),
+            (
+                &["resume", "A", "요청", "--image", "shot.png"][..],
+                "",
+                "",
+                false,
+            ),
+            (
+                &["--model", "M1", "resume", "A", "--model", "M2"][..],
+                " --model M1",
+                " --model M2",
+                true,
+            ),
+            (
+                &["resume", "--model=M", "--unknown", "A", "--search"][..],
+                "",
+                " --model=M",
+                false,
+            ),
+            (&["--search", "-mM", "요청"][..], " --search -mM", "", true),
+            (
+                &[
+                    "resume",
+                    "-im.png",
+                    "-pP",
+                    "-sworkspace-write",
+                    "-a=never",
+                    "-c",
+                    "key=true",
+                ][..],
+                "",
+                " -pP -sworkspace-write -a=never -c key=true",
+                true,
+            ),
+        ] {
+            let invocation = Invocation {
+                argv: ["codex"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .map(OsString::from)
+                    .collect(),
+                env: vec![],
+            };
+            let id = resuming.then_some(&confirmed);
+            let Some(RestoreLine::Continuation(value)) =
+                resume_command(&invocation.argv, &invocation, Path::new("/work"), id, None)
+            else {
+                panic!("expected a Codex continuation for {args:?}");
+            };
+            let selector = if resuming {
+                format!(" {THREAD_ID}")
+            } else {
+                String::new()
+            };
+            let expected = format!("codex{before} resume{selector}{after}");
+            if value.line != expected || !value.submit {
+                failures.push(format!(
+                    "{args:?}: got {:?} (submit={}), expected {expected:?} (submit=true)",
+                    value.line, value.submit
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resume_replaces_a_session_id_on_either_side_of_model_options() {
+        const TYPED_ID: &str = "0a1b2c3d-4e5f-4061-8723-456789abcdef";
+        let confirmed = OsString::from(THREAD_ID);
+        for (args, before, after) in [
+            (&["resume", "--model", "M", TYPED_ID][..], "", " --model M"),
+            (&["resume", TYPED_ID, "--model", "M"][..], "", " --model M"),
+            (&["--model", "M", "resume", TYPED_ID][..], " --model M", ""),
+            (&["resume", "-mM", "--", TYPED_ID][..], "", " -mM"),
+            (
+                &["resume", "named session", "--model=M"][..],
+                "",
+                " --model=M",
+            ),
+            (
+                &["resume", "--model", "M", "--search", "--last"][..],
+                "",
+                " --model M --search",
+            ),
+            (&["resume", "--adapt-to-new-release", TYPED_ID][..], "", ""),
+            (&["resume", TYPED_ID, "--model"][..], "", ""),
+            (
+                &[
+                    "resume", "--image", "a.png", "b.png", "--model", "M", TYPED_ID,
+                ][..],
+                "",
+                " --model M",
+            ),
+        ] {
+            let invocation = Invocation {
+                argv: ["codex"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .map(OsString::from)
+                    .collect(),
+                env: vec![],
+            };
+            for (id, expected) in [
+                (None, format!("codex{before} resume{after}")),
+                (
+                    Some(&confirmed),
+                    format!("codex{before} resume {THREAD_ID}{after}"),
+                ),
+            ] {
+                let restored =
+                    resume_command(&invocation.argv, &invocation, Path::new("/work"), id, None);
+                let Some(RestoreLine::Continuation(resume)) = restored else {
+                    panic!("expected a Codex continuation for {args:?}");
+                };
+                assert_eq!(resume.line, expected);
+                assert!(resume.submit);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1013,15 +1095,21 @@ mod tests {
             resume.line
         };
 
-        let expected = |id| {
-            format!(
-                "CODEX_HOME='/work/codex state' '/opt/my tools/codex' resume {id} --model o3 --no-daemon"
-            )
-        };
-        assert_eq!(line(Some(&rollout)), expected(THREAD_ID));
-        assert_eq!(line(None), expected(TYPED_ID));
+        let prefix = "CODEX_HOME='/work/codex state' '/opt/my tools/codex' resume";
+        assert_eq!(line(Some(&rollout)), format!("{prefix} {THREAD_ID}"));
+        let picker = prefix;
+        assert_eq!(line(None), picker);
         rollout.id = Some("invalid id".into());
-        assert_eq!(line(Some(&rollout)), expected(TYPED_ID));
+        assert_eq!(line(Some(&rollout)), picker);
+
+        let argv = ["codex", "resume", TYPED_ID, "start another request"].map(OsString::from);
+        let Some(RestoreLine::Continuation(picker)) =
+            resume_command(&argv, &invocation, cwd, None, None)
+        else {
+            panic!("expected a Codex picker");
+        };
+        assert_eq!(picker.line, "CODEX_HOME='/work/codex state' codex resume");
+        assert!(picker.submit);
     }
 
     #[test]

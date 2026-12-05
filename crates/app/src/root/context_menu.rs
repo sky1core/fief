@@ -9,7 +9,6 @@ use crate::{
     widgets::{SessionLabelSizing, badge_mark, home_dir, session_labels},
     working_spinner::SpinnerClock,
 };
-use fief_core::protocol::TerminalMode;
 use fief_model::{
     labels::{badge, tab_label},
     menu::{ClipboardKind, Command, ContextMenuTarget, Item, menu_items},
@@ -76,7 +75,7 @@ impl Root {
         self.menu.context_menu.is_some()
     }
 
-    pub(super) fn pane_menu_controls(&self, pane: PaneId, cx: &App) -> Option<(bool, bool, bool)> {
+    pub(super) fn pane_menu_controls(&self, pane: PaneId, cx: &App) -> Option<(bool, bool)> {
         let MenuTarget::Context(ContextMenuTarget::Pane(target)) =
             self.menu.context_menu.as_ref()?.target
         else {
@@ -86,11 +85,9 @@ impl Root {
             return None;
         }
         let terminal = self.panes[&pane].terminal.read(cx);
-        let attached = terminal.input_session().is_some();
         Some((
-            attached,
-            terminal.copy_decision().menu_enabled(),
-            attached && terminal.mode().contains(TerminalMode::ALT_SCREEN),
+            terminal.input_target().is_some(),
+            terminal.on_alternate_screen(),
         ))
     }
 
@@ -143,15 +140,15 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let clipboard = match target {
-            ContextMenuTarget::Pane(pane) => {
-                match cx.read_from_clipboard().and_then(|item| {
-                    clipboard_paste(item.entries(), self.pane_path_syntax(pane, cx))
-                }) {
-                    Some(ClipboardPaste::Text(_)) => ClipboardKind::Text,
-                    Some(ClipboardPaste::Image) => ClipboardKind::Image,
-                    None => ClipboardKind::Empty,
-                }
-            }
+            ContextMenuTarget::Pane(_) => match cx
+                .read_from_clipboard()
+                .as_ref()
+                .and_then(|item| clipboard_paste(item.entries()))
+            {
+                Some(ClipboardPaste::Paths(_) | ClipboardPaste::Text(_)) => ClipboardKind::Text,
+                Some(ClipboardPaste::Image) => ClipboardKind::Image,
+                None => ClipboardKind::Empty,
+            },
             ContextMenuTarget::Tab(..) => ClipboardKind::Empty,
         };
         self.open_menu(MenuTarget::Context(target), position, clipboard, window, cx);
@@ -276,11 +273,15 @@ impl Root {
     ) {
         let pane = target.pane();
         match command {
-            Command::Copy => self.panes[&pane].terminal.read(cx).copy(),
+            Command::Copy => self.panes[&pane].terminal.update(cx, |pane, _| pane.copy()),
             Command::Paste => self.paste_into_pane(pane, cx),
-            Command::SelectAll => self.panes[&pane].terminal.read(cx).select_all(),
+            Command::SelectAll => self.panes[&pane]
+                .terminal
+                .update(cx, |pane, _| pane.select_all()),
             Command::Find => self.open_find(pane, window, cx),
-            Command::ClearBuffer => self.panes[&pane].terminal.read(cx).clear_above_cursor(),
+            Command::ClearBuffer => self.panes[&pane]
+                .terminal
+                .update(cx, |pane, _| pane.clear_above_cursor()),
             Command::NewTab => self.new_tab(Some(pane), window, cx),
             Command::SplitRight => self.split(Some(pane), Axis::Horizontal, window, cx),
             Command::SplitDown => self.split(Some(pane), Axis::Vertical, window, cx),
@@ -520,16 +521,15 @@ impl Root {
         let terminal = self.panes[&pane].terminal.read(cx);
         let kind = target.kind(&self.workspace);
         let has_foreground_program = terminal
-            .input_session()
+            .input_target()
             .and_then(|session| self.session_info(session))
             .is_some_and(|info| info.process.is_some());
         let can_paste = clipboard.can_paste(has_foreground_program);
         let items = menu_items(
             kind,
-            terminal.input_session().is_some(),
-            terminal.copy_decision(),
+            terminal.input_target().is_some(),
             can_paste,
-            terminal.mode().contains(TerminalMode::ALT_SCREEN),
+            terminal.on_alternate_screen(),
             self.workspace
                 .pane(pane)
                 .expect("menu target exists")

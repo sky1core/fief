@@ -18,7 +18,7 @@ use self::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-const WORKSPACE_VERSION: u32 = 3;
+const WORKSPACE_VERSION: u32 = 4;
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 32.0;

@@ -20,8 +20,8 @@ use fief_model::{
 };
 use gpui::{
     AppContext, ClickEvent, Context, Entity, EntityId, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledText,
-    Subscription, WeakEntity, Window, div, prelude::FluentBuilder, px, relative,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledText, Subscription, WeakEntity, Window, div, prelude::FluentBuilder, px, relative,
 };
 use std::path::Path;
 use std::{
@@ -444,6 +444,7 @@ pub(crate) struct Sidebar {
     sessions: HashMap<Rc<SessionId>, Entity<SidebarRow>>,
     groups: HashMap<Rc<SidebarGroupKey<'static>>, Entity<SidebarRow>>,
     mounted: HashSet<EntityId>,
+    scroll: ScrollHandle,
     theme: Option<&'static Theme>,
     _subscription: Subscription,
 }
@@ -457,12 +458,20 @@ impl Sidebar {
             sessions: HashMap::new(),
             groups: HashMap::new(),
             mounted: HashSet::new(),
+            scroll: ScrollHandle::new(),
             theme: None,
             _subscription: cx.observe(&root, |sidebar: &mut Self, root, cx| {
-                sidebar.update_rows(&root, cx);
-                cx.notify();
+                let view = root.read(cx);
+                if view.is_window_visible() && view.should_render_sidebar() {
+                    sidebar.update_rows(&root, cx);
+                    cx.notify();
+                }
             }),
         })
+    }
+
+    pub(crate) fn reset_scroll(&self) {
+        self.scroll.set_offset(Default::default());
     }
 
     fn row(
@@ -593,6 +602,7 @@ impl Render for Sidebar {
             .flex()
             .flex_col()
             .flex_1()
+            .track_scroll(&self.scroll)
             .overflow_y_scroll()
             .pb_2()
             .when(self.sections.is_empty(), |list| {

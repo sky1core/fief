@@ -7,9 +7,8 @@ use crate::{
 };
 use fief_model::quit::QuitState;
 use gpui::{
-    AnyElement, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder,
-    px,
+    AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::{Root, RootRegion};
@@ -29,9 +28,14 @@ impl RootRegionView {
             region,
             tabs: Default::default(),
             _subscription: cx.observe(&root, |view: &mut Self, root, cx| {
-                if let RootRegion::TabBar(id) = view.region
-                    && root.read(cx).panes.contains_key(&id)
-                {
+                if !root.read(cx).is_window_visible() {
+                    return;
+                }
+                if let RootRegion::TabBar(id) = view.region {
+                    if !root.read(cx).panes.contains_key(&id) || !root.read(cx).pane_is_visible(id)
+                    {
+                        return;
+                    }
                     view.tabs.sync(&root, id, cx);
                 }
                 cx.notify();
@@ -72,28 +76,25 @@ impl Render for RootRegionView {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_terminal_visibility(window, cx);
         SpinnerClock::begin_frame(window, cx);
+        let render_sidebar = self.should_render_sidebar();
         SpinnerClock::retain_views(window, cx, |region, _| match region {
-            RootRegion::Sidebar => self.workspace.sidebar_visible,
-            RootRegion::TabBar(id) => {
-                self.panes.contains_key(&id)
-                    && self.workspace.pane_visible(id)
-                    && (self.workspace.is_floating(id)
-                        || self.workspace.zoomed().is_none_or(|zoomed| zoomed == id))
-            }
+            RootRegion::Sidebar => render_sidebar,
+            RootRegion::TabBar(id) => self.panes.contains_key(&id) && self.pane_is_visible(id),
             RootRegion::TabList => self.tab_list_pane().is_some(),
             RootRegion::StatusLine => false,
         });
         let theme = theme(cx);
         let quitting = self.quit_state() != QuitState::Idle;
         self.clear_divider_measurements();
-        let main: AnyElement = match self.workspace.zoomed() {
+        let main = (!self.floating_covers_split_panes()).then(|| match self.workspace.zoomed() {
             Some(id) => self.render_pane(self.workspace.pane(id).expect("zoomed pane exists"), cx),
             None => match self.workspace.root() {
                 Some(node) => self.render_node(node, cx),
                 None => self.render_empty(cx),
             },
-        };
+        });
         let title_bar = self.render_title_bar(window, cx);
         let banner = self.render_host_banner(cx);
         let notice = self.notice.clone().map(|notice| {
@@ -148,16 +149,14 @@ impl Render for Root {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .when(self.workspace.sidebar_visible, |row| {
-                        row.child(self.sidebar.clone())
-                    })
+                    .when(render_sidebar, |row| row.child(self.sidebar.clone()))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            .child(main),
+                            .children(main),
                     )
                     .child(self.render_floating_layer(cx)),
             )

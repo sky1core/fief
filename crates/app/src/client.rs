@@ -1,10 +1,12 @@
 use fief_core::protocol::{
-    self, ClientMessage, HostMessage, PROTOCOL_VERSION, SelectAction, SessionId, SessionInfo,
+    self, ClientMessage, GridSize, HostMessage, PROTOCOL_VERSION, SelectAction, SessionId,
+    SessionInfo,
 };
 use fief_core::theme::Appearance;
 use fief_model::{
     connection::{BuildReplacement, IncompatibleHost, build_replacement},
     quit::HOST_SHUTDOWN_TIMEOUT,
+    workspace::restore::unconfirm_codex_resume,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -80,6 +82,7 @@ pub(crate) struct HostConnection {
 pub(crate) struct HostChannel {
     connection: RefCell<Option<HostConnection>>,
     sessions_listed: Cell<bool>,
+    next_frame_request: Cell<u64>,
     selection_requests: RefCell<HashSet<SessionId>>,
     permits_message: Box<dyn Fn(&ClientMessage) -> bool>,
 }
@@ -89,6 +92,7 @@ impl HostChannel {
         Self {
             connection: RefCell::new(None),
             sessions_listed: Cell::new(false),
+            next_frame_request: Cell::new(0),
             selection_requests: RefCell::default(),
             permits_message,
         }
@@ -137,6 +141,42 @@ impl HostChannel {
 
     pub(super) fn selection_requested(&self, session: &SessionId) -> bool {
         self.selection_requests.borrow().contains(session)
+    }
+
+    fn next_frame_request(&self) -> u64 {
+        let request = self.next_frame_request.get();
+        self.next_frame_request.set(request.wrapping_add(1));
+        request
+    }
+
+    pub(super) fn attach_frames(&self, session: &SessionId, size: GridSize) -> u64 {
+        let request = self.next_frame_request();
+        self.send(ClientMessage::Attach {
+            session: session.clone(),
+            size,
+            request,
+        });
+        request
+    }
+
+    pub(super) fn pause_frames(&self, session: &SessionId) -> u64 {
+        let request = self.next_frame_request();
+        self.send(ClientMessage::PauseFrames {
+            session: session.clone(),
+            request,
+        });
+        request
+    }
+
+    pub(super) fn copy_selection(&self, session: &SessionId) {
+        let allow_program_input = (self.permits_message)(&ClientMessage::CopySelection {
+            session: session.clone(),
+            allow_program_input: true,
+        });
+        self.send(ClientMessage::CopySelection {
+            session: session.clone(),
+            allow_program_input,
+        });
     }
 
     pub(super) fn forget_session(&self, session: &SessionId) {
@@ -434,7 +474,12 @@ fn shut_down_other_build(
         }
         match protocol::read_message::<_, HostMessage>(stream) {
             Ok(HostMessage::ShutdownRefused) => return Ok(false),
-            Ok(HostMessage::FinalSessionInfo(info)) => final_sessions.push(*info),
+            Ok(HostMessage::FinalSessionInfo(mut info)) => {
+                if let Some(resume) = info.resume.as_mut() {
+                    unconfirm_codex_resume(resume);
+                }
+                final_sessions.push(*info);
+            }
             Ok(HostMessage::ShutdownComplete) => return Ok(true),
             Ok(HostMessage::ShutdownIncomplete(remaining)) => {
                 let programs = remaining
@@ -651,12 +696,29 @@ mod tests {
             program: "sleep".into(),
             cwd: Some("/latest".into()),
         };
+        let codex = SessionInfo {
+            id: protocol::SessionId("old-codex".into()),
+            agent_program: Some(protocol::AgentProgram::Codex),
+            process: Some("codex".into()),
+            resume: Some(protocol::Resume {
+                line: "codex resume A --model M 'a prompt' --image shot.png".into(),
+                submit: false,
+                cwd: "/latest".into(),
+                program_name: Some("codex".into()),
+            }),
+            ..info.clone()
+        };
+        let mut expected_codex = codex.clone();
+        let expected_resume = expected_codex.resume.as_mut().unwrap();
+        expected_resume.line = "codex resume --model M".into();
+        expected_resume.submit = true;
         for (last, ended) in [
             (HostMessage::ShutdownComplete, true),
             (HostMessage::ShutdownIncomplete(vec![survivor]), false),
         ] {
             let (mut client, mut peer) = UnixStream::pair().unwrap();
             let sent = info.clone();
+            let sent_codex = codex.clone();
             let old_host = thread::spawn(move || {
                 assert!(matches!(
                     protocol::read_message(&mut peer).unwrap(),
@@ -666,6 +728,11 @@ mod tests {
                 ));
                 protocol::write_message(&mut peer, &HostMessage::FinalSessionInfo(Box::new(sent)))
                     .unwrap();
+                protocol::write_message(
+                    &mut peer,
+                    &HostMessage::FinalSessionInfo(Box::new(sent_codex)),
+                )
+                .unwrap();
                 protocol::write_message(&mut peer, &last).unwrap();
             });
             let mut final_sessions = Vec::new();
@@ -677,7 +744,7 @@ mod tests {
             );
             old_host.join().unwrap();
             assert_eq!(result.ok(), ended.then_some(true));
-            assert_eq!(final_sessions, vec![info.clone()]);
+            assert_eq!(final_sessions, vec![info.clone(), expected_codex.clone()]);
         }
     }
 
@@ -704,11 +771,13 @@ mod tests {
 #[cfg(test)]
 pub(super) mod memory {
     use super::*;
-    use std::sync::Mutex;
+    use std::{collections::HashMap, sync::Mutex};
 
     pub(crate) struct MemoryHost {
         events: async_channel::Sender<HostEvent>,
         requests: mpsc::Receiver<Outgoing>,
+        collected_requests: RefCell<Vec<ClientMessage>>,
+        frame_requests: RefCell<HashMap<SessionId, u64>>,
     }
 
     impl MemoryHost {
@@ -723,17 +792,39 @@ pub(super) mod memory {
                         .into()
                 })
             });
-            (connect, Self { events, requests })
+            (
+                connect,
+                Self {
+                    events,
+                    requests,
+                    collected_requests: RefCell::default(),
+                    frame_requests: RefCell::default(),
+                },
+            )
         }
 
         pub(crate) fn send(&self, message: HostMessage) {
             self.events.try_send(HostEvent::Message(message)).unwrap();
         }
 
-        pub(crate) fn drain(&self) -> Vec<ClientMessage> {
-            self.requests
-                .try_iter()
-                .map(|outgoing| match outgoing {
+        pub(crate) fn send_frame(&self, frame: protocol::Frame) {
+            self.collect_requests();
+            if frame.full
+                && let Some(request) = self.frame_requests.borrow_mut().remove(&frame.session)
+            {
+                self.send(HostMessage::FramesAttached {
+                    session: frame.session.clone(),
+                    request,
+                });
+            }
+            self.send(HostMessage::Frame(frame));
+        }
+
+        fn collect_requests(&self) {
+            let mut collected = self.collected_requests.borrow_mut();
+            let mut frame_requests = self.frame_requests.borrow_mut();
+            for outgoing in self.requests.try_iter() {
+                let message = match outgoing {
                     Outgoing::Message(message) => message,
                     Outgoing::Shutdown(written) => {
                         let _ = written.try_send(Ok(()));
@@ -741,8 +832,26 @@ pub(super) mod memory {
                             only_if_empty: false,
                         }
                     }
-                })
-                .collect()
+                };
+                match &message {
+                    ClientMessage::Attach {
+                        session, request, ..
+                    } => {
+                        frame_requests.insert(session.clone(), *request);
+                    }
+                    ClientMessage::Detach { session }
+                    | ClientMessage::PauseFrames { session, .. } => {
+                        frame_requests.remove(session);
+                    }
+                    _ => {}
+                }
+                collected.push(message);
+            }
+        }
+
+        pub(crate) fn drain(&self) -> Vec<ClientMessage> {
+            self.collect_requests();
+            self.collected_requests.take()
         }
     }
 }

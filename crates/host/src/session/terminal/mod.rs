@@ -107,6 +107,7 @@ pub(super) struct Emulator {
     history_excluded_shell_exec: bool,
     size: GridSize,
     title: Option<String>,
+    title_written_at: Option<SystemTime>,
 }
 
 #[derive(Default)]
@@ -135,6 +136,11 @@ struct SynchronizedUpdate {
 }
 
 impl Emulator {
+    #[cfg(target_os = "macos")]
+    pub(super) fn title_with_time(&self) -> Option<(String, SystemTime)> {
+        self.title.clone().zip(self.title_written_at)
+    }
+
     pub(super) fn new(size: GridSize, scrollback_lines: u32, appearance: Appearance) -> Emulator {
         let (sender, events) = mpsc::channel();
         let config = Config {
@@ -170,6 +176,7 @@ impl Emulator {
             history_excluded_shell_exec: false,
             size,
             title: None,
+            title_written_at: None,
         }
     }
 
@@ -327,12 +334,14 @@ impl Emulator {
                     out.pty.extend_from_slice(format(size).as_bytes());
                 }
                 Event::Title(title) => {
+                    self.title_written_at = Some(SystemTime::now());
                     if self.title.as_ref() != Some(&title) {
                         self.title = Some(title);
                         out.info_changed = true;
                     }
                 }
                 Event::ResetTitle => {
+                    self.title_written_at = None;
                     out.info_changed |= self.title.take().is_some();
                 }
                 Event::ClipboardStore(_, text) => out.clipboard.push(text),
@@ -493,11 +502,17 @@ impl Session {
                 changed
             }
         };
-        if out.frame_changed || out.bell || !out.clipboard.is_empty() {
-            for outbox in lock(&self.subscribers).iter() {
-                if out.frame_changed {
+        let has_events = out.bell || !out.clipboard.is_empty();
+        if out.frame_changed && !has_events {
+            self.mark_dirty();
+        } else if has_events {
+            let subscribers = lock(&self.subscribers);
+            if out.frame_changed {
+                for outbox in subscribers.frames() {
                     outbox.mark_dirty(&self.id);
                 }
+            }
+            for outbox in subscribers.events() {
                 if out.bell {
                     outbox.send(HostMessage::Bell {
                         session: self.id.clone(),

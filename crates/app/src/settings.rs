@@ -398,16 +398,16 @@ impl SettingsView {
         )
     }
 
-    fn refresh_rate_choices(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn max_refresh_rate_choices(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        let current = cx.global::<SettingsGlobal>().0.refresh_rate;
+        let current = cx.global::<SettingsGlobal>().0.max_refresh_rate;
         div()
             .flex()
             .flex_wrap()
             .gap_2()
             .children(RefreshRate::ALL.map(|rate| {
                 let hz = u32::from(rate);
-                let id = format!("refresh-rate-{hz}");
+                let id = format!("max-refresh-rate-{hz}");
                 let label = format!("{hz} Hz");
                 let selected = rate == current;
                 crate::widgets::button_box(id.clone(), label)
@@ -428,7 +428,7 @@ impl SettingsView {
                             .cursor_pointer()
                             .hover(|style| style.bg(hsla(theme.raised)))
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.save_change(|settings| settings.refresh_rate = rate, cx);
+                                view.save_change(|settings| settings.max_refresh_rate = rate, cx);
                             }))
                     })
             }))
@@ -594,7 +594,7 @@ impl Render for SettingsView {
             .text_size(px(13.))
             .child(section("Appearance").child(self.appearance_choices(cx)))
             .child(section("Accent Color").child(self.accent_choices(cx)))
-            .child(section("Refresh rate").child(self.refresh_rate_choices(cx)))
+            .child(section("Maximum refresh rate").child(self.max_refresh_rate_choices(cx)))
             .child(
                 section("Start folder")
                     .child(

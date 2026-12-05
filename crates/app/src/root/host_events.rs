@@ -298,6 +298,22 @@ impl Root {
                 self.play_bell_if_viewed(&session, window, cx);
                 return;
             }
+            HostMessage::FramesAttached { session, request } => {
+                if let Some(&id) = self.shown_sessions.get(&session) {
+                    self.panes[&id].terminal.update(cx, |terminal, _| {
+                        terminal.frames_attached(&session, request);
+                    });
+                }
+                return;
+            }
+            HostMessage::FramesPaused { session, request } => {
+                if let Some(&id) = self.shown_sessions.get(&session) {
+                    self.panes[&id].terminal.update(cx, |terminal, _| {
+                        terminal.frames_paused(&session, request);
+                    });
+                }
+                return;
+            }
             HostMessage::Created { session, result } => {
                 if let Some(id) = self.workspace.complete_tab_creation(&session, result) {
                     self.show_active_tab(id, window, cx);
@@ -309,14 +325,18 @@ impl Root {
                     return;
                 };
                 let view = &self.panes[&id];
-                if !view.terminal.read(cx).attached_to(&frame.session) {
+                if !view.terminal.read(cx).accepts_frame(&frame) {
                     return;
                 }
                 let menu = self.pane_menu_controls(id, cx);
-                match view
-                    .terminal
-                    .update(cx, |terminal, cx| terminal.apply_frame(frame, cx))
-                {
+                match view.terminal.update(cx, |terminal, cx| {
+                    terminal.apply_frame(
+                        frame,
+                        |session| self.session_path_syntax(session),
+                        window,
+                        cx,
+                    )
+                }) {
                     Err(error) => {
                         self.notice = Some(error);
                         cx.notify();

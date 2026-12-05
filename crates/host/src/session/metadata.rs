@@ -9,6 +9,7 @@ use fief_external::linux_process as process;
 #[cfg(target_os = "macos")]
 use fief_external::macos_process as process;
 use fief_external::{
+    codex,
     conversation::{ConversationFile, FileVersion},
     foreground::{self, Foreground, RestoreLine, ShellGroupCommand},
     git::GitHeads,
@@ -167,10 +168,13 @@ impl ForegroundTarget {
 fn foreground_details(
     foreground: Option<Foreground>,
     command: Option<&RunningCommand>,
-) -> (Option<String>, Option<Resume>) {
+    cwd: Option<&Path>,
+) -> (Option<String>, Option<Resume>, bool) {
     if matches!(command, Some(RunningCommand::HistoryExcluded)) {
-        return (None, None);
+        return (None, None, false);
     }
+    let is_codex =
+        foreground.as_ref().and_then(Foreground::agent_program) == Some(AgentProgram::Codex);
     let (process_name, probed_resume, started_by_shell) =
         foreground.map_or((None, None, false), |foreground| {
             (
@@ -187,16 +191,55 @@ fn foreground_details(
         .filter(|_| started_by_shell)
         .and_then(|resume| resume.program_name.as_ref());
     let name = process_name.map(|name| recorded_name.cloned().unwrap_or(name));
+    if let Some(RestoreLine::Continuation(mut resume)) = probed_resume {
+        resume.program_name = recorded_name.cloned();
+        return (name, Some(resume), is_codex);
+    }
+    let picker = recorded
+        .filter(|_| is_codex || probed_resume.is_none())
+        .and_then(recorded_codex_picker)
+        .or_else(|| {
+            let picker = |cwd: &Path, line| Resume {
+                line,
+                cwd: cwd.to_owned(),
+                submit: true,
+                program_name: recorded_name.cloned(),
+            };
+            match &probed_resume {
+                Some(RestoreLine::Arguments(resume)) if is_codex => {
+                    codex::picker_from_command(&resume.line).map(|line| picker(&resume.cwd, line))
+                }
+                _ => None,
+            }
+            .or_else(|| {
+                cwd.filter(|_| is_codex)
+                    .map(|cwd| picker(cwd, codex::PICKER_COMMAND.into()))
+            })
+        });
+    if is_codex || picker.is_some() {
+        return (name, picker, true);
+    }
     let resume = match (probed_resume, recorded, command) {
-        (Some(RestoreLine::Continuation(mut resume)), _, _) => {
-            resume.program_name = recorded_name.cloned();
-            Some(resume)
-        }
         (_, Some(resume), _) => Some(resume.clone()),
         (Some(RestoreLine::Arguments(resume)), _, None) => Some(resume),
         _ => None,
     };
-    (name, resume)
+    (name, resume, false)
+}
+
+fn recorded_codex_picker(resume: &Resume) -> Option<Resume> {
+    let line = codex::picker_from_command(&resume.line).or_else(|| {
+        resume
+            .program_name
+            .as_deref()
+            .filter(|name| codex::is_program(name))
+            .map(|_| codex::PICKER_COMMAND.to_owned())
+    })?;
+    Some(Resume {
+        line,
+        submit: true,
+        ..resume.clone()
+    })
 }
 
 pub(super) struct ConversationRead {
@@ -209,6 +252,10 @@ pub(super) struct ConversationRead {
 pub(super) struct ForegroundProbe {
     #[cfg(target_os = "macos")]
     cache: foreground::ForegroundCache,
+    #[cfg(target_os = "macos")]
+    codex_headers: codex::RolloutHeaderCache,
+    #[cfg(target_os = "macos")]
+    codex_title_rollouts: codex::TitleRollouts,
 }
 
 fn update_foreground(
@@ -326,7 +373,11 @@ impl Session {
             };
             (read.file.clone(), read.observed)
         };
-        let observed = if output_requested { None } else { sampled };
+        let observed = match (file.as_ref(), sampled) {
+            (ConversationFile::Codex { .. }, None) => return false,
+            (ConversationFile::Claude(_), _) if output_requested => None,
+            (_, sampled) => sampled,
+        };
         let Some((version, status)) = lock(&self.transcript)
             .read(&file, observed)
             .map(|(version, details)| (version, details.status.clone()))
@@ -385,7 +436,7 @@ impl Session {
         {
             Some((PRIVATE_PROGRAM_LABEL.into(), target.shell_pid))
         } else {
-            foreground_details(Some(foreground), emulator.reported_command())
+            foreground_details(Some(foreground), emulator.reported_command(), None)
                 .0
                 .map(|name| (name, target.shell_pid))
         }
@@ -471,6 +522,19 @@ impl Session {
         None
     }
 
+    pub(super) fn recorded_codex_picker(&self, target: ForegroundTarget) -> Option<Resume> {
+        if target.source != ForegroundSource::Session {
+            return None;
+        }
+        let emulator = lock(&self.emulator);
+        let RunningCommand::Recorded(resume) =
+            emulator.reported_foreground_command(target.running_group(), self.pid)?
+        else {
+            return None;
+        };
+        recorded_codex_picker(resume)
+    }
+
     pub(super) fn probe(
         self: &Arc<Self>,
         events: &SessionEventHandler<'_>,
@@ -478,7 +542,7 @@ impl Session {
         target: ForegroundTarget,
         mode: Option<InputMode>,
         mut command_reports_unchanged: impl FnMut() -> bool,
-        #[cfg(target_os = "macos")] poll: Option<(&mut ForegroundProbe, std::time::Instant)>,
+        #[cfg(target_os = "macos")] poll: Option<&mut ForegroundProbe>,
     ) -> Option<bool> {
         if lock(&self.info).exit.is_some() {
             return Some(false);
@@ -508,21 +572,9 @@ impl Session {
         };
         let cwd = target.cwd();
         #[cfg(target_os = "macos")]
-        if !original_shell {
-            let inner = match target.source {
-                ForegroundSource::InnerTerminal { terminal, .. } => Some(terminal.pid),
-                _ => None,
-            };
-            self.codex_claims
-                .set_inner_terminal(self.pid, &self.id, inner);
-        }
+        let mut fresh = ForegroundProbe::default();
         #[cfg(target_os = "macos")]
-        let mut fresh = foreground::ForegroundCache::default();
-        #[cfg(target_os = "macos")]
-        let (cache, poll_at) = match poll {
-            Some((probe, at)) => (&mut probe.cache, Some(at)),
-            None => (&mut fresh, None),
-        };
+        let probe = poll.unwrap_or(&mut fresh);
         let mut foreground = group.filter(|_| !history_excluded).and_then(|group| {
             let restore = cwd.as_deref().and_then(|cwd| match target.source {
                 ForegroundSource::StartupProgram => None,
@@ -547,11 +599,19 @@ impl Session {
                     .flatten(),
                 restore,
                 #[cfg(target_os = "macos")]
-                cache,
+                &mut probe.cache,
                 #[cfg(target_os = "macos")]
                 Some(foreground::AgentLookup {
                     confirm: &mut foreground_unchanged,
-                    select_codex: &mut |probe| self.codex_claims.select(probe, &self.id, poll_at),
+                    select_codex: &mut |rollout| {
+                        let title = lock(&self.emulator).title_with_time();
+                        crate::codex_claims::select(
+                            rollout,
+                            title.as_ref().map(|(title, time)| (title.as_str(), *time)),
+                            &mut probe.codex_title_rollouts,
+                            &mut probe.codex_headers,
+                        )
+                    },
                     codex_cwd: &mut |rollout| {
                         lock(&self.transcript)
                             .read(&rollout.conversation_file(), rollout.version)?
@@ -602,7 +662,14 @@ impl Session {
             let file = foreground
                 .as_mut()
                 .and_then(|probe| probe.conversation.take());
-            let (process, live_resume) = foreground_details(foreground, reported_command);
+            let (process, live_resume, observed_codex) =
+                foreground_details(foreground, reported_command, cwd.as_deref());
+            let cwd = cwd.or_else(|| {
+                live_resume
+                    .as_ref()
+                    .filter(|_| observed_codex)
+                    .map(|resume| resume.cwd.clone())
+            });
             let shell_integration_active =
                 command_running || emulator.active_shell_reference_at().is_some();
             let resume = if history_excluded || target.source == ForegroundSource::StartupProgram {
@@ -612,6 +679,7 @@ impl Session {
                     live_resume,
                     process.is_some() || command_running,
                     shell_integration_active,
+                    observed_codex,
                 )
             };
             let mut info = lock(&self.info);
@@ -649,7 +717,7 @@ impl Session {
             events(SessionEvent::Changed(self));
         }
         if changed {
-            events(SessionEvent::RequestMetadataRefresh);
+            events(SessionEvent::RequestMetadataRefresh(self));
         } else if status_pending {
             events(SessionEvent::RequestAgentStatusRefresh(self));
         }
@@ -890,8 +958,9 @@ mod tests {
                 conversation: None,
                 conversation_version: None,
             };
+            let (name, resume, _) = foreground_details(Some(foreground), command, None);
             assert_eq!(
-                foreground_details(Some(foreground), command),
+                (name, resume),
                 (
                     shown_name.map(str::to_owned),
                     (!matches!(command, Some(RunningCommand::HistoryExcluded))).then(|| Resume {
@@ -901,6 +970,92 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn recorded_codex_uses_the_picker_when_the_foreground_query_fails() {
+        for (line, picker) in [
+            ("codex resume A", "codex resume"),
+            (
+                "CODEX_HOME='/work/profile dir' '/work/my tools/codex' --model M1 resume A --model=M2 --image shot.png",
+                "CODEX_HOME='/work/profile dir' '/work/my tools/codex' --model M1 resume --model=M2",
+            ),
+        ] {
+            let recorded = Resume {
+                line: line.into(),
+                submit: false,
+                cwd: "/work".into(),
+                program_name: Some("codex".into()),
+            };
+            let command = RunningCommand::Recorded(recorded.clone());
+            for foreground in [
+                None,
+                Some(Foreground {
+                    name: "codex".into(),
+                    resume: None,
+                    started_by_shell: true,
+                    conversation: None,
+                    conversation_version: None,
+                }),
+            ] {
+                let (_, resume, observed_codex) =
+                    foreground_details(foreground, Some(&command), None);
+                assert!(observed_codex);
+                assert_eq!(
+                    resume,
+                    Some(Resume {
+                        line: picker.into(),
+                        submit: true,
+                        ..recorded.clone()
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_codex_history_uses_the_picker_when_the_foreground_query_fails() {
+        for (line, picker) in [
+            (
+                "command codex --model M resume A 'a prompt' --image shot.png",
+                "codex --model M resume",
+            ),
+            ("env codex resume A --profile P", "codex resume --profile P"),
+            (
+                "env OTHER=ignored CODEX_HOME='/work/profile dir' codex --model M resume A --image shot.png",
+                "CODEX_HOME='/work/profile dir' codex --model M resume",
+            ),
+        ] {
+            let recorded = Resume {
+                line: line.into(),
+                submit: false,
+                cwd: "/work".into(),
+                program_name: None,
+            };
+            let command = RunningCommand::Recorded(recorded.clone());
+            let (_, resume, observed_codex) = foreground_details(None, Some(&command), None);
+            assert_eq!(
+                resume,
+                Some(Resume {
+                    line: picker.into(),
+                    submit: true,
+                    ..recorded
+                })
+            );
+            assert!(observed_codex);
+        }
+
+        let recorded = Resume {
+            line: "env -i codex resume A".into(),
+            submit: false,
+            cwd: "/work".into(),
+            program_name: None,
+        };
+        let command = RunningCommand::Recorded(recorded.clone());
+        assert_eq!(
+            foreground_details(None, Some(&command), None),
+            (None, Some(recorded), false)
+        );
     }
 
     #[test]
@@ -937,10 +1092,8 @@ mod tests {
                 conversation: None,
                 conversation_version: None,
             };
-            assert_eq!(
-                foreground_details(Some(foreground), command.as_ref()),
-                (shown_name.map(str::to_owned), expected)
-            );
+            let (name, resume, _) = foreground_details(Some(foreground), command.as_ref(), None);
+            assert_eq!((name, resume), (shown_name.map(str::to_owned), expected));
         }
     }
 }

@@ -52,6 +52,7 @@ pub(super) enum RootRegion {
 pub(super) struct Root {
     shared: Rc<HostChannel>,
     workspace: Workspace,
+    window_visible: bool,
     panes: HashMap<PaneId, PaneView>,
     shown_sessions: HashMap<SessionId, PaneId>,
     sidebar: Entity<crate::sidebar::Sidebar>,

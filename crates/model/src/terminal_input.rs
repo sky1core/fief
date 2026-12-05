@@ -2,10 +2,12 @@ use fief_core::protocol::{
     CellSide, ScrollRequest, SelectAction, SelectionKind, SessionInfo, TerminalMode, ViewPoint,
 };
 use fief_external::terminal_input::{
-    self, CellPosition, Key, Modifiers, MouseButton, MouseReport, Phase, ReportedButton,
-    ShellPathSyntax,
+    self, CellPosition, Key, MetaPressEncoding, Modifiers, MouseButton, MouseReport, Phase,
+    ReportedButton, ShellPathSyntax,
 };
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, ops::Range, path::PathBuf};
+
+use crate::text_editing::replace_utf16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkTarget {
@@ -42,35 +44,6 @@ fn link_menu_enabled(mode: TerminalMode, agent_running: bool) -> bool {
 
 pub fn link_menu_reports_mouse(mode: TerminalMode, agent_running: bool) -> bool {
     agent_running && mouse_captured(mode)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CopyDecision {
-    Selection,
-    Program,
-    RequestHostSelection,
-    Unattached,
-}
-
-impl CopyDecision {
-    pub fn menu_enabled(self) -> bool {
-        matches!(self, Self::Selection | Self::Program)
-    }
-}
-
-pub fn copy_decision(attached: bool, has_selection: bool, mode: TerminalMode) -> CopyDecision {
-    if !attached {
-        CopyDecision::Unattached
-    } else if has_selection {
-        CopyDecision::Selection
-    } else if mouse_captured(mode)
-        && mode
-            .intersects(TerminalMode::DISAMBIGUATE_ESC_CODES | TerminalMode::REPORT_ALL_KEYS_AS_ESC)
-    {
-        CopyDecision::Program
-    } else {
-        CopyDecision::RequestHostSelection
-    }
 }
 
 fn mouse_captured(mode: TerminalMode) -> bool {
@@ -296,11 +269,14 @@ impl MouseState {
         mode: TerminalMode,
         cell: Option<CellPosition>,
     ) -> Option<WheelDecision> {
+        if !attached {
+            return None;
+        }
         let lines = delta_lines + self.scroll_remainder;
         let whole = lines.trunc();
         self.scroll_remainder = lines - whole;
         let count = whole as i32;
-        if count == 0 || !attached {
+        if count == 0 {
             return None;
         }
         Some(if mouse_reporting(mode, modifiers) {
@@ -418,7 +394,6 @@ fn command_click_rejects_coordinates_outside_the_text_grid() {
 #[derive(Default)]
 pub struct KeyboardState {
     sent_presses: HashSet<String>,
-    awaiting_text: Option<String>,
 }
 
 pub enum KeyPress {
@@ -430,6 +405,201 @@ pub enum KeyPress {
     None,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MarkedText {
+    text: String,
+    selection: Range<usize>,
+}
+
+impl MarkedText {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn selection(&self) -> Range<usize> {
+        self.selection.clone()
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.selection = 0..0;
+    }
+
+    pub fn take(&mut self) -> String {
+        self.selection = 0..0;
+        std::mem::take(&mut self.text)
+    }
+
+    pub fn commit(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: impl AsRef<str> + Into<String>,
+    ) -> String {
+        let committed = match range {
+            Some(range) => replace_utf16(&self.text, Some(range), text.as_ref()),
+            None => text.into(),
+        };
+        self.clear();
+        committed
+    }
+
+    pub fn mark(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+    ) -> bool {
+        let marked = replace_utf16(&self.text, range, text);
+        let length = marked.encode_utf16().count();
+        let selection = selection.unwrap_or(length..length);
+        self.selection = selection.start.min(length)..selection.end.min(length);
+        if self.text == marked {
+            return false;
+        }
+        self.text = marked;
+        true
+    }
+}
+
+pub enum KeyText {
+    None,
+    Prefix(String),
+    Character(String),
+    Replacement(Box<TextReplacement>),
+}
+
+pub struct TextReplacement {
+    pub text: String,
+    pub range: Range<usize>,
+}
+
+pub enum ReplayedKeyPress {
+    Key {
+        press: KeyPress,
+        prefix: Option<String>,
+    },
+    Text {
+        text: String,
+        record_key: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompositionUpdate {
+    pub changed: bool,
+    pub discard: bool,
+}
+
+pub struct CompositionReplay {
+    mode: TerminalMode,
+    live: Option<MarkedText>,
+    discard: bool,
+}
+
+impl CompositionReplay {
+    pub fn new(mode: TerminalMode) -> Self {
+        Self {
+            mode,
+            live: None,
+            discard: false,
+        }
+    }
+
+    pub fn begin(&mut self, marked: &mut MarkedText, queued: MarkedText) {
+        self.live = Some(std::mem::replace(marked, queued));
+    }
+
+    pub fn key_press(
+        &mut self,
+        keyboard: &mut KeyboardState,
+        marked: &mut MarkedText,
+        key: &Key<'_>,
+        phase: Phase,
+        option_as_meta: bool,
+        text: KeyText,
+    ) -> ReplayedKeyPress {
+        let has_marked_text = self.has_marked_text(marked);
+        let press = if !has_marked_text || uses_meta(key.modifiers, option_as_meta) {
+            keyboard.press(key, phase, self.mode, option_as_meta, has_marked_text)
+        } else {
+            KeyPress::None
+        };
+        match (press, text) {
+            (
+                press @ KeyPress::Send {
+                    commit_marked_text: true,
+                    ..
+                },
+                _,
+            ) => {
+                self.discard = true;
+                ReplayedKeyPress::Key {
+                    press,
+                    prefix: Some(marked.take()),
+                }
+            }
+            (press @ KeyPress::Send { .. }, KeyText::Prefix(prefix)) => ReplayedKeyPress::Key {
+                press,
+                prefix: Some(prefix),
+            },
+            (KeyPress::None, KeyText::Character(text)) => {
+                let (text, record_key) = self.text(marked, None, text);
+                ReplayedKeyPress::Text { text, record_key }
+            }
+            (KeyPress::None, KeyText::Replacement(replacement)) => {
+                let (text, record_key) =
+                    self.text(marked, Some(replacement.range), replacement.text);
+                ReplayedKeyPress::Text { text, record_key }
+            }
+            (press, _) => ReplayedKeyPress::Key {
+                press,
+                prefix: None,
+            },
+        }
+    }
+
+    pub fn text(
+        &mut self,
+        marked: &mut MarkedText,
+        range: Option<Range<usize>>,
+        text: String,
+    ) -> (String, bool) {
+        self.discard = false;
+        if self.has_marked_text(marked) {
+            (marked.commit(range, text), false)
+        } else {
+            (text, true)
+        }
+    }
+
+    pub fn mark(
+        &mut self,
+        marked: &mut MarkedText,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+    ) {
+        self.discard = false;
+        marked.mark(range, text, selection);
+    }
+
+    pub fn unmark(&mut self, marked: &mut MarkedText) {
+        self.discard = false;
+        marked.clear();
+    }
+
+    pub fn finish(self, marked: &MarkedText) -> CompositionUpdate {
+        CompositionUpdate {
+            changed: self.live.as_ref().is_some_and(|live| live != marked),
+            discard: self.discard && self.live.is_some_and(|live| !live.text.is_empty()),
+        }
+    }
+
+    fn has_marked_text(&self, marked: &MarkedText) -> bool {
+        self.live.is_some() && !marked.text.is_empty()
+    }
+}
+
 impl KeyboardState {
     pub fn press(
         &mut self,
@@ -437,14 +607,8 @@ impl KeyboardState {
         phase: Phase,
         mode: TerminalMode,
         option_as_meta: bool,
-        attached: bool,
         has_marked_text: bool,
     ) -> KeyPress {
-        self.awaiting_text = None;
-        let meta = uses_meta(key.modifiers, option_as_meta);
-        if (has_marked_text && !meta) || !attached {
-            return KeyPress::None;
-        }
         if let Some(scroll) = scroll_shortcut(key, mode) {
             return KeyPress::Scroll(scroll);
         }
@@ -452,11 +616,8 @@ impl KeyboardState {
             self.sent_presses.insert(key.key.to_owned());
             return KeyPress::Send {
                 bytes,
-                commit_marked_text: meta && has_marked_text,
+                commit_marked_text: has_marked_text && uses_meta(key.modifiers, option_as_meta),
             };
-        }
-        if !meta && key.key_char.is_some() && !key.modifiers.platform {
-            self.awaiting_text = Some(key.key.to_owned());
         }
         KeyPress::None
     }
@@ -473,20 +634,60 @@ impl KeyboardState {
         terminal_input::encode(key, Phase::Release, mode, option_as_meta)
     }
 
-    pub fn committed_text(&mut self, was_marked: bool) {
-        let key = self.awaiting_text.take();
-        if !was_marked {
-            self.sent_presses.extend(key);
-        }
-    }
-
-    pub fn marked_text(&mut self) {
-        self.awaiting_text = None;
+    pub fn record_text_press(&mut self, key: String) {
+        self.sent_presses.insert(key);
     }
 }
 
 pub fn uses_meta(modifiers: Modifiers, option_as_meta: bool) -> bool {
     option_as_meta && modifiers.alt && !modifiers.platform
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyInput {
+    Terminal,
+    Meta,
+}
+
+pub fn terminal_key_input(
+    key: &Key<'_>,
+    option_as_meta: bool,
+    has_marked_text: bool,
+) -> Option<KeyInput> {
+    let meta = uses_meta(key.modifiers, option_as_meta);
+    if key.modifiers.platform || (has_marked_text && !meta) {
+        return None;
+    }
+    Some(if meta {
+        KeyInput::Meta
+    } else {
+        KeyInput::Terminal
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingCompositionCommit {
+    Keep,
+    Commit,
+    WaitForMode,
+}
+
+pub fn pending_composition_commit(
+    key: &Key<'_>,
+    has_marked_text: bool,
+) -> PendingCompositionCommit {
+    if !has_marked_text {
+        return PendingCompositionCommit::Keep;
+    }
+    match terminal_input::meta_press_encoding(key) {
+        MetaPressEncoding::Always => PendingCompositionCommit::Commit,
+        MetaPressEncoding::WithMode(_) => PendingCompositionCommit::WaitForMode,
+        MetaPressEncoding::Never => PendingCompositionCommit::Keep,
+    }
+}
+
+pub fn key_matches_committed_text(key: &Key<'_>, committed_key: &str, text: &str) -> bool {
+    key.key == committed_key && key.key_char == Some(text)
 }
 
 fn scroll_shortcut(key: &Key<'_>, mode: TerminalMode) -> Option<ScrollRequest> {
@@ -515,7 +716,8 @@ pub enum ClipboardEntry<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ClipboardPaste {
+pub enum ClipboardPaste<'a> {
+    Paths(&'a [PathBuf]),
     Text(String),
     Image,
 }
@@ -529,13 +731,10 @@ pub fn shell_path_syntax(session: Option<&SessionInfo>) -> ShellPathSyntax {
     }
 }
 
-pub fn clipboard_paste(
-    entries: &[ClipboardEntry<'_>],
-    syntax: ShellPathSyntax,
-) -> Option<ClipboardPaste> {
+pub fn clipboard_paste<'a>(entries: &[ClipboardEntry<'a>]) -> Option<ClipboardPaste<'a>> {
     match entries.first() {
         Some(ClipboardEntry::Paths(paths)) => {
-            terminal_input::paths_for_paste(paths, syntax).map(ClipboardPaste::Text)
+            (!paths.is_empty()).then_some(ClipboardPaste::Paths(paths))
         }
         Some(ClipboardEntry::Image { has_data: true }) => Some(ClipboardPaste::Image),
         _ => {
@@ -569,6 +768,160 @@ mod tests {
                 function: modifiers.contains(&"fn"),
             },
         }
+    }
+
+    #[test]
+    fn only_meta_keys_are_routed_to_the_terminal_during_composition() {
+        assert!(terminal_key_input(&test_key("f", "f"), true, true).is_none());
+        assert!(terminal_key_input(&test_key("alt-f", "f"), false, true).is_none());
+        assert!(terminal_key_input(&test_key("cmd-alt-f", "f"), true, true).is_none());
+        assert_eq!(
+            terminal_key_input(&test_key("alt-f", "f"), true, true),
+            Some(KeyInput::Meta)
+        );
+    }
+
+    #[test]
+    fn meta_key_composition_commit_is_decided_for_known_and_pending_modes() {
+        let mut keyboard = KeyboardState::default();
+        let key = test_key("alt-f21", "f21");
+        assert_eq!(
+            pending_composition_commit(&key, true),
+            PendingCompositionCommit::WaitForMode
+        );
+        assert!(matches!(
+            keyboard.press(&key, Phase::Press, TerminalMode::empty(), true, true),
+            KeyPress::None
+        ));
+        assert!(matches!(
+            keyboard.press(
+                &key,
+                Phase::Press,
+                TerminalMode::DISAMBIGUATE_ESC_CODES,
+                true,
+                true
+            ),
+            KeyPress::Send {
+                commit_marked_text: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            pending_composition_commit(&test_key("alt-f", "f"), true),
+            PendingCompositionCommit::Commit
+        );
+        assert_eq!(
+            pending_composition_commit(&test_key("alt-unknown", "unknown"), true),
+            PendingCompositionCommit::Keep
+        );
+        assert_eq!(
+            pending_composition_commit(&key, false),
+            PendingCompositionCommit::Keep
+        );
+    }
+
+    #[test]
+    fn replay_commits_marked_text_only_if_the_meta_key_is_encoded() {
+        for (mode, encodes) in [
+            (TerminalMode::empty(), false),
+            (TerminalMode::DISAMBIGUATE_ESC_CODES, true),
+        ] {
+            let mut marked = MarkedText::default();
+            marked.mark(None, "한", Some(0..1));
+            let queued = marked.clone();
+            let mut replay = CompositionReplay::new(mode);
+            replay.begin(&mut marked, queued);
+
+            let result = replay.key_press(
+                &mut KeyboardState::default(),
+                &mut marked,
+                &test_key("ctrl-alt-9", "9"),
+                Phase::Press,
+                true,
+                KeyText::None,
+            );
+            if encodes {
+                let ReplayedKeyPress::Key {
+                    press:
+                        KeyPress::Send {
+                            bytes,
+                            commit_marked_text: true,
+                        },
+                    prefix: Some(prefix),
+                } = result
+                else {
+                    panic!("expected the marked text and the encoded Meta key");
+                };
+                assert_eq!(prefix, "한");
+                assert_eq!(bytes, b"\x1b[57;7u");
+                assert_eq!((marked.text(), marked.selection()), ("", 0..0));
+            } else {
+                assert!(matches!(
+                    result,
+                    ReplayedKeyPress::Key {
+                        press: KeyPress::None,
+                        prefix: None
+                    }
+                ));
+                assert_eq!((marked.text(), marked.selection()), ("한", 0..1));
+            }
+            assert_eq!(
+                replay.finish(&marked),
+                CompositionUpdate {
+                    changed: encodes,
+                    discard: encodes
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn replay_applies_edits_to_the_composition_left_by_the_meta_key() {
+        let kitty = TerminalMode::DISAMBIGUATE_ESC_CODES;
+        for (mode, next_mark, expected, record_key) in [
+            (TerminalMode::empty(), None, "한!", false),
+            (kitty, None, "!", true),
+            (TerminalMode::empty(), Some("글"), "한!글", false),
+            (kitty, Some("글"), "글!", false),
+        ] {
+            let mut queued = MarkedText::default();
+            queued.mark(None, "한", None);
+            let mut marked = MarkedText::default();
+            let mut replay = CompositionReplay::new(mode);
+            replay.begin(&mut marked, queued);
+            replay.key_press(
+                &mut KeyboardState::default(),
+                &mut marked,
+                &test_key("ctrl-alt-9", "9"),
+                Phase::Press,
+                true,
+                KeyText::None,
+            );
+
+            if let Some(text) = next_mark {
+                replay.mark(&mut marked, Some(1..1), text, None);
+            }
+            let (text, records_key) = replay.text(&mut marked, Some(1..1), "!".into());
+            assert_eq!((text.as_str(), records_key), (expected, record_key));
+            assert_eq!(marked.text(), "");
+            assert!(!replay.finish(&marked).discard);
+        }
+    }
+
+    #[test]
+    fn a_commit_matches_the_preceding_key_only_when_its_key_and_text_match() {
+        let key = Key {
+            key_char: Some("A"),
+            ..test_key("shift-a", "a")
+        };
+        assert!(key_matches_committed_text(&key, "a", "A"));
+        assert!(!key_matches_committed_text(&key, "a", "a"));
+        assert!(!key_matches_committed_text(&key, "b", "A"));
+        assert!(!key_matches_committed_text(
+            &test_key("shift-a", "a"),
+            "a",
+            "A"
+        ));
     }
 
     #[test]
@@ -978,75 +1331,15 @@ mod mouse_tests {
     }
 
     #[test]
-    fn copy_and_menu_use_the_same_selection_and_kitty_rules() {
-        use crate::menu::{Command, Item, TargetKind, menu_items};
-        let kitty = TerminalMode::DISAMBIGUATE_ESC_CODES;
-        let all_keys = TerminalMode::REPORT_ALL_KEYS_AS_ESC;
-        for (attached, selection, mode, expected, enabled) in [
-            (
-                false,
-                true,
-                capture() | kitty,
-                CopyDecision::Unattached,
-                false,
-            ),
-            (true, true, capture() | kitty, CopyDecision::Selection, true),
-            (
-                true,
-                true,
-                TerminalMode::empty(),
-                CopyDecision::Selection,
-                true,
-            ),
-            (true, false, capture() | kitty, CopyDecision::Program, true),
-            (
-                true,
-                false,
-                capture() | all_keys,
-                CopyDecision::Program,
-                true,
-            ),
-            (
-                true,
-                false,
-                capture() | TerminalMode::REPORT_EVENT_TYPES,
-                CopyDecision::RequestHostSelection,
-                false,
-            ),
-            (
-                true,
-                false,
-                kitty | all_keys,
-                CopyDecision::RequestHostSelection,
-                false,
-            ),
-            (
-                true,
-                false,
-                capture(),
-                CopyDecision::RequestHostSelection,
-                false,
-            ),
-            (
-                true,
-                false,
-                TerminalMode::empty(),
-                CopyDecision::RequestHostSelection,
-                false,
-            ),
-        ] {
-            let decision = copy_decision(attached, selection, mode);
-            assert_eq!(decision, expected);
-            let items = menu_items(
-                TargetKind::Pane { can_split: true },
-                attached,
-                decision,
-                false,
-                false,
-                1,
-            );
-            assert!(items.iter().any(|item| matches!(item, Item::Command { command: Command::Copy, enabled: actual, .. } if *actual == enabled)));
-        }
+    fn wheel_ignores_fractional_deltas_while_waiting_for_input() {
+        let mut mouse = MouseState::default();
+        let mode = TerminalMode::empty();
+        assert_eq!(mouse.wheel(0.75, false, NONE, mode, None), None);
+        assert_eq!(mouse.wheel(0.25, true, NONE, mode, None), None);
+        assert_eq!(
+            mouse.wheel(0.75, true, NONE, mode, None),
+            Some(WheelDecision::Scroll(ScrollRequest::Lines(1)))
+        );
     }
 
     #[test]
