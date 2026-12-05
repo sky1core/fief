@@ -7,6 +7,7 @@ use fief_model::workspace::{
     tabs::new_session_id,
 };
 use fief_model::{
+    keep_awake::KeepAwake,
     labels::{badge, program_title},
     notify::{badge_count, has_dock_badge, notification_fields_changed},
 };
@@ -15,13 +16,37 @@ use std::collections::BTreeMap;
 
 use super::Root;
 
-#[derive(Default)]
 pub(super) struct HostSessions {
     sessions: BTreeMap<SessionId, SessionInfo>,
     dock_count: usize,
+    keep_awake: KeepAwake,
 }
 
 impl HostSessions {
+    pub(super) fn new(keep_awake_enabled: bool) -> Self {
+        Self {
+            sessions: BTreeMap::new(),
+            dock_count: 0,
+            keep_awake: KeepAwake::new(keep_awake_enabled),
+        }
+    }
+
+    pub(super) fn set_keep_awake_enabled(&mut self, enabled: bool, cx: &App) {
+        apply_keep_awake(self.keep_awake.set_enabled(enabled), cx);
+    }
+
+    pub(super) fn clear_working_sessions(&mut self, cx: &App) {
+        apply_keep_awake(self.keep_awake.replace_sessions([]), cx);
+    }
+
+    fn update_reported_status(&mut self, info: &SessionInfo, cx: &App) {
+        apply_keep_awake(self.keep_awake.update_session(&info.id, info.working), cx);
+    }
+
+    fn remove_working_session(&mut self, session: &SessionId, cx: &App) {
+        apply_keep_awake(self.keep_awake.remove_session(session), cx);
+    }
+
     fn update_dock(&mut self, count: usize, cx: &App) {
         if self.dock_count != count {
             self.dock_count = count;
@@ -35,6 +60,7 @@ impl HostSessions {
             .map(|info| (info.id.clone(), info))
             .collect();
         self.update_dock(badge_count(&self.sessions), cx);
+        apply_keep_awake(self.keep_awake.replace_sessions(self.sessions.values()), cx);
     }
 
     fn insert(&mut self, info: SessionInfo, cx: &App) {
@@ -48,6 +74,7 @@ impl HostSessions {
     }
 
     fn remove(&mut self, session: &SessionId, cx: &App) {
+        self.remove_working_session(session, cx);
         if self
             .sessions
             .remove(session)
@@ -56,6 +83,12 @@ impl HostSessions {
         {
             self.update_dock(self.dock_count - 1, cx);
         }
+    }
+}
+
+fn apply_keep_awake(transition: Option<bool>, cx: &App) {
+    if let Some(active) = transition {
+        crate::platform::get(cx).set_keep_awake(active);
     }
 }
 
@@ -171,6 +204,7 @@ impl Root {
             HostEvent::Disconnected(reason) => {
                 let connection = self.shared.disconnect();
                 self.take_host_events();
+                self.host_sessions.clear_working_sessions(cx);
                 if self.handle_quit_disconnect(connection.pid, cx) {
                     return;
                 }
@@ -190,10 +224,17 @@ impl Root {
         if self.quit_state().shutdown_started() {
             match message {
                 HostMessage::SessionChanged(info) => {
+                    self.host_sessions.update_reported_status(&info, cx);
                     self.record_restore(&info, cx);
                 }
                 HostMessage::FinalSessionInfo(info) => self.record_final_restore(&info, cx),
-                HostMessage::ShutdownComplete => self.record_shutdown_outcome(Ok(())),
+                HostMessage::SessionRemoved(session) => {
+                    self.host_sessions.remove_working_session(&session, cx);
+                }
+                HostMessage::ShutdownComplete => {
+                    self.host_sessions.clear_working_sessions(cx);
+                    self.record_shutdown_outcome(Ok(()));
+                }
                 HostMessage::ShutdownIncomplete(remaining) => {
                     self.record_shutdown_outcome(Err(remaining));
                 }
@@ -239,6 +280,7 @@ impl Root {
                 self.mark_focused_seen(window);
             }
             HostMessage::SessionChanged(mut info) => {
+                self.host_sessions.update_reported_status(&info, cx);
                 let previous = self.host_sessions.sessions.get(&info.id);
                 if previous.and_then(|previous| previous.agent_program) != info.agent_program
                     && let Some(pane) = self.shown_sessions.get(&info.id)

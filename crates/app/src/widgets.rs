@@ -72,14 +72,6 @@ pub(super) fn status_color(state: Option<ProgramState>, theme: &Theme) -> u32 {
 
 struct TruncatedLabel(SharedString);
 
-impl IntoElement for TruncatedLabel {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for TruncatedLabel {
     type RequestLayoutState = (AnyElement, TextLayout);
     type PrepaintState = ();

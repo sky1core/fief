@@ -372,14 +372,6 @@ struct SpinnerView<V: Render> {
     phase: usize,
 }
 
-impl<V: Render> IntoElement for SpinnerView<V> {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl<V: Render> Element for SpinnerView<V> {
     type RequestLayoutState = Option<AnyElement>;
     type PrepaintState = (GlobalElementId, Option<AnyElement>);

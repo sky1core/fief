@@ -9,7 +9,7 @@ export LC_ALL=C
 
 cargo fmt --check
 cargo clippy --release --all-targets -- -D warnings
-cargo test --release
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --release
 
 fail() {
     echo "$1" >&2

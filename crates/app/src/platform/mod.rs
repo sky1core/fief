@@ -6,12 +6,14 @@ mod fonts;
 mod ime;
 mod instance;
 mod notifications;
+#[cfg(target_os = "macos")]
+mod power;
 
 pub(super) use notifications::NotificationResponse;
 
 use fief_core::{protocol::SessionId, theme::Appearance};
 use fief_model::screen::{PathCandidate, PathCandidates};
-use gpui::{App, Global};
+use gpui::{App, Global, Window};
 #[cfg(target_os = "macos")]
 use objc2::{
     msg_send,
@@ -37,6 +39,8 @@ pub(super) trait Platform {
     #[cfg(target_os = "macos")]
     fn apply_appearance(&self, appearance: Option<Appearance>);
     fn system_appearance(&self, cx: &App) -> Appearance;
+    fn start_window_move(&self, window: &Window);
+    fn titlebar_double_click(&self, window: &Window);
 
     #[cfg(target_os = "macos")]
     fn fixed_pitch_families(&self) -> Vec<String>;
@@ -56,6 +60,7 @@ pub(super) trait Platform {
     fn withdraw_notification(&self, session: &SessionId);
     fn withdraw_all_notifications(&self);
     fn set_badge_count(&self, count: usize);
+    fn set_keep_awake(&self, active: bool);
 }
 
 pub(super) struct AppPlatform(pub(super) Rc<dyn Platform>);
@@ -322,6 +327,8 @@ fn is_openable_document_type(content_type: &AnyObject) -> bool {
 pub(super) struct NativePlatform {
     _instance_lock: File,
     notifications: notifications::Notifications,
+    #[cfg(target_os = "macos")]
+    sleep_assertion: power::IdleSleepAssertion,
 }
 
 impl NativePlatform {
@@ -333,11 +340,21 @@ impl NativePlatform {
         Ok(Self {
             _instance_lock: instance_lock,
             notifications: notifications::Notifications::new(responses),
+            #[cfg(target_os = "macos")]
+            sleep_assertion: power::IdleSleepAssertion::default(),
         })
     }
 }
 
 impl Platform for NativePlatform {
+    fn start_window_move(&self, window: &Window) {
+        window.start_window_move();
+    }
+
+    fn titlebar_double_click(&self, window: &Window) {
+        window.titlebar_double_click();
+    }
+
     #[cfg(target_os = "macos")]
     fn apply_appearance(&self, value: Option<Appearance>) {
         appearance::apply(value);
@@ -421,6 +438,13 @@ impl Platform for NativePlatform {
 
     fn set_badge_count(&self, count: usize) {
         self.notifications.set_badge_count(count);
+    }
+
+    fn set_keep_awake(&self, _active: bool) {
+        #[cfg(target_os = "macos")]
+        if let Err(code) = self.sleep_assertion.set_active(_active) {
+            eprintln!("Fief: could not set idle sleep prevention to {_active}: {code:#x}");
+        }
     }
 }
 

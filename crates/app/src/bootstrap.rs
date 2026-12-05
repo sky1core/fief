@@ -105,22 +105,26 @@ pub fn run() {
             },
             |window, cx| main_view(startup, responses, connect_host, window, cx),
         );
-        match opened {
-            Ok(main) => {
-                bind_quit(main, cx);
-                developer_caches::initialize(
-                    main,
-                    CacheTools::for_account(home_dir(cx).to_owned()),
-                    cx,
-                );
-                trash_cleanup::initialize(cx);
-            }
-            Err(error) => {
-                eprintln!("Fief: could not open the window: {error}");
-                cx.quit();
-            }
-        }
-        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let opened = opened.await;
+            cx.update(|cx| match opened {
+                Ok(main) => {
+                    bind_quit(main, cx);
+                    developer_caches::initialize(
+                        main,
+                        CacheTools::for_account(home_dir(cx).to_owned()),
+                        cx,
+                    );
+                    trash_cleanup::initialize(cx);
+                    cx.activate(true);
+                }
+                Err(error) => {
+                    eprintln!("Fief: could not open the window: {error}");
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     });
 }
 
@@ -219,32 +223,25 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     text_field::bind_keys(cx);
-    cx.bind_keys(DIRECTIONS.into_iter().flat_map(|(direction, key, _)| {
+    cx.bind_keys(DIRECTIONS.into_iter().flat_map(
+        |(direction, [focus, move_tab, move_divider], _)| {
+            [
+                KeyBinding::new(focus, FocusPane(direction), Some("Workspace")),
+                KeyBinding::new(move_tab, MoveTab(direction), Some("Workspace")),
+                KeyBinding::new(move_divider, MoveDivider(direction), Some("Workspace")),
+            ]
+        },
+    ));
+    cx.bind_keys(
         [
-            KeyBinding::new(
-                &format!("alt-cmd-{key}"),
-                FocusPane(direction),
-                Some("Workspace"),
-            ),
-            KeyBinding::new(
-                &format!("shift-alt-cmd-{key}"),
-                MoveTab(direction),
-                Some("Workspace"),
-            ),
-            KeyBinding::new(
-                &format!("ctrl-cmd-{key}"),
-                MoveDivider(direction),
-                Some("Workspace"),
-            ),
+            "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8",
         ]
-    }));
-    cx.bind_keys((1..=8).map(|number| {
-        KeyBinding::new(
-            &format!("cmd-{number}"),
-            SelectTab(TabIndex::At(number - 1)),
-            Some("Workspace"),
-        )
-    }));
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| {
+            KeyBinding::new(key, SelectTab(TabIndex::At(index)), Some("Workspace"))
+        }),
+    );
 }
 
 pub(super) fn main_view(

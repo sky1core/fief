@@ -108,6 +108,7 @@ impl Session {
             process: None,
             shell: shell_name.clone(),
             status: None,
+            working: false,
             exit: None,
             resume,
         };

@@ -27,22 +27,18 @@ struct DeleteText(bool);
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys(
         [
-            ("left", Position::Left),
-            ("right", Position::Right),
-            ("home", Position::Start),
-            ("end", Position::End),
-            ("cmd-left", Position::Start),
-            ("cmd-right", Position::End),
+            ("left", "shift-left", Position::Left),
+            ("right", "shift-right", Position::Right),
+            ("home", "shift-home", Position::Start),
+            ("end", "shift-end", Position::End),
+            ("cmd-left", "shift-cmd-left", Position::Start),
+            ("cmd-right", "shift-cmd-right", Position::End),
         ]
         .into_iter()
-        .flat_map(|(key, position)| {
+        .flat_map(|(key, shift_key, position)| {
             [
                 KeyBinding::new(key, MoveCaret(position, false), Some("TextField")),
-                KeyBinding::new(
-                    &format!("shift-{key}"),
-                    MoveCaret(position, true),
-                    Some("TextField"),
-                ),
+                KeyBinding::new(shift_key, MoveCaret(position, true), Some("TextField")),
             ]
         })
         .chain([

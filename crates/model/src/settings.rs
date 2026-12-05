@@ -64,6 +64,8 @@ pub struct Settings {
     pub scrollback_lines: u32,
     #[serde(default = "default_audible_bell")]
     pub audible_bell: bool,
+    #[serde(default = "default_keep_awake_while_working")]
+    pub keep_awake_while_working: bool,
     #[serde(default)]
     pub max_refresh_rate: RefreshRate,
     #[serde(default)]
@@ -90,6 +92,10 @@ fn default_audible_bell() -> bool {
     true
 }
 
+fn default_keep_awake_while_working() -> bool {
+    true
+}
+
 impl Settings {
     pub fn defaults(home: &Path) -> Self {
         Self {
@@ -100,6 +106,7 @@ impl Settings {
             option_as_meta: default_option_as_meta(),
             scrollback_lines: default_scrollback_lines(),
             audible_bell: default_audible_bell(),
+            keep_awake_while_working: default_keep_awake_while_working(),
             max_refresh_rate: RefreshRate::default(),
             caches: CacheSettings::default(),
             trash: TrashSettings::default(),
@@ -203,6 +210,7 @@ mod tests {
                 option_as_meta: true,
                 scrollback_lines: 10_000,
                 audible_bell: true,
+                keep_awake_while_working: true,
                 max_refresh_rate: RefreshRate::Hz60,
                 caches: CacheSettings::default(),
                 trash: TrashSettings::default(),

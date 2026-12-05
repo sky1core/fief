@@ -1,6 +1,6 @@
 use super::{
     DIVIDER_THICKNESS, ICON_BUTTON_SIZE, PANE_BORDER_WIDTH, PANE_CONTROL_COUNT, TAB_BAR_GAP,
-    TAB_BAR_PADDING, TAB_MIN_WIDTH, Workspace,
+    TAB_BAR_PADDING, Workspace,
     restore::Restore,
     tabs::{Pane, PaneId, Tab, TabState, new_session_id},
 };
@@ -8,12 +8,30 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 const MIN_RATIO: f32 = 0.05;
-const MIN_PANE_WIDTH: f32 = TAB_MIN_WIDTH
+const COMPACT_TAB_WIDTH: f32 = 60.0;
+const TAB_BAR_MIN_PANE_WIDTH: f32 = COMPACT_TAB_WIDTH
     + ICON_BUTTON_SIZE
     + TAB_BAR_PADDING * 2.0
     + TAB_BAR_GAP * (PANE_CONTROL_COUNT - 1) as f32
     + ICON_BUTTON_SIZE * (1 + PANE_CONTROL_COUNT) as f32
     + PANE_BORDER_WIDTH * 2.0;
+const FIND_OVERLAY_INSET: f32 = 4.0;
+const FIND_BAR_BORDER_WIDTH: f32 = 1.0;
+const FIND_BAR_PADDING: f32 = 4.0;
+const FIND_FIELD_MIN_WIDTH: f32 = 88.0;
+const FIND_NOT_FOUND_LABEL_WIDTH: f32 = 57.0;
+const FIND_BAR_BUTTON_COUNT: f32 = 3.0;
+const FIND_BAR_GAP: f32 = 4.0;
+const FIND_BAR_GAP_COUNT: f32 = 4.0;
+const FIND_BAR_MIN_PANE_WIDTH: f32 = PANE_BORDER_WIDTH * 2.0
+    + FIND_OVERLAY_INSET * 2.0
+    + FIND_BAR_BORDER_WIDTH * 2.0
+    + FIND_BAR_PADDING * 2.0
+    + FIND_FIELD_MIN_WIDTH
+    + FIND_NOT_FOUND_LABEL_WIDTH
+    + ICON_BUTTON_SIZE * FIND_BAR_BUTTON_COUNT
+    + FIND_BAR_GAP * FIND_BAR_GAP_COUNT;
+const MIN_PANE_WIDTH: f32 = TAB_BAR_MIN_PANE_WIDTH.max(FIND_BAR_MIN_PANE_WIDTH);
 const MIN_PANE_HEIGHT: f32 = 120.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +126,88 @@ impl Split {
     pub fn second(&self) -> &Node {
         &self.second
     }
+
+    fn move_divider_to(&mut self, position: f32, extent: f32) -> bool {
+        let requested_ratio = (position / extent).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+        if requested_ratio == self.ratio {
+            return false;
+        }
+
+        let mut child_minimums = Vec::new();
+        let (ratio, shrinking, remaining) = if requested_ratio < self.ratio {
+            let minimum = self
+                .first
+                .minimum_resize_extent(self.axis, &mut child_minimums);
+            let ratio = requested_ratio.max(first_minimum_ratio(extent, minimum).min(self.ratio));
+            (ratio, &mut self.first, extent * ratio)
+        } else {
+            let minimum = self
+                .second
+                .minimum_resize_extent(self.axis, &mut child_minimums);
+            let ratio = requested_ratio.min(second_minimum_ratio(extent, minimum).max(self.ratio));
+            (
+                ratio,
+                &mut self.second,
+                extent - extent * ratio - DIVIDER_THICKNESS,
+            )
+        };
+        if ratio == self.ratio {
+            return false;
+        }
+
+        shrinking.fit_shrunk_extent(self.axis, remaining, &mut child_minimums);
+        self.ratio = ratio;
+        true
+    }
+}
+
+struct ChildMinimums {
+    first: f32,
+    second: f32,
+}
+
+impl ChildMinimums {
+    fn minimum_extent(&self) -> f32 {
+        self.first + DIVIDER_THICKNESS + self.second
+    }
+
+    fn ratio_limits(&self, extent: f32) -> (f32, f32) {
+        (
+            first_minimum_ratio(extent, self.first).max(MIN_RATIO),
+            second_minimum_ratio(extent, self.second).min(1.0 - MIN_RATIO),
+        )
+    }
+
+    fn minimum_resize_extent(&self) -> f32 {
+        let mut extent = self
+            .minimum_extent()
+            .max(self.first / (1.0 - MIN_RATIO))
+            .max((self.second + DIVIDER_THICKNESS) / (1.0 - MIN_RATIO));
+        loop {
+            let (min, max) = self.ratio_limits(extent);
+            if min <= max {
+                return extent;
+            }
+            extent = extent.next_up();
+        }
+    }
+}
+
+fn first_minimum_ratio(extent: f32, minimum: f32) -> f32 {
+    let ratio = minimum / extent;
+    if extent * ratio < minimum {
+        ratio.next_up()
+    } else {
+        ratio
+    }
+}
+
+fn second_minimum_ratio(extent: f32, minimum: f32) -> f32 {
+    let mut ratio = (extent - DIVIDER_THICKNESS - minimum) / extent;
+    while ratio >= MIN_RATIO && extent - extent * ratio - DIVIDER_THICKNESS < minimum {
+        ratio = ratio.next_down();
+    }
+    ratio
 }
 
 pub type NodePath = Vec<bool>;
@@ -212,25 +312,13 @@ impl Workspace {
         id
     }
     pub fn move_divider_to(&mut self, path: &[bool], position: f32, extent: f32) -> bool {
-        let Some(Node::Split(Split {
-            axis,
-            ratio,
-            first,
-            second,
-        })) = self.root.as_mut().and_then(|root| root.at_mut(path))
-        else {
+        let Some(Node::Split(split)) = self.root.as_mut().and_then(|root| root.at_mut(path)) else {
             return false;
         };
         if extent <= 0.0 {
             return false;
         }
-        let current = *ratio * extent;
-        let min = first.minimum_extent(*axis).min(current);
-        let max = (extent - DIVIDER_THICKNESS - second.minimum_extent(*axis)).max(current);
-        let next = (position.clamp(min, max) / extent).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
-        let changed = next != *ratio;
-        *ratio = next;
-        changed
+        split.move_divider_to(position, extent)
     }
 
     pub fn move_divider(
@@ -302,7 +390,7 @@ impl Node {
         }
     }
 
-    fn minimum_extent(&self, axis: Axis) -> f32 {
+    fn minimum_resize_extent(&self, axis: Axis, child_minimums: &mut Vec<ChildMinimums>) -> f32 {
         match self {
             Self::Pane(_) => match axis {
                 Axis::Horizontal => MIN_PANE_WIDTH,
@@ -310,19 +398,49 @@ impl Node {
             },
             Self::Split(Split {
                 axis: split_axis,
-                ratio,
                 first,
                 second,
+                ..
             }) => {
-                let first_extent = first.minimum_extent(axis);
-                let second_extent = second.minimum_extent(axis);
+                let first = first.minimum_resize_extent(axis, child_minimums);
+                let second = second.minimum_resize_extent(axis, child_minimums);
                 if axis == *split_axis {
-                    (first_extent / ratio).max((second_extent + DIVIDER_THICKNESS) / (1.0 - ratio))
+                    let minimums = ChildMinimums { first, second };
+                    let extent = minimums.minimum_resize_extent();
+                    child_minimums.push(minimums);
+                    extent
                 } else {
-                    first_extent.max(second_extent)
+                    first.max(second)
                 }
             }
         }
+    }
+
+    fn fit_shrunk_extent(
+        &mut self,
+        axis: Axis,
+        extent: f32,
+        child_minimums: &mut Vec<ChildMinimums>,
+    ) {
+        let Self::Split(split) = self else {
+            return;
+        };
+        let (first, second) = if split.axis == axis {
+            let minimums = child_minimums.pop().expect("split has child minimums");
+            let mut first = extent * split.ratio;
+            let mut second = extent - first - DIVIDER_THICKNESS;
+            if first < minimums.first || second < minimums.second {
+                let (min, max) = minimums.ratio_limits(extent);
+                split.ratio = split.ratio.clamp(min, max);
+                first = extent * split.ratio;
+                second = extent - first - DIVIDER_THICKNESS;
+            }
+            (first, second)
+        } else {
+            (extent, extent)
+        };
+        split.second.fit_shrunk_extent(axis, second, child_minimums);
+        split.first.fit_shrunk_extent(axis, first, child_minimums);
     }
 
     fn enclosing_split(&self, pane: PaneId, axis: Axis, path: &mut NodePath) -> Option<f32> {
@@ -453,6 +571,234 @@ impl Node {
 mod tests {
     use super::*;
 
+    fn pane_widths(workspace: &Workspace, extent: f32) -> Vec<f32> {
+        fn collect(node: &Node, extent: f32, widths: &mut Vec<f32>) {
+            match node {
+                Node::Pane(_) => widths.push(extent),
+                Node::Split(split) => {
+                    let (first, second) = match split.axis() {
+                        Axis::Horizontal => {
+                            let first = extent * split.ratio();
+                            (first, extent - first - DIVIDER_THICKNESS)
+                        }
+                        Axis::Vertical => (extent, extent),
+                    };
+                    collect(split.first(), first, widths);
+                    collect(split.second(), second, widths);
+                }
+            }
+        }
+
+        let mut widths = Vec::new();
+        collect(workspace.root().unwrap(), extent, &mut widths);
+        widths
+    }
+
+    #[test]
+    fn divider_shrinks_the_nested_pane_with_room() {
+        let cwd = std::env::temp_dir();
+        let mut workspace = Workspace::new(cwd.clone());
+        let left = workspace.focused().unwrap();
+        let middle = workspace
+            .split(left, Axis::Horizontal, cwd.clone())
+            .unwrap();
+        workspace.split(middle, Axis::Horizontal, cwd).unwrap();
+
+        let extent = 1200.0;
+        let right = extent / 2.0 - DIVIDER_THICKNESS;
+        assert!(workspace.move_divider_to(&[true], MIN_PANE_WIDTH, right));
+        let last = right - MIN_PANE_WIDTH - DIVIDER_THICKNESS;
+        assert_eq!(
+            pane_widths(&workspace, extent),
+            [600.0, MIN_PANE_WIDTH, last]
+        );
+
+        assert!(workspace.move_divider_to(&[], 610.0, extent));
+        assert_eq!(
+            pane_widths(&workspace, extent),
+            [610.0, MIN_PANE_WIDTH, last - 10.0]
+        );
+
+        assert!(workspace.move_divider_to(&[], 900.0, extent));
+        let limit = extent - 2.0 * (DIVIDER_THICKNESS + MIN_PANE_WIDTH);
+        assert_eq!(
+            pane_widths(&workspace, extent),
+            [limit, MIN_PANE_WIDTH, MIN_PANE_WIDTH]
+        );
+        assert!(!workspace.move_divider_to(&[], 910.0, extent));
+    }
+
+    #[test]
+    fn drag_and_keyboard_keep_a_deeply_nested_pane_at_its_minimum() {
+        let cwd = std::env::temp_dir();
+        let mut workspace = Workspace::new(cwd.clone());
+        let left = workspace.focused().unwrap();
+        let second = workspace
+            .split(left, Axis::Horizontal, cwd.clone())
+            .unwrap();
+        let third = workspace
+            .split(second, Axis::Horizontal, cwd.clone())
+            .unwrap();
+        workspace.split(third, Axis::Horizontal, cwd).unwrap();
+
+        let extent = 2400.0;
+        let right = extent / 2.0 - DIVIDER_THICKNESS;
+        assert!(workspace.move_divider_to(&[true], 480.0, right));
+        let inner = right - 480.0 - DIVIDER_THICKNESS;
+        assert!(workspace.move_divider_to(&[true, true], MIN_PANE_WIDTH, inner));
+        let before = pane_widths(&workspace, extent);
+        assert_eq!(before[2], MIN_PANE_WIDTH);
+
+        assert!(workspace.move_divider_to(&[], 1230.0, extent));
+        let dragged = pane_widths(&workspace, extent);
+        assert_eq!(dragged[0], 1230.0);
+        assert!(dragged[1] < before[1] && dragged[3] < before[3]);
+        assert_eq!(dragged[2], MIN_PANE_WIDTH);
+        assert!(dragged.iter().all(|width| *width >= MIN_PANE_WIDTH));
+
+        assert!(
+            workspace.move_divider(left, Direction::Right, |path, axis| {
+                assert_eq!((path, axis), (&[][..], Axis::Horizontal));
+                Some(extent)
+            })
+        );
+        let moved = pane_widths(&workspace, extent);
+        assert!(moved[0] > dragged[0]);
+        assert!(moved[1] < dragged[1] && moved[3] < dragged[3]);
+        assert_eq!(moved[2], MIN_PANE_WIDTH);
+        assert!(moved.iter().all(|width| *width >= MIN_PANE_WIDTH));
+    }
+
+    #[test]
+    fn drag_and_keyboard_shrink_both_branches_of_a_perpendicular_split() {
+        let cwd = std::env::temp_dir();
+        let mut workspace = Workspace::new(cwd.clone());
+        let left = workspace.focused().unwrap();
+        let top = workspace
+            .split(left, Axis::Horizontal, cwd.clone())
+            .unwrap();
+        let bottom = workspace.split(top, Axis::Vertical, cwd.clone()).unwrap();
+        workspace.split(top, Axis::Horizontal, cwd.clone()).unwrap();
+        workspace.split(bottom, Axis::Horizontal, cwd).unwrap();
+
+        let extent = 1600.0;
+        let right = extent / 2.0 - DIVIDER_THICKNESS;
+        assert!(workspace.move_divider_to(&[true, false], MIN_PANE_WIDTH, right));
+        assert!(workspace.move_divider_to(&[true, true], right, right));
+        let wide = right - DIVIDER_THICKNESS - MIN_PANE_WIDTH;
+        assert_eq!(
+            pane_widths(&workspace, extent),
+            [800.0, MIN_PANE_WIDTH, wide, wide, MIN_PANE_WIDTH]
+        );
+
+        assert!(workspace.move_divider_to(&[], 820.0, extent));
+        assert_eq!(
+            pane_widths(&workspace, extent),
+            [
+                820.0,
+                MIN_PANE_WIDTH,
+                wide - 20.0,
+                wide - 20.0,
+                MIN_PANE_WIDTH
+            ]
+        );
+
+        assert!(
+            workspace.move_divider(left, Direction::Right, |path, axis| {
+                assert_eq!((path, axis), (&[][..], Axis::Horizontal));
+                Some(extent)
+            })
+        );
+        let moved = pane_widths(&workspace, extent);
+        assert!((moved[0] - 900.0).abs() < 0.001);
+        assert!(moved[1] < MIN_PANE_WIDTH + 0.001);
+        assert!(moved[4] < MIN_PANE_WIDTH + 0.001);
+        assert!((moved[2] - (wide - 100.0)).abs() < 0.001);
+        assert!((moved[3] - (wide - 100.0)).abs() < 0.001);
+        assert!(moved.iter().all(|width| *width >= MIN_PANE_WIDTH));
+    }
+
+    #[test]
+    fn divider_preserves_nested_ratios_when_panes_have_room() {
+        let cwd = std::env::temp_dir();
+        let mut workspace = Workspace::new(cwd.clone());
+        let left = workspace.focused().unwrap();
+        let right = workspace
+            .split(left, Axis::Horizontal, cwd.clone())
+            .unwrap();
+        workspace
+            .split(left, Axis::Horizontal, cwd.clone())
+            .unwrap();
+        workspace.split(right, Axis::Horizontal, cwd).unwrap();
+
+        let extent = 4000.0;
+        assert!(workspace.move_divider_to(&[false], 1400.0, extent / 2.0));
+        assert!(workspace.move_divider_to(&[true], 900.0, extent / 2.0 - DIVIDER_THICKNESS));
+        let Some(Node::Split(before)) = workspace.root().cloned() else {
+            panic!();
+        };
+
+        assert!(workspace.move_divider_to(&[], 2450.0, extent));
+        let Some(Node::Split(dragged)) = workspace.root() else {
+            panic!();
+        };
+        assert_eq!(dragged.ratio(), 2450.0 / extent);
+        assert_eq!(dragged.first(), before.first());
+        assert_eq!(dragged.second(), before.second());
+
+        assert!(workspace.move_divider_to(&[], 1800.0, extent));
+        let Some(Node::Split(moved)) = workspace.root() else {
+            panic!();
+        };
+        assert_eq!(moved.ratio(), 1800.0 / extent);
+        assert_eq!(moved.first(), before.first());
+        assert_eq!(moved.second(), before.second());
+    }
+
+    #[test]
+    fn divider_respects_the_ratio_limit_of_a_nested_split() {
+        let cwd = std::env::temp_dir();
+        let mut workspace = Workspace::new(cwd.clone());
+        let left = workspace.focused().unwrap();
+        let first_right = workspace
+            .split(left, Axis::Horizontal, cwd.clone())
+            .unwrap();
+        let last_right = workspace
+            .split(first_right, Axis::Horizontal, cwd.clone())
+            .unwrap();
+        let mut columns = vec![last_right];
+        for _ in 0..5 {
+            let new_columns: Vec<_> = columns
+                .iter()
+                .map(|pane| {
+                    workspace
+                        .split(*pane, Axis::Horizontal, cwd.clone())
+                        .unwrap()
+                })
+                .collect();
+            columns.extend(new_columns);
+        }
+
+        let extent = 24000.0;
+        assert!(workspace.move_divider_to(&[true], 0.0, extent / 2.0 - DIVIDER_THICKNESS));
+        assert!(workspace.move_divider_to(&[], extent, extent));
+        let Some(Node::Split(outer)) = workspace.root() else {
+            panic!();
+        };
+        let Node::Split(right) = outer.second() else {
+            panic!();
+        };
+        assert_eq!(right.ratio(), MIN_RATIO);
+        let widths = pane_widths(&workspace, extent);
+        assert!(widths[1] > MIN_PANE_WIDTH);
+        assert!(
+            widths[2..]
+                .iter()
+                .all(|width| (MIN_PANE_WIDTH..MIN_PANE_WIDTH + 0.01).contains(width))
+        );
+        assert!(!workspace.move_divider_to(&[], extent, extent));
+    }
+
     #[test]
     fn ratio_is_clamped_at_the_addressed_split() {
         let mut workspace = Workspace::new("/tmp/a".into());
@@ -497,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn divider_leaves_room_for_a_nested_split_at_its_current_ratio() {
+    fn divider_leaves_room_for_both_panes_in_a_nested_split() {
         let mut workspace = Workspace::new("/tmp/a".into());
         let first = workspace.focused().unwrap();
         workspace
@@ -509,10 +855,14 @@ mod tests {
         assert!(workspace.move_divider_to(&[false], 1500.0, 2000.0));
 
         assert!(workspace.move_divider_to(&[], 50.0, 4000.0));
-        let panes = workspace.pane_rectangles();
+        let first = 2.0 * MIN_PANE_WIDTH + DIVIDER_THICKNESS;
         assert_eq!(
-            panes[1].1.right as f32,
-            (MIN_PANE_WIDTH + DIVIDER_THICKNESS) / (4000.0 * 0.25)
+            pane_widths(&workspace, 4000.0),
+            [
+                MIN_PANE_WIDTH,
+                MIN_PANE_WIDTH,
+                4000.0 - first - DIVIDER_THICKNESS
+            ]
         );
     }
 
@@ -531,10 +881,16 @@ mod tests {
             .unwrap();
 
         assert!(workspace.move_divider_to(&[], 50.0, 2400.0));
-        let panes = workspace.pane_rectangles();
-        let minimum_ratio = (MIN_PANE_WIDTH + DIVIDER_THICKNESS) / (2400.0 * 0.5);
-        assert_eq!(panes[1].1.right as f32, minimum_ratio);
-        assert_eq!(panes[2].1.right as f32, minimum_ratio);
+        let first = 2.0 * MIN_PANE_WIDTH + DIVIDER_THICKNESS;
+        assert_eq!(
+            pane_widths(&workspace, 2400.0),
+            [
+                MIN_PANE_WIDTH,
+                MIN_PANE_WIDTH,
+                first,
+                2400.0 - first - DIVIDER_THICKNESS
+            ]
+        );
     }
 
     #[test]

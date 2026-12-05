@@ -325,23 +325,17 @@ impl Session {
     pub(crate) fn mark_seen(&self) -> bool {
         let mut emulator = lock(&self.emulator);
         emulator.statuses.mark_seen();
-        let status = emulator.statuses.aggregate();
         let mut info = lock(&self.info);
-        let changed = info.status != status;
-        if changed {
-            info.status = status;
-        }
-        changed
+        emulator.statuses.store_in(&mut info)
     }
 
     pub(in crate::session) fn record_exit(&self, exit: ExitInfo) -> bool {
         let mut emulator = lock(&self.emulator);
         emulator.statuses.drop_active();
-        let status = emulator.statuses.aggregate();
         let mut info = lock(&self.info);
-        let mut changed = info.exit.as_ref() != Some(&exit) || info.status != status;
+        let mut changed = info.exit.as_ref() != Some(&exit);
         info.exit = Some(exit);
-        info.status = status;
+        changed |= emulator.statuses.store_in(&mut info);
         changed |= info.process.take().is_some();
         changed |= info.agent_program.take().is_some();
         changed |= info.agent.take().is_some();

@@ -96,14 +96,17 @@ fn fixed_pitch_families(cx: &App) -> Vec<SharedString> {
         .collect()
 }
 
-struct SettingsWindow(WindowHandle<SettingsView>);
+struct SettingsWindow(Option<WindowHandle<SettingsView>>);
 
 impl Global for SettingsWindow {}
 
 pub(crate) fn open(cx: &mut App) {
+    if let Some(SettingsWindow(None)) = cx.try_global::<SettingsWindow>() {
+        return;
+    }
     if let Some(handle) = cx
         .try_global::<SettingsWindow>()
-        .map(|SettingsWindow(handle)| *handle)
+        .and_then(|window| window.0)
         && cx.windows().contains(&handle.into())
     {
         cx.defer(move |cx| {
@@ -114,6 +117,7 @@ pub(crate) fn open(cx: &mut App) {
         return;
     }
     let bounds = Bounds::centered(None, size(px(560.0), px(700.0)), cx);
+    cx.set_global(SettingsWindow(None));
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -131,13 +135,20 @@ pub(crate) fn open(cx: &mut App) {
             view
         },
     );
-    match opened {
-        Ok(handle) => {
-            cx.set_global(SettingsWindow(handle));
-            crate::trash_cleanup::check_now(cx);
-        }
-        Err(error) => eprintln!("Fief: could not open the settings window: {error}"),
-    }
+    cx.spawn(async move |cx| {
+        let opened = opened.await;
+        cx.update(|cx| match opened {
+            Ok(handle) => {
+                cx.set_global(SettingsWindow(Some(handle)));
+                crate::trash_cleanup::check_now(cx);
+            }
+            Err(error) => {
+                cx.remove_global::<SettingsWindow>();
+                eprintln!("Fief: could not open the settings window: {error}");
+            }
+        });
+    })
+    .detach();
 }
 
 struct SettingsView {
@@ -667,6 +678,20 @@ impl Render for SettingsView {
                     }),
                 )),
             )
+            .child(
+                section("Power").child(checkbox(
+                    theme,
+                    "keep-awake-while-working",
+                    "Keep Mac awake while agents are working",
+                    settings.keep_awake_while_working,
+                    cx.listener(|view, _, _, cx| {
+                        view.save_change(
+                            |settings| settings.keep_awake_while_working = !settings.keep_awake_while_working,
+                            cx,
+                        );
+                    }),
+                )),
+            )
             .child(section("Developer caches").child(self.cache_settings(cx)))
             .child(self.trash.clone())
             .children(
@@ -678,7 +703,7 @@ impl Render for SettingsView {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use gpui::PlatformTextSystem;
     use std::{
@@ -686,6 +711,14 @@ mod tests {
         path::PathBuf,
         sync::{Arc, OnceLock},
     };
+
+    pub(crate) fn mac_text_system() -> Arc<dyn PlatformTextSystem> {
+        Arc::clone(
+            MAC_TEXT_SYSTEM
+                .get()
+                .expect("the macOS text system should be initialized on the main thread"),
+        )
+    }
 
     static MAC_TEXT_SYSTEM: OnceLock<Arc<dyn PlatformTextSystem>> = OnceLock::new();
 
@@ -755,10 +788,7 @@ mod tests {
             r#"{{"start_folder":"/work","font_family":"{family}"}}"#
         ));
         let path = fixture.path();
-        let text =
-            TextSystem::new(Arc::clone(MAC_TEXT_SYSTEM.get().expect(
-                "the macOS text system should be initialized on the main thread",
-            )));
+        let text = TextSystem::new(mac_text_system());
         let (settings, notice) = load_from_path(path.clone(), Path::new("/work"), &text);
         assert_eq!(terminal_font_family(&settings.0, &text), "Menlo");
         assert_eq!(

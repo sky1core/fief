@@ -16,6 +16,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub(crate) fn is_program(name: &str) -> bool {
@@ -181,11 +182,15 @@ pub(crate) struct Conversations {
 }
 
 #[cfg(target_os = "macos")]
+const TRANSCRIPT_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
 struct ClaudePath {
     version: FileVersion,
     id: String,
     preferred: PathBuf,
     alternate: Option<PathBuf>,
+    last_scan_miss: Option<Instant>,
 }
 
 #[cfg(target_os = "macos")]
@@ -204,6 +209,10 @@ impl Conversations {
     }
 
     pub(crate) fn read(&mut self, leader: &Process) -> (Conversation, Option<FileVersion>) {
+        self.read_at(leader, Instant::now())
+    }
+
+    fn read_at(&mut self, leader: &Process, now: Instant) -> (Conversation, Option<FileVersion>) {
         let unregistered = (Conversation::Unregistered, None);
         let Some((version, Some(registered))) =
             self.registration.read(&self.registration_file, |file, _| {
@@ -235,6 +244,7 @@ impl Conversations {
                 id,
                 preferred,
                 alternate: None,
+                last_scan_miss: None,
             });
         }
         let path = self.path.as_mut().unwrap();
@@ -252,6 +262,12 @@ impl Conversations {
                 Some(version),
             );
         }
+        if path
+            .last_scan_miss
+            .is_some_and(|last| now - last < TRANSCRIPT_SCAN_INTERVAL)
+        {
+            return (Conversation::Unsaved, None);
+        }
         let transcript = path.preferred.file_name().unwrap();
         let found = fs::read_dir(&self.projects).ok().and_then(|dirs| {
             dirs.flatten().find_map(|dir| {
@@ -263,6 +279,7 @@ impl Conversations {
         match found {
             Some((alternate, version)) => {
                 path.alternate = Some(alternate.clone());
+                path.last_scan_miss = None;
                 (
                     Conversation::Saved(path.id.clone(), alternate),
                     Some(version),
@@ -270,6 +287,7 @@ impl Conversations {
             }
             None => {
                 path.alternate = None;
+                path.last_scan_miss = Some(now);
                 (Conversation::Unsaved, None)
             }
         }
@@ -474,29 +492,44 @@ mod tests {
             )
             .unwrap();
         };
+        let now = Instant::now();
         assert!(matches!(
             conversations.read(&process).0,
             Conversation::Unregistered
         ));
         record(1);
         assert!(matches!(
-            conversations.read(&process).0,
+            conversations.read_at(&process, now).0,
             Conversation::Unsaved
         ));
         fs::write(&alternate, CLAUDE).unwrap();
-        assert!(matches!(conversations.read(&process).0,
-            Conversation::Saved(_, path) if path == alternate));
-        fs::rename(&alternate, &preferred).unwrap();
-        assert!(matches!(conversations.read(&process).0,
+        let before_retry = now + TRANSCRIPT_SCAN_INTERVAL - Duration::from_millis(1);
+        assert!(matches!(
+            conversations.read_at(&process, before_retry).0,
+            Conversation::Unsaved
+        ));
+        fs::write(&preferred, CLAUDE).unwrap();
+        assert!(matches!(conversations.read_at(&process, before_retry).0,
             Conversation::Saved(_, path) if path == preferred));
+        let parked = config.join("parked.jsonl");
+        fs::rename(&preferred, &parked).unwrap();
+        let retry = now + TRANSCRIPT_SCAN_INTERVAL;
+        assert!(matches!(conversations.read_at(&process, retry).0,
+            Conversation::Saved(_, path) if path == alternate));
+        fs::rename(&alternate, &parked).unwrap();
+        assert!(matches!(
+            conversations.read_at(&process, retry).0,
+            Conversation::Unsaved
+        ));
         process.started_unix_us = 2000;
         assert!(matches!(
             conversations.read(&process).0,
             Conversation::Unregistered
         ));
         record(2);
-        assert!(matches!(conversations.read(&process).0,
-            Conversation::Saved(_, path) if path == preferred));
+        fs::rename(&parked, &alternate).unwrap();
+        assert!(matches!(conversations.read_at(&process, retry).0,
+            Conversation::Saved(_, path) if path == alternate));
     }
 
     #[cfg(target_os = "macos")]

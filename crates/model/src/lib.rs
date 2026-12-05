@@ -3,6 +3,7 @@ pub mod connection;
 pub mod developer_caches;
 pub mod find;
 pub mod geometry;
+pub mod keep_awake;
 pub mod labels;
 pub mod menu;
 pub mod notify;

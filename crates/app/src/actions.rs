@@ -3,11 +3,27 @@ use fief_model::workspace::{split::Direction, tabs::TabIndex};
 use gpui::actions;
 use std::path::PathBuf;
 
-pub(crate) const DIRECTIONS: [(Direction, &str, &str); 4] = [
-    (Direction::Left, "left", "Left"),
-    (Direction::Right, "right", "Right"),
-    (Direction::Up, "up", "Up"),
-    (Direction::Down, "down", "Down"),
+pub(crate) const DIRECTIONS: [(Direction, [&str; 3], &str); 4] = [
+    (
+        Direction::Left,
+        ["alt-cmd-left", "shift-alt-cmd-left", "ctrl-cmd-left"],
+        "Left",
+    ),
+    (
+        Direction::Right,
+        ["alt-cmd-right", "shift-alt-cmd-right", "ctrl-cmd-right"],
+        "Right",
+    ),
+    (
+        Direction::Up,
+        ["alt-cmd-up", "shift-alt-cmd-up", "ctrl-cmd-up"],
+        "Up",
+    ),
+    (
+        Direction::Down,
+        ["alt-cmd-down", "shift-alt-cmd-down", "ctrl-cmd-down"],
+        "Down",
+    ),
 ];
 
 actions!(

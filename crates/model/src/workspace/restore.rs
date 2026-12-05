@@ -159,6 +159,7 @@ mod tests {
                 process: None,
                 shell: "zsh".into(),
                 status: None,
+                working: false,
                 exit: None,
                 resume: None,
             },
@@ -206,6 +207,7 @@ mod tests {
             process: Some("sleep".into()),
             shell: "zsh".into(),
             status: None,
+            working: false,
             exit: None,
             resume: Some(Resume {
                 line: "sleep 30".into(),

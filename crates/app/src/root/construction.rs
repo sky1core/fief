@@ -51,7 +51,9 @@ impl Root {
             shown_sessions: HashMap::new(),
             sidebar: crate::sidebar::Sidebar::new(cx),
             status_line: RootRegionView::new(RootRegion::StatusLine, cx),
-            host_sessions: HostSessions::default(),
+            host_sessions: HostSessions::new(
+                cx.global::<SettingsGlobal>().0.keep_awake_while_working,
+            ),
             notifications: Notifications::default(),
             closing: CloseRequests::default(),
             pane_focus: PaneFocus::default(),
@@ -152,6 +154,8 @@ impl Root {
         let mut max_refresh_rate = settings.max_refresh_rate;
         let settings = cx.observe_global::<SettingsGlobal>(move |root, cx| {
             let settings = &cx.global::<SettingsGlobal>().0;
+            root.host_sessions
+                .set_keep_awake_enabled(settings.keep_awake_while_working, cx);
             let accent_changed = settings.accent != accent;
             accent = settings.accent;
             if max_refresh_rate != settings.max_refresh_rate {

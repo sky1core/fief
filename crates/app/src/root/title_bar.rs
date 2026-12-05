@@ -1,7 +1,13 @@
-const TRAFFIC_LIGHT_INSET: Pixels = px(84.);
-use crate::theme::hsla;
-use crate::{appearance::theme, widgets::home_dir};
+use crate::{
+    actions::{DecreaseFont, IncreaseFont},
+    appearance::theme,
+    icons::Icon,
+    platform,
+    theme::hsla,
+    widgets::{IconButtonStyle, home_dir, icon_button},
+};
 use fief_model::labels::{git_head_label, tab_folder_label};
+use fief_model::workspace::ICON_BUTTON_SIZE;
 use gpui::{
     Context, DispatchPhase, FontWeight, InteractiveElement, MouseButton, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window,
@@ -9,6 +15,11 @@ use gpui::{
 };
 
 use super::Root;
+
+const TRAFFIC_LIGHT_INSET: Pixels = px(84.);
+const FONT_BUTTON_RIGHT_INSET: Pixels = px(8.);
+const FONT_BUTTON_GAP: Pixels = px(4.);
+const TITLE_LABEL_GAP: Pixels = px(8.);
 
 #[derive(Default)]
 pub(super) struct TitleBar {
@@ -34,36 +45,41 @@ impl Root {
             ),
             None => ("Fief".into(), None),
         };
-        let label = |text: String| {
+        let label = |id: &'static str, text: String| {
             div()
+                .debug_selector(|| id.into())
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis_middle()
                 .child(text.replace('\n', " "))
         };
-        let drag = cx.listener(|root, _: &MouseMoveEvent, window, _| {
+        let drag = cx.listener(|root, _: &MouseMoveEvent, window, cx| {
             if std::mem::take(&mut root.title_bar.title_bar_pressed) {
-                window.start_window_move();
+                platform::get(cx).start_window_move(window);
             }
         });
         let release = cx.listener(|root, _: &MouseUpEvent, _, _| {
             root.title_bar.title_bar_pressed = false;
         });
+        let font_buttons_inset =
+            px(2. * ICON_BUTTON_SIZE) + FONT_BUTTON_GAP + FONT_BUTTON_RIGHT_INSET + TITLE_LABEL_GAP;
         div()
             .id("title-bar")
+            .debug_selector(|| "title-bar".into())
             .window_control_area(WindowControlArea::Drag)
+            .relative()
             .w_full()
             .h(px(38.))
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap(TITLE_LABEL_GAP)
             .px(if window.is_fullscreen() {
-                px(8.)
+                font_buttons_inset
             } else {
-                TRAFFIC_LIGHT_INSET
+                TRAFFIC_LIGHT_INSET.max(font_buttons_inset)
             })
             .border_b_1()
             .border_color(hsla(theme.border))
@@ -77,9 +93,9 @@ impl Root {
                     root.title_bar.title_bar_pressed = true;
                 }),
             )
-            .on_click(|event, window, _| {
+            .on_click(|event, window, cx| {
                 if event.click_count() == 2 {
-                    window.titlebar_double_click();
+                    platform::get(cx).titlebar_double_click(window);
                 }
             })
             .child(
@@ -104,17 +120,49 @@ impl Root {
                 .absolute(),
             )
             .child(
-                label(folder)
+                label("title-bar-folder", folder)
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(hsla(theme.text)),
             )
             .when_some(branch, |bar, branch| {
                 bar.child(
-                    label(branch)
+                    label("title-bar-branch", branch)
                         .text_size(px(12.))
                         .text_color(hsla(theme.text_muted)),
                 )
             })
+            .child(
+                div()
+                    .absolute()
+                    .right(FONT_BUTTON_RIGHT_INSET)
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .gap(FONT_BUTTON_GAP)
+                    .child(
+                        icon_button(
+                            theme,
+                            "title-bar-smaller-text".into(),
+                            Icon::Minus,
+                            IconButtonStyle::Chrome,
+                            Some("Smaller Text"),
+                            |_, window, cx| window.dispatch_action(Box::new(DecreaseFont), cx),
+                        )
+                        .occlude(),
+                    )
+                    .child(
+                        icon_button(
+                            theme,
+                            "title-bar-bigger-text".into(),
+                            Icon::Plus,
+                            IconButtonStyle::Chrome,
+                            Some("Bigger Text"),
+                            |_, window, cx| window.dispatch_action(Box::new(IncreaseFont), cx),
+                        )
+                        .occlude(),
+                    ),
+            )
     }
 }

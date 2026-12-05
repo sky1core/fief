@@ -41,14 +41,15 @@ use fief_model::{
     },
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, AtlasKey, AtlasTile, BorrowAppContext, Bounds, ClipboardItem,
-    DevicePixels, Entity, EntityInputHandler, HeadlessAppContext, InputEvent, KeyContext,
-    KeyDownEvent, KeyUpEvent, Keystroke, MenuItem, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, OsAction, ParentElement, Pixels,
-    PlatformAtlas, PlatformHeadlessRenderer, PlatformInput, Point, Quad, Scene, ScrollDelta,
-    ScrollWheelEvent, Size, Styled, StyledText, TestAppContext, TouchPhase, VisualTestContext,
-    WindowBounds, WindowHandle, WindowOptions, WindowVisibility, canvas, div, linear_color_stop,
-    linear_gradient, point, px, size,
+    AnyWindowHandle, App, AppContext, AtlasKey, AtlasTextureId, AtlasTile, BorrowAppContext,
+    Bounds, ClipboardItem, DevicePixels, Entity, EntityInputHandler, HeadlessAppContext,
+    InputEvent, KeyContext, KeyDownEvent, KeyUpEvent, Keystroke, MenuItem, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NoopTextSystem, OsAction, ParentElement, Pixels, PlatformAtlas, PlatformHeadlessRenderer,
+    PlatformInput, Point, Quad, Scene, ScrollDelta, ScrollEvent, ScrollSource, Size, Styled,
+    StyledText, Task, TestAppContext, TouchPhase, VisualTestContext, WindowBounds, WindowHandle,
+    WindowOptions, WindowVisibility, canvas, div, linear_color_stop, linear_gradient, point, px,
+    size,
 };
 use std::{
     borrow::Cow,
@@ -58,7 +59,10 @@ use std::{
     path::Path,
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -72,10 +76,13 @@ enum PlatformCall {
     DiscardMarkedText,
     #[cfg(target_os = "macos")]
     OpenPath(PathBuf, bool),
+    StartWindowMove,
+    TitlebarDoubleClick,
     Post(SessionId, String, String),
     Withdraw(SessionId),
     WithdrawAll,
     Badge(usize),
+    KeepAwake(bool),
 }
 
 #[derive(Default)]
@@ -92,6 +99,14 @@ impl Platform for RecordingPlatform {
 
     fn system_appearance(&self, _: &gpui::App) -> Appearance {
         Appearance::Dark
+    }
+
+    fn start_window_move(&self, _: &gpui::Window) {
+        self.0.borrow_mut().push(PlatformCall::StartWindowMove);
+    }
+
+    fn titlebar_double_click(&self, _: &gpui::Window) {
+        self.0.borrow_mut().push(PlatformCall::TitlebarDoubleClick);
     }
 
     #[cfg(target_os = "macos")]
@@ -141,6 +156,10 @@ impl Platform for RecordingPlatform {
 
     fn set_badge_count(&self, count: usize) {
         self.0.borrow_mut().push(PlatformCall::Badge(count));
+    }
+
+    fn set_keep_awake(&self, active: bool) {
+        self.0.borrow_mut().push(PlatformCall::KeepAwake(active));
     }
 }
 
@@ -192,7 +211,7 @@ fn assign_saved_sessions(workspace: &mut Workspace, sessions: &[(TabId, &Session
 }
 
 fn open_main_window(
-    cx: &mut App,
+    cx: &mut TestAppContext,
     state: &StateDir,
     saving: bool,
     connect_host: ConnectHost,
@@ -202,12 +221,37 @@ fn open_main_window(
 }
 
 fn open_main_window_with_responses(
-    cx: &mut App,
+    cx: &mut TestAppContext,
     state: &StateDir,
     saving: bool,
     connect_host: ConnectHost,
     responses: async_channel::Receiver<NotificationResponse>,
 ) -> WindowHandle<Root> {
+    let opened = cx.update(|cx| request_main_window(cx, state, saving, connect_host, responses));
+    let handle = cx.foreground_executor().block_test(opened).unwrap();
+    cx.update(|cx| bootstrap::bind_quit(handle, cx));
+    handle
+}
+
+fn open_headless_main_window(
+    cx: &mut HeadlessAppContext,
+    state: &StateDir,
+    connect_host: ConnectHost,
+) -> WindowHandle<Root> {
+    let (_responses, receiver) = async_channel::unbounded();
+    let opened = cx.update(|cx| request_main_window(cx, state, false, connect_host, receiver));
+    let handle = cx.foreground_executor().block_test(opened).unwrap();
+    cx.update(|cx| bootstrap::bind_quit(handle, cx));
+    handle
+}
+
+fn request_main_window(
+    cx: &mut App,
+    state: &StateDir,
+    saving: bool,
+    connect_host: ConnectHost,
+    responses: async_channel::Receiver<NotificationResponse>,
+) -> Task<gpui::Result<WindowHandle<Root>>> {
     cx.set_global(AppPlatform(Rc::new(RecordingPlatform::default())));
     cx.set_global(HomeDirectory(START.into()));
     let settings_path = state.0.join("settings.json");
@@ -218,20 +262,26 @@ fn open_main_window_with_responses(
     cx.set_global(settings);
     appearance::apply(cx);
     bootstrap::bind_keys(cx);
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1200.), px(720.)),
-                })),
-                ..Default::default()
-            },
-            |window, cx| bootstrap::main_view(startup, responses, connect_host, window, cx),
-        )
-        .unwrap();
-    bootstrap::bind_quit(handle, cx);
-    handle
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: Point::default(),
+                size: size(px(1200.), px(720.)),
+            })),
+            ..Default::default()
+        },
+        move |window, cx| bootstrap::main_view(startup, responses, connect_host, window, cx),
+    )
+}
+
+fn open_settings_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+    let windows = cx.windows();
+    cx.update(settings::open);
+    cx.run_until_parked();
+    cx.windows()
+        .into_iter()
+        .find(|window| !windows.contains(window))
+        .expect("the settings window should open")
 }
 
 struct Gui {
@@ -253,7 +303,7 @@ impl Gui {
         connect_host: ConnectHost,
         host: MemoryHost,
     ) -> Self {
-        let handle = cx.update(|cx| open_main_window(cx, &state, saving, connect_host));
+        let handle = open_main_window(cx, &state, saving, connect_host);
         let mut gui = Self {
             window: VisualTestContext::from_window(handle.into(), cx),
             host,
@@ -405,11 +455,12 @@ impl Gui {
 
     fn wheel_over(&mut self, selector: &'static str, delta: ScrollDelta) {
         let position = self.bounds(selector).center();
-        self.window.simulate_event(ScrollWheelEvent {
+        self.window.simulate_event(ScrollEvent {
             position,
             delta,
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         });
         self.refresh();
     }
@@ -515,6 +566,7 @@ fn session(id: &str) -> SessionInfo {
         process: None,
         shell: "zsh".into(),
         status: None,
+        working: false,
         exit: None,
         resume: None,
     }
@@ -1562,7 +1614,7 @@ fn a_hovered_terminal_path_paints_the_two_joined_pieces() {
     let painted = Rc::new(RefCell::new(Vec::new()));
     let mut cx = HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), {
         let painted = painted.clone();
-        move || Some(Box::new(UnderlineCapture(painted.clone())))
+        move || Ok(Some(Box::new(UnderlineCapture(painted.clone()))))
     });
     cx.update(|cx| {
         cx.set_global(SettingsGlobal::new(Settings::defaults(&state.0), None));
@@ -2376,11 +2428,12 @@ fn wheel_routes_to_cursor_keys_mouse_reports_or_scrollback(cx: &mut TestAppConte
         ),
     ] {
         gui.frame(&info.id, grid, mode, false);
-        gui.window.simulate_event(ScrollWheelEvent {
+        gui.window.simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Lines(point(0., 2.)),
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         });
         assert_eq!(gui.terminal_requests(), expected);
     }
@@ -2525,6 +2578,86 @@ fn ready_host_messages_preserve_order_and_only_publish_badge_count_changes(
     assert_eq!(posted.len(), 2, "{calls:?}");
     assert_ne!(posted[0], posted[1]);
     assert!(matches!(calls.last(), Some(PlatformCall::Badge(0))));
+}
+
+#[gpui::test]
+fn working_sessions_and_the_settings_checkbox_control_idle_sleep(cx: &mut TestAppContext) {
+    let mut info = session("working");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&info));
+    let platform = Rc::new(RecordingPlatform::default());
+    cx.update(|cx| cx.set_global(AppPlatform(platform.clone())));
+    let calls = || {
+        platform
+            .0
+            .borrow()
+            .iter()
+            .filter_map(|call| match call {
+                PlatformCall::KeepAwake(active) => Some(*active),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    info.working = true;
+    info.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    gui.feed(HostMessage::SessionChanged(Box::new(info.clone())));
+    assert_eq!(calls(), [true]);
+    info.status.as_mut().unwrap().state = ProgramState::Attention;
+    gui.feed(HostMessage::SessionChanged(Box::new(info.clone())));
+    assert_eq!(calls(), [true]);
+    info.working = false;
+    gui.feed(HostMessage::SessionChanged(Box::new(info.clone())));
+    assert_eq!(calls(), [true, false]);
+    gui.requests();
+    info.status.as_mut().unwrap().state = ProgramState::Done;
+    gui.feed(HostMessage::SessionChanged(Box::new(info.clone())));
+    assert!(gui.requests().contains(&ClientMessage::MarkSeen {
+        session: info.id.clone(),
+    }));
+    assert_eq!(calls(), [true, false]);
+
+    info.working = true;
+    info.status.as_mut().unwrap().state = ProgramState::Attention;
+    gui.feed(HostMessage::Sessions(vec![info.clone()]));
+    assert_eq!(calls(), [true, false, true]);
+    let settings_handle = open_settings_window(cx);
+    let mut settings = VisualTestContext::from_window(settings_handle, cx);
+    scroll_settings_to_bottom(&mut settings);
+    let toggle = |settings: &mut VisualTestContext| {
+        let point = settings
+            .debug_bounds("keep-awake-while-working")
+            .unwrap()
+            .center();
+        settings.simulate_mouse_move(point, None, Modifiers::none());
+        settings.simulate_click(point, Modifiers::none());
+        settings.run_until_parked();
+        settings.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    toggle(&mut settings);
+    assert_eq!(calls(), [true, false, true, false]);
+    let Loaded::Saved(saved) = Settings::load(&gui.state.0.join("settings.json")).unwrap() else {
+        panic!("the keep-awake setting should be saved");
+    };
+    assert!(!saved.keep_awake_while_working);
+    toggle(&mut settings);
+    assert_eq!(calls(), [true, false, true, false, true]);
+
+    gui.feed(HostMessage::Sessions(vec![]));
+    assert_eq!(calls(), [true, false, true, false, true, false]);
+    gui.feed(HostMessage::Sessions(vec![info]));
+    cx.quit();
+    assert_eq!(
+        calls(),
+        [true, false, true, false, true, false, true, false]
+    );
 }
 
 #[gpui::test]
@@ -3070,6 +3203,110 @@ fn narrow_split_keeps_tab_bar_controls_separate(cx: &mut TestAppContext) {
     gui.bounds("tab-list-item-3");
 }
 
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn divider_minimum_keeps_tab_and_find_controls_visible(cx: &mut TestAppContext) {
+    let mut cx = TestAppContext::build_with_text_system(
+        cx.dispatcher.clone(),
+        cx.test_function_name(),
+        settings::tests::mac_text_system(),
+    );
+    let sessions = [session("one"), session("two")];
+    let mut gui = Gui::with_tabs(&mut cx, &sessions);
+    gui.click("split-right-1");
+    gui.click("tab-1");
+    gui.window.simulate_keystrokes("cmd-f");
+    gui.refresh();
+
+    let left = gui.bounds("pane-body-1");
+    let right = gui.bounds("pane-body-2");
+    let divider = point((left.right() + right.left()) / 2., left.center().y);
+    gui.drag(divider, point(left.left() + px(100.), divider.y));
+
+    gui.window.simulate_keystrokes("z");
+    gui.refresh();
+    assert!(gui.requests().into_iter().any(|request| matches!(
+        request,
+        ClientMessage::Find { session, query, step: FindStep::Refine }
+            if session == sessions[0].id && query == "z"
+    )));
+    gui.feed(HostMessage::FindResult {
+        session: sessions[0].id.clone(),
+        found: false,
+    });
+
+    let bar = gui.bounds("tab-bar-1");
+    assert_eq!(bar.size.width + crate::geometry::PANE_BORDER * 2., px(259.));
+    gui.assert_tab_revealed("tab-strip-1", "tab-1");
+    gui.assert_tab_revealed("tab-1", "close-tab-1");
+    for control in [
+        "tab-1",
+        "tab-list-1",
+        "new-tab-1",
+        "split-right-1",
+        "split-down-1",
+        "zoom-1",
+    ] {
+        let bounds = gui.bounds(control);
+        assert_eq!(bar.intersect(&bounds), bounds, "{control}: {bar:?}");
+    }
+
+    let body = gui.bounds("pane-body-1");
+    let find_bar = gui.bounds("find-bar-1");
+    let label = gui.bounds("find-not-found-1");
+    let buttons =
+        ["find-next-1", "find-previous-1", "find-close-1"].map(|selector| gui.bounds(selector));
+    gui.window.update(|window, cx| {
+        let theme = appearance::theme(cx);
+        let message = "Not found";
+        let style = gpui::TextStyle {
+            font_family: ".SystemUIFont".into(),
+            ..Default::default()
+        };
+        let text_width = window
+            .text_system()
+            .shape_line(
+                message.into(),
+                px(12.),
+                &[style.to_run(message.len())],
+                None,
+            )
+            .width;
+        assert!(
+            label.size.width >= text_width,
+            "Not found spans {:?}, but its shaped text needs {text_width:?}",
+            label.size.width
+        );
+        let scale = window.scale_factor();
+        let body = body.scale(scale);
+        let find_bar = find_bar.inset(px(1.)).scale(scale);
+        let field = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| {
+                quad.background == hsla(theme.terminal_background).into()
+                    && quad.bounds.top() > body.top()
+            })
+            .expect("the find field should be painted inside the pane body");
+        for bounds in [field.bounds, label.scale(scale)]
+            .into_iter()
+            .chain(buttons.map(|b| b.scale(scale)))
+        {
+            assert_eq!(body.intersect(&bounds), bounds);
+            assert_eq!(find_bar.intersect(&bounds), bounds);
+        }
+    });
+
+    gui.click("status-floating");
+    let frame = gui.bounds("floating-pane");
+    let edge = point(frame.right() - px(2.), frame.center().y);
+    assert!(frame.size.width > px(360.));
+    gui.drag(edge, edge - point(frame.size.width / 2., px(0.)));
+    assert_eq!(gui.bounds("floating-pane").size.width, px(360.));
+    drop(gui);
+    cx.quit();
+}
+
 #[gpui::test]
 fn tab_list_shows_different_tab_names_for_the_same_long_program(cx: &mut TestAppContext) {
     let state = StateDir::new();
@@ -3460,6 +3697,162 @@ fn dragging_tabs_between_the_floating_and_split_panes_preserves_the_sessions(
     assert_eq!(existing.top(), moved.top());
     assert!(existing.left() < moved.left());
     assert_session_moved(&gui, &floating_session.id);
+}
+
+#[gpui::test]
+fn title_bar_font_buttons_change_only_their_own_window_by_one_step(cx: &mut TestAppContext) {
+    let open = |cx: &mut TestAppContext, info: SessionInfo| {
+        let state = StateDir::new();
+        let mut workspace = state.load_layout();
+        assign_saved_sessions(&mut workspace, &[(TabId(1), &info.id)]);
+        state.store_layout(&workspace);
+        let mut gui = Gui::open(cx, state, true);
+        gui.feed(HostMessage::Sessions(vec![info]));
+        gui
+    };
+    let info = session("first-window");
+    let other_info = session("second-window");
+    let mut gui = open(cx, info.clone());
+    let mut other = open(cx, other_info.clone());
+    gui.requests();
+    other.requests();
+
+    let check_buttons = |gui: &mut Gui, other: &mut Gui, session_id: &SessionId| {
+        let font_size = gui.state.load_layout().font_size();
+        let other_size = other.state.load_layout().font_size();
+
+        for (selector, tooltip, expected_size) in [
+            (
+                "title-bar-smaller-text",
+                "tooltip-line-Smaller Text",
+                font_size - 1.,
+            ),
+            (
+                "title-bar-bigger-text",
+                "tooltip-line-Bigger Text",
+                font_size,
+            ),
+        ] {
+            let position = gui.bounds(selector).center();
+            gui.window
+                .simulate_mouse_move(position, None, Modifiers::none());
+            gui.refresh();
+            gui.advance_clock(Duration::from_millis(500));
+            gui.bounds(tooltip);
+            let focus = gui.window.update(|window, cx| {
+                let root = window.root::<Root>().unwrap().unwrap();
+                let focus = root.read(cx).focused_terminal_handle(cx).unwrap();
+                assert!(focus.is_focused(window));
+                focus
+            });
+            gui.click(selector);
+            assert!(gui.window.update(|window, _| focus.is_focused(window)));
+            gui.advance_clock(SAVE_DELAY);
+            other.refresh();
+            assert_eq!(gui.state.load_layout().font_size(), expected_size);
+            assert_eq!(other.state.load_layout().font_size(), other_size);
+            assert!(gui.requests().iter().any(|request| {
+                matches!(request, ClientMessage::Resize { session, .. } if session == session_id)
+            }));
+            assert!(
+                !other
+                    .requests()
+                    .iter()
+                    .any(|request| { matches!(request, ClientMessage::Resize { .. }) })
+            );
+        }
+    };
+    check_buttons(&mut gui, &mut other, &info.id);
+    check_buttons(&mut other, &mut gui, &other_info.id);
+}
+
+#[gpui::test]
+fn title_bar_font_buttons_do_not_start_window_moves_or_titlebar_double_clicks(
+    cx: &mut TestAppContext,
+) {
+    let mut gui = Gui::with_tabs(cx, &[session("title-bar")]);
+    let platform = Rc::new(RecordingPlatform::default());
+    cx.update(|cx| cx.set_global(AppPlatform(platform.clone())));
+    let bar = gui.bounds("title-bar").center();
+    let double_click = |gui: &mut Gui, position| {
+        let button = MouseButton::Left;
+        let modifiers = Modifiers::none();
+        gui.window.simulate_mouse_move(position, None, modifiers);
+        for click_count in [1, 2] {
+            gui.window.simulate_event(MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            });
+            gui.window.simulate_event(MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+            });
+            gui.refresh();
+        }
+    };
+    for selector in ["title-bar-smaller-text", "title-bar-bigger-text"] {
+        let center = gui.bounds(selector).center();
+        gui.click(selector);
+        gui.drag(center, bar);
+        double_click(&mut gui, center);
+        assert!(platform.0.borrow().is_empty(), "{selector}");
+    }
+
+    gui.drag(bar, bar + point(px(24.), px(0.)));
+    double_click(&mut gui, bar);
+    assert_eq!(
+        *platform.0.borrow(),
+        [
+            PlatformCall::StartWindowMove,
+            PlatformCall::TitlebarDoubleClick
+        ]
+    );
+}
+
+#[gpui::test]
+fn title_bar_text_stays_clear_of_font_buttons_in_windowed_and_fullscreen_layouts(
+    cx: &mut TestAppContext,
+) {
+    let mut info = session("title-bar");
+    let cwd = Path::new(START).join("long-folder-name-".repeat(8));
+    info.cwd = Some(cwd.clone());
+    info.git = Some(GitInfo {
+        root: cwd,
+        repo: "fief".into(),
+        worktree: None,
+        head: GitHead::Branch("feature/".to_owned() + &"long-branch-name-".repeat(8)),
+    });
+    let mut gui = Gui::with_tabs(cx, &[info]);
+    for fullscreen in [false, true] {
+        gui.window.update(|window, _| {
+            if fullscreen {
+                window.toggle_fullscreen();
+            }
+            assert_eq!(window.is_fullscreen(), fullscreen);
+        });
+        for width in [1200., 480.] {
+            gui.window.simulate_resize(size(px(width), px(720.)));
+            gui.refresh();
+            let bar = gui.bounds("title-bar");
+            let smaller = gui.bounds("title-bar-smaller-text");
+            let bigger = gui.bounds("title-bar-bigger-text");
+            assert_eq!(bar.right() - bigger.right(), px(8.));
+            assert!(smaller.right() <= bigger.left());
+            for button in [smaller, bigger] {
+                assert_eq!(bar.intersect(&button), button);
+                assert!(button.size.width >= px(26.) && button.size.height >= px(26.));
+            }
+            let folder = gui.bounds("title-bar-folder");
+            let branch = gui.bounds("title-bar-branch");
+            assert!(folder.right() <= branch.left());
+            assert!(branch.right() <= smaller.left());
+        }
+    }
 }
 
 #[gpui::test]
@@ -4329,7 +4722,9 @@ fn open_tab_tooltip_follows_the_restored_session(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn cached_session_chrome_updates_after_output_in_another_pane(cx: &mut TestAppContext) {
+fn cached_session_chrome_updates_after_output_in_another_pane() {
+    let (paint, mut cx) = PaintTracking::with_test_context();
+    let cx = &mut cx;
     let first = session("first");
     let mut second = session("second");
     let mut gui = Gui::with_split(cx, &first, &second);
@@ -4356,6 +4751,9 @@ fn cached_session_chrome_updates_after_output_in_another_pane(cx: &mut TestAppCo
         })
     };
     let before_output = painted_chrome(&mut gui);
+    let sidebar_tiles = paint.tiles(&mut gui, "session-second");
+    let tab_tiles = paint.tiles(&mut gui, "tab-2");
+    let status_tiles = paint.tiles(&mut gui, "status-line");
     let mut unchanged_display = second.clone();
     unchanged_display.pid += 1;
     gui.host
@@ -4371,9 +4769,9 @@ fn cached_session_chrome_updates_after_output_in_another_pane(cx: &mut TestAppCo
     gui.refresh();
     assert!(!before_output.is_empty());
     assert_eq!(painted_chrome(&mut gui), before_output);
-    assert!(gui.window.debug_bounds("session-second").is_none());
-    assert!(gui.window.debug_bounds("tab-2").is_none());
-    assert!(gui.window.debug_bounds("status-line").is_none());
+    assert_eq!(paint.tiles(&mut gui, "session-second"), sidebar_tiles);
+    assert_eq!(paint.tiles(&mut gui, "tab-2"), tab_tiles);
+    assert_eq!(paint.tiles(&mut gui, "status-line"), status_tiles);
 
     second.title = Some("new conversation".into());
     gui.host
@@ -4682,14 +5080,7 @@ fn settings_apply_the_maximum_refresh_rate_to_the_connected_host_and_working_bad
     });
     gui.feed(HostMessage::SessionChanged(Box::new(info)));
     let spinner = gui.bounds("working-spinner-14").center();
-    let settings_handle = cx.update(|cx| {
-        let main = cx.windows()[0];
-        settings::open(cx);
-        cx.windows()
-            .into_iter()
-            .find(|window| *window != main)
-            .unwrap()
-    });
+    let settings_handle = open_settings_window(cx);
     let mut settings = VisualTestContext::from_window(settings_handle, cx);
     settings.update(|window, cx| window.simulate_next_frame(cx));
     for selector in [
@@ -4750,7 +5141,9 @@ fn settings_apply_the_maximum_refresh_rate_to_the_connected_host_and_working_bad
 }
 
 #[gpui::test]
-fn working_badges_share_frames_with_output_in_another_pane(cx: &mut TestAppContext) {
+fn working_badges_share_frames_with_output_in_another_pane() {
+    let (paint, mut cx) = PaintTracking::with_test_context();
+    let cx = &mut cx;
     let mut first = session("working");
     let second = session("output");
     let mut gui = Gui::with_split(cx, &first, &second);
@@ -4781,6 +5174,8 @@ fn working_badges_share_frames_with_output_in_another_pane(cx: &mut TestAppConte
         .unwrap()
         .center();
     assert!(gui.window.debug_bounds("working-spinner-head-14").is_some());
+    let mut spinner_tiles = paint.tiles(&mut gui, "close-tab-1");
+    let mut previous_head = gui.bounds("working-spinner-head-14");
 
     let mut last_repaint = 0;
     for elapsed in (20..=1_200).step_by(20) {
@@ -4800,20 +5195,28 @@ fn working_badges_share_frames_with_output_in_another_pane(cx: &mut TestAppConte
             &[(&line, &[])],
         );
         assert_eq!(frames.get(), previous + 1, "output at {elapsed} ms");
-        let head = gui.window.debug_bounds("working-spinner-head-14");
+        let head = gui.window.debug_bounds("working-spinner-head-14").unwrap();
+        let tiles = paint.tiles(&mut gui, "close-tab-1");
         if elapsed - last_repaint >= 100 {
             let expected_step = elapsed / 100;
             let angle = std::f32::consts::TAU * expected_step as f32 / 12.;
-            let offset = head.unwrap().center() - spinner;
+            let offset = head.center() - spinner;
             let expected = point(px(4.9 * angle.sin()), px(-4.9 * angle.cos()));
             assert!(
                 (f32::from(offset.x - expected.x)).abs() < 1.
                     && (f32::from(offset.y - expected.y)).abs() < 1.,
                 "spinner at {elapsed} ms: {offset:?}, expected {expected:?}",
             );
+            assert_ne!(tiles, spinner_tiles, "spinner view at {elapsed} ms");
+            spinner_tiles = tiles;
+            previous_head = head;
             last_repaint = elapsed;
         } else {
-            assert!(head.is_none(), "spinner view repainted at {elapsed} ms");
+            assert_eq!(head, previous_head, "spinner moved at {elapsed} ms");
+            assert_eq!(
+                tiles, spinner_tiles,
+                "spinner view repainted at {elapsed} ms"
+            );
         }
     }
 
@@ -4870,7 +5273,9 @@ fn working_badges_at_five_hertz_keep_their_position_between_updates(cx: &mut Tes
 }
 
 #[gpui::test]
-fn working_badges_leave_unrelated_views_cached_and_accept_updates(cx: &mut TestAppContext) {
+fn working_badges_leave_unrelated_views_cached_and_accept_updates() {
+    let (paint, mut cx) = PaintTracking::with_test_context();
+    let cx = &mut cx;
     let mut first = session("first");
     first.status = Some(ProgramStatus {
         state: ProgramState::Working,
@@ -4914,18 +5319,21 @@ fn working_badges_leave_unrelated_views_cached_and_accept_updates(cx: &mut TestA
     assert!(gui.window.debug_bounds("terminal-link-hover").is_some());
     assert!(painted_background(&mut gui, cell_background));
 
-    gui.advance_clock(Duration::from_millis(100));
-    let new_head = gui.window.debug_bounds("working-spinner-head-14").unwrap();
-    assert_ne!(new_head, old_head);
-    for selector in [
+    let unchanged_tiles = [
         "session-second",
         "tab-bar-2",
         "status-line",
         "terminal-link-hover",
-    ] {
-        assert!(
-            gui.window.debug_bounds(selector).is_none(),
-            "{selector} was rendered"
+    ]
+    .map(|selector| (selector, paint.tiles(&mut gui, selector)));
+    gui.advance_clock(Duration::from_millis(100));
+    let new_head = gui.window.debug_bounds("working-spinner-head-14").unwrap();
+    assert_ne!(new_head, old_head);
+    for (selector, tiles) in unchanged_tiles {
+        assert_eq!(
+            paint.tiles(&mut gui, selector),
+            tiles,
+            "{selector} was repainted"
         );
     }
     assert!(painted_background(&mut gui, cell_background));
@@ -5998,7 +6406,9 @@ fn working_badges_pause_when_window_is_hidden_and_resume_when_visible(cx: &mut T
 }
 
 #[gpui::test]
-fn working_badges_rotate_in_tab_list_when_the_working_tab_is_clipped(cx: &mut TestAppContext) {
+fn working_badges_rotate_in_tab_list_when_the_working_tab_is_clipped() {
+    let (paint, mut cx) = PaintTracking::with_test_context();
+    let cx = &mut cx;
     let mut sessions: [_; 12] = std::array::from_fn(|index| session(&format!("session-{index}")));
     sessions[0].cwd = None;
     sessions[11].status = Some(ProgramStatus {
@@ -6022,9 +6432,10 @@ fn working_badges_rotate_in_tab_list_when_the_working_tab_is_clipped(cx: &mut Te
     gui.click("tab-list-1");
     let head = gui.bounds("working-spinner-head-14");
     assert!(gui.bounds("tab-list-item-12").contains(&head.center()));
+    let tab_bar_tiles = paint.tiles(&mut gui, "tab-bar-1");
     gui.advance_clock(Duration::from_millis(100));
     assert_ne!(gui.bounds("working-spinner-head-14"), head);
-    assert!(gui.window.debug_bounds("tab-bar-1").is_none());
+    assert_eq!(paint.tiles(&mut gui, "tab-bar-1"), tab_bar_tiles);
 
     let body = gui.bounds("pane-body-1").center();
     gui.window
@@ -6589,6 +7000,194 @@ fn new_tabs_use_the_start_folder_and_splits_use_the_active_tab_folder(cx: &mut T
 
 struct QuadCapture(Rc<RefCell<Vec<Quad>>>);
 
+struct PaintTracking {
+    _headless: HeadlessAppContext,
+    sprites: Rc<RefCell<Vec<gpui::MonochromeSprite>>>,
+}
+
+impl PaintTracking {
+    fn with_test_context() -> (Self, TestAppContext) {
+        let sprites = Rc::new(RefCell::new(Vec::new()));
+        let headless = HeadlessAppContext::with_platform(
+            Arc::new(PaintTrackingText),
+            Arc::new(crate::icons::IconAssets),
+            {
+                let sprites = sprites.clone();
+                move || {
+                    Ok(Some(Box::new(SpriteCapture {
+                        sprites: sprites.clone(),
+                        atlas: Arc::new(PaintTrackingAtlas::default()),
+                    })))
+                }
+            },
+        );
+        let mut cx = TestAppContext::single();
+        cx.app = headless.app.clone();
+        cx.background_executor = headless.background_executor().clone();
+        cx.foreground_executor = headless.foreground_executor().clone();
+        cx.dispatcher = cx
+            .foreground_executor
+            .dispatcher()
+            .as_test()
+            .unwrap()
+            .clone();
+        (
+            Self {
+                _headless: headless,
+                sprites,
+            },
+            cx,
+        )
+    }
+
+    fn tiles(&self, gui: &mut Gui, selector: &'static str) -> Vec<u32> {
+        let bounds = gui.window.debug_bounds(selector).unwrap();
+        let bounds = gui.window.update(|window, _| {
+            window.render_to_image().unwrap();
+            bounds.scale(window.scale_factor())
+        });
+        let mut tiles: Vec<_> = self
+            .sprites
+            .borrow()
+            .iter()
+            .filter_map(|sprite| {
+                let center = sprite.bounds.center();
+                (bounds.contains(&center) && sprite.content_mask.bounds.contains(&center))
+                    .then_some(sprite.tile.tile_id.0)
+            })
+            .collect();
+        assert!(!tiles.is_empty(), "{selector} has no painted tiles");
+        tiles.sort_unstable();
+        tiles
+    }
+}
+
+struct SpriteCapture {
+    sprites: Rc<RefCell<Vec<gpui::MonochromeSprite>>>,
+    atlas: Arc<PaintTrackingAtlas>,
+}
+
+impl PlatformHeadlessRenderer for SpriteCapture {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        _: Size<DevicePixels>,
+    ) -> gpui::Result<image::RgbaImage> {
+        self.sprites
+            .borrow_mut()
+            .clone_from(&scene.monochrome_sprites);
+        Ok(image::RgbaImage::default())
+    }
+
+    fn render_scene(&mut self, _: &Scene, _: Size<DevicePixels>) -> gpui::Result<()> {
+        Ok(())
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.atlas.clone()
+    }
+}
+
+struct PaintTrackingText;
+
+impl gpui::PlatformTextSystem for PaintTrackingText {
+    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> gpui::Result<()> {
+        NoopTextSystem.add_fonts(fonts)
+    }
+
+    fn all_font_names(&self) -> Vec<String> {
+        NoopTextSystem.all_font_names()
+    }
+
+    fn font_id(&self, descriptor: &gpui::Font) -> gpui::Result<gpui::FontId> {
+        NoopTextSystem.font_id(descriptor)
+    }
+
+    fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+        NoopTextSystem.font_metrics(font_id)
+    }
+
+    fn typographic_bounds(
+        &self,
+        font_id: gpui::FontId,
+        glyph_id: gpui::GlyphId,
+    ) -> gpui::Result<Bounds<f32>> {
+        NoopTextSystem.typographic_bounds(font_id, glyph_id)
+    }
+
+    fn advance(&self, font_id: gpui::FontId, glyph_id: gpui::GlyphId) -> gpui::Result<Size<f32>> {
+        NoopTextSystem.advance(font_id, glyph_id)
+    }
+
+    fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+        NoopTextSystem.glyph_for_char(font_id, ch)
+    }
+
+    fn glyph_raster_bounds(
+        &self,
+        _: &gpui::RenderGlyphParams,
+    ) -> gpui::Result<Bounds<DevicePixels>> {
+        Ok(Bounds::new(
+            point(DevicePixels(0), DevicePixels(-1)),
+            size(DevicePixels(1), DevicePixels(1)),
+        ))
+    }
+
+    fn rasterize_glyph(
+        &self,
+        _: &gpui::RenderGlyphParams,
+        bounds: Bounds<DevicePixels>,
+    ) -> gpui::Result<(Size<DevicePixels>, Vec<u8>)> {
+        Ok((bounds.size, vec![255]))
+    }
+
+    fn layout_line(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[gpui::FontRun],
+    ) -> gpui::LineLayout {
+        NoopTextSystem.layout_line(text, font_size, runs)
+    }
+
+    fn recommended_rendering_mode(
+        &self,
+        font_id: gpui::FontId,
+        font_size: Pixels,
+    ) -> gpui::TextRenderingMode {
+        NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+    }
+}
+
+#[derive(Default)]
+struct PaintTrackingAtlas(AtomicU32);
+
+impl PlatformAtlas for PaintTrackingAtlas {
+    fn get_or_insert_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> gpui::Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+    ) -> gpui::Result<Option<AtlasTile>> {
+        Ok(build()?.map(|(size, _)| AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: key.texture_kind(),
+            },
+            tile_id: gpui::TileId(self.0.fetch_add(1, Ordering::Relaxed)),
+            padding: 0,
+            bounds: Bounds::new(Point::default(), size),
+        }))
+    }
+
+    fn remove(&self, _: &AtlasKey) {}
+
+    fn remove_where(&self, _: &mut dyn FnMut(&AtlasKey) -> bool) {}
+
+    fn texture_bytes(&self, _: AtlasTextureId) -> usize {
+        0
+    }
+}
+
 impl PlatformHeadlessRenderer for QuadCapture {
     fn render_scene_to_image(
         &mut self,
@@ -6614,13 +7213,19 @@ struct NoSprites;
 impl PlatformAtlas for NoSprites {
     fn get_or_insert_with<'a>(
         &self,
-        _: &AtlasKey,
+        _: AtlasKey,
         _: &mut dyn FnMut() -> gpui::Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> gpui::Result<Option<AtlasTile>> {
         Ok(None)
     }
 
     fn remove(&self, _: &AtlasKey) {}
+
+    fn remove_where(&self, _: &mut dyn FnMut(&AtlasKey) -> bool) {}
+
+    fn texture_bytes(&self, _: AtlasTextureId) -> usize {
+        0
+    }
 }
 
 #[test]
@@ -6639,10 +7244,10 @@ fn dragging_over_a_floating_body_edge_highlights_the_full_body() {
     let captured = Rc::new(RefCell::new(Vec::new()));
     let mut cx = HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), {
         let captured = captured.clone();
-        move || Some(Box::new(QuadCapture(captured.clone())))
+        move || Ok(Some(Box::new(QuadCapture(captured.clone()))))
     });
     let (connect_host, _host) = MemoryHost::pair();
-    let main = cx.update(|cx| open_main_window(cx, &state, false, connect_host));
+    let main = open_headless_main_window(&mut cx, &state, connect_host);
     cx.run_until_parked();
     let scale = cx
         .update_window(main.into(), |_, window, _| window.scale_factor())
@@ -6659,7 +7264,8 @@ fn dragging_over_a_floating_body_edge_highlights_the_full_body() {
         })
         .map(|quad| quad.bounds)
         .collect();
-    bars.sort_by_key(|bounds| bounds.top());
+    bars.sort_by_key(|bounds| (bounds.top(), bounds.left(), bounds.size.width));
+    bars.dedup();
     let [split, floating] = bars.as_slice() else {
         panic!("expected two tab bars, got {bars:?}");
     };
@@ -6753,10 +7359,10 @@ fn tab_strip_paints_a_shadow_only_at_the_hidden_edge_in_each_appearance() {
     let captured = Rc::new(RefCell::new(Vec::new()));
     let mut cx = HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), {
         let captured = captured.clone();
-        move || Some(Box::new(QuadCapture(captured.clone())))
+        move || Ok(Some(Box::new(QuadCapture(captured.clone()))))
     });
     let (connect_host, _host) = MemoryHost::pair();
-    let main = cx.update(|cx| open_main_window(cx, &state, false, connect_host));
+    let main = open_headless_main_window(&mut cx, &state, connect_host);
     cx.update_window(main.into(), |_, window, cx| {
         window.resize(size(px(640.), px(720.)));
         window.bounds_changed(cx);
@@ -6796,11 +7402,12 @@ fn tab_strip_paints_a_shadow_only_at_the_hidden_edge_in_each_appearance() {
             let direction = if hidden_left { -2000. } else { 2000. };
             cx.update_window(main.into(), |_, window, cx| {
                 window.dispatch_event(
-                    PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    PlatformInput::Scroll(ScrollEvent {
                         position,
                         delta: ScrollDelta::Pixels(point(px(direction), px(0.))),
                         modifiers: Modifiers::none(),
                         touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Pointer,
                     }),
                     cx,
                 );
@@ -6851,10 +7458,10 @@ fn selecting_an_accent_swatch_repaints_only_the_focused_pane_border_and_saves_on
     let captured = Rc::new(RefCell::new(Vec::new()));
     let mut cx = HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), {
         let captured = captured.clone();
-        move || Some(Box::new(QuadCapture(captured.clone())))
+        move || Ok(Some(Box::new(QuadCapture(captured.clone()))))
     });
     let (connect_host, _host) = MemoryHost::pair();
-    let main = cx.update(|cx| open_main_window(cx, &state, false, connect_host));
+    let main = open_headless_main_window(&mut cx, &state, connect_host);
     cx.run_until_parked();
 
     let painted_quads = |cx: &mut HeadlessAppContext, handle: AnyWindowHandle| {
@@ -6869,23 +7476,44 @@ fn selecting_an_accent_swatch_repaints_only_the_focused_pane_border_and_saves_on
     let (before, scale, viewport) = painted_quads(&mut cx, main.into());
     let pane_border = crate::geometry::PANE_BORDER.scale(scale);
     let focused_pane_border = |quads: Vec<Quad>| {
-        let mut borders = quads.into_iter().filter(|quad| {
-            quad.bounds.size.width > (viewport.width / 4.).scale(scale)
-                && quad.bounds.size.height > (viewport.height / 4.).scale(scale)
-                && quad.border_widths.top == pane_border
-                && quad.border_widths.left == pane_border
-                && !quad.border_color.is_transparent()
-        });
-        let focused = borders
-            .next()
-            .expect("the focused pane border should be painted");
+        let borders: Vec<_> = quads
+            .into_iter()
+            .filter(|quad| {
+                quad.bounds.size.width > (viewport.width / 4.).scale(scale)
+                    && quad.bounds.size.height > (viewport.height / 4.).scale(scale)
+                    && !quad.border_color.is_transparent()
+            })
+            .collect();
+        let [top, bottom, left, right] = borders.as_slice() else {
+            panic!("expected only the focused pane's four border strips, got {borders:?}");
+        };
+        let focused = *top;
         assert!(focused.bounds.center().x < (viewport.width / 2.).scale(scale));
-        for border in borders {
+        let bounds = focused.bounds;
+        let inner_top = bounds.top() + pane_border;
+        let inner_bottom = bounds.bottom() - pane_border;
+        let strips = [
+            Bounds::from_corners(bounds.origin, point(bounds.right(), inner_top)),
+            Bounds::from_corners(point(bounds.left(), inner_bottom), bounds.bottom_right()),
+            Bounds::from_corners(
+                point(bounds.left(), inner_top),
+                point(bounds.left() + pane_border, inner_bottom),
+            ),
+            Bounds::from_corners(
+                point(bounds.right() - pane_border, inner_top),
+                point(bounds.right(), inner_bottom),
+            ),
+        ];
+        for border in [top, bottom, left, right] {
             assert_eq!(
                 border.bounds, focused.bounds,
                 "the unfocused split pane should have no visible border"
             );
             assert_eq!(border.border_color, focused.border_color);
+            assert_eq!(border.background, focused.border_color.into());
+        }
+        for strip in strips {
+            assert!(borders.iter().any(|quad| quad.content_mask.bounds == strip));
         }
         focused
     };
@@ -6893,8 +7521,9 @@ fn selecting_an_accent_swatch_repaints_only_the_focused_pane_border_and_saves_on
     let theme = Appearance::Dark.theme();
     assert_eq!(focused.border_color, hsla(theme.accent));
 
+    cx.update(settings::open);
+    cx.run_until_parked();
     let settings = cx.update(|cx| {
-        settings::open(cx);
         cx.windows()
             .into_iter()
             .find(|window| *window != main.into())
@@ -7507,15 +8136,14 @@ fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_reposit
     assign_saved_sessions(&mut workspace, &[(TabId(1), &session.id)]);
     state.store_layout(&workspace);
     let (connect_host, host) = MemoryHost::pair();
-    let main = cx.update(|cx| {
-        let main = open_main_window(cx, &state, false, connect_host);
+    let main = open_main_window(cx, &state, false, connect_host);
+    cx.update(|cx| {
         cx.global_mut::<SettingsGlobal>()
             .0
             .caches
             .search_folders
             .push(home.clone());
         crate::developer_caches::initialize(main, CacheTools::new(home, Vec::new()), cx);
-        main
     });
     let main_window: AnyWindowHandle = main.into();
     host.send(HostMessage::Sessions(vec![session.clone()]));
@@ -7610,10 +8238,10 @@ fn cache_window(cx: &mut TestAppContext, main: AnyWindowHandle) -> VisualTestCon
 fn settings_window_stays_single_when_it_receives_open_settings(cx: &mut TestAppContext) {
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
-    let main = cx.update(|cx| {
+    cx.update(|cx| {
         cx.on_action(|_: &OpenSettings, cx| settings::open(cx));
-        open_main_window(cx, &state, false, connect_host).into()
     });
+    let main = open_main_window(cx, &state, false, connect_host).into();
 
     cx.dispatch_action(main, OpenSettings);
     let windows = cx.windows();
@@ -7633,15 +8261,15 @@ fn settings_window_stays_single_when_it_receives_open_settings(cx: &mut TestAppC
 fn cache_window_stays_single_when_it_receives_review_caches(cx: &mut TestAppContext) {
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
-    let main = cx.update(|cx| {
-        let main = open_main_window(cx, &state, false, connect_host);
+    let main = open_main_window(cx, &state, false, connect_host);
+    cx.update(|cx| {
         crate::developer_caches::initialize(
             main,
             fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
             cx,
         );
-        main.into()
     });
+    let main = main.into();
 
     cx.dispatch_action(main, ReviewCaches);
     let windows = cx.windows();
@@ -7661,25 +8289,18 @@ fn cache_window_stays_single_when_it_receives_review_caches(cx: &mut TestAppCont
 fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppContext) {
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
-    let main = cx.update(|cx| {
-        let main = open_main_window(cx, &state, false, connect_host);
+    let main = open_main_window(cx, &state, false, connect_host);
+    cx.update(|cx| {
         crate::developer_caches::initialize(
             main,
             fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
             cx,
         );
-        main.into()
     });
+    let main = main.into();
     cx.dispatch_action(main, crate::actions::ReviewCaches);
     let mut cache = cache_window(cx, main);
-    let settings_handle = cx.update(|cx| {
-        let windows = cx.windows();
-        settings::open(cx);
-        cx.windows()
-            .into_iter()
-            .find(|window| !windows.contains(window))
-            .expect("the Settings window should open")
-    });
+    let settings_handle = open_settings_window(cx);
     let mut settings = VisualTestContext::from_window(settings_handle, cx);
     let click = |cache: &mut VisualTestContext, selector| {
         let point = cache.debug_bounds(selector).unwrap().center();
@@ -7746,14 +8367,8 @@ fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppCont
 fn enabling_automatic_trash_empty_saves_the_visible_period(cx: &mut TestAppContext) {
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
-    let handle = cx.update(|cx| {
-        let main = open_main_window(cx, &state, false, connect_host).into();
-        settings::open(cx);
-        cx.windows()
-            .into_iter()
-            .find(|window| *window != main)
-            .unwrap()
-    });
+    open_main_window(cx, &state, false, connect_host);
+    let handle = open_settings_window(cx);
     let mut settings = VisualTestContext::from_window(handle, cx);
     let frame = |settings: &mut VisualTestContext| {
         settings.run_until_parked();
@@ -7809,18 +8424,14 @@ fn trash_deletion_failure_and_read_permission_have_distinct_settings_messages(
 
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
-    let handle = cx.update(|cx| {
-        let main = open_main_window(cx, &state, false, connect_host).into();
+    open_main_window(cx, &state, false, connect_host);
+    cx.update(|cx| {
         cx.set_global(TrashCleanup::new(Arc::new(|_, _, _| {
             TrashReport::default()
         })));
-        settings::open(cx);
-        cx.global_mut::<SettingsGlobal>().0.trash.automatic = true;
-        cx.windows()
-            .into_iter()
-            .find(|window| *window != main)
-            .unwrap()
     });
+    let handle = open_settings_window(cx);
+    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.trash.automatic = true);
     let mut view = VisualTestContext::from_window(handle, cx);
     view.simulate_resize(size(px(560.), px(1200.)));
     for (report, failure, full_disk_access_denied) in [
@@ -7883,8 +8494,8 @@ fn trash_permission_denial_offers_full_disk_access_settings_in_both_windows(
 
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
-    let (main, settings_handle) = cx.update(|cx| {
-        let main = open_main_window(cx, &state, false, connect_host);
+    let main = open_main_window(cx, &state, false, connect_host);
+    cx.update(|cx| {
         crate::developer_caches::initialize(
             main,
             fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
@@ -7895,15 +8506,9 @@ fn trash_permission_denial_offers_full_disk_access_settings_in_both_windows(
             ..TrashReport::default()
         })));
         cx.global_mut::<SettingsGlobal>().0.trash.automatic = true;
-        settings::open(cx);
-        let main = main.into();
-        let settings = cx
-            .windows()
-            .into_iter()
-            .find(|window| *window != main)
-            .unwrap();
-        (main, settings)
     });
+    let main = main.into();
+    let settings_handle = open_settings_window(cx);
     let mut settings = VisualTestContext::from_window(settings_handle, cx);
     cx.run_until_parked();
     assert_eq!(cx.opened_url(), None);
@@ -7925,11 +8530,12 @@ fn trash_permission_denial_offers_full_disk_access_settings_in_both_windows(
 fn scroll_settings_to_bottom(settings: &mut VisualTestContext) {
     settings.run_until_parked();
     settings.update(|window, cx| window.simulate_next_frame(cx));
-    settings.simulate_event(ScrollWheelEvent {
+    settings.simulate_event(ScrollEvent {
         position: point(px(10.), px(100.)),
         delta: ScrollDelta::Lines(point(0., -200.)),
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
     });
     settings.run_until_parked();
     settings.update(|window, cx| window.simulate_next_frame(cx));
@@ -7967,8 +8573,8 @@ fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
     let (connect_host, _host) = MemoryHost::pair();
     let scans = Arc::new(AtomicUsize::new(0));
     let full_disk_access_denied = Arc::new(AtomicBool::new(true));
-    let (main, handle) = cx.update(|cx| {
-        let main = open_main_window(cx, &state, false, connect_host).into();
+    let main = open_main_window(cx, &state, false, connect_host).into();
+    cx.update(|cx| {
         let scans = scans.clone();
         let full_disk_access_denied = full_disk_access_denied.clone();
         cx.set_global(TrashCleanup::new(Arc::new(move |_, _, _| {
@@ -7980,14 +8586,8 @@ fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
                 ..TrashReport::default()
             }
         })));
-        settings::open(cx);
-        let handle = cx
-            .windows()
-            .into_iter()
-            .find(|window| *window != main)
-            .unwrap();
-        (main, handle)
     });
+    let handle = open_settings_window(cx);
     let mut view = VisualTestContext::from_window(handle, cx);
     view.simulate_resize(size(px(560.), px(1200.)));
     view.run_until_parked();
@@ -8058,15 +8658,15 @@ fn review_caches_notification_response_opens_the_cache_window(cx: &mut TestAppCo
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
     let (send, receive) = async_channel::unbounded();
-    let main = cx.update(|cx| {
-        let main = open_main_window_with_responses(cx, &state, false, connect_host, receive);
+    let main = open_main_window_with_responses(cx, &state, false, connect_host, receive);
+    cx.update(|cx| {
         crate::developer_caches::initialize(
             main,
             fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
             cx,
         );
-        main.into()
     });
+    let main = main.into();
     send.try_send(NotificationResponse::ReviewCaches).unwrap();
     cx.run_until_parked();
     let mut cache = cache_window(cx, main);

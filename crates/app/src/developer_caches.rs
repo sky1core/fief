@@ -223,7 +223,7 @@ async fn delete_candidates(
     report
 }
 
-struct CacheWindow(WindowHandle<CacheView>);
+struct CacheWindow(Option<WindowHandle<CacheView>>);
 
 impl Global for CacheWindow {}
 
@@ -231,7 +231,10 @@ pub(crate) fn open(cx: &mut App) {
     if cx.try_global::<CacheApp>().is_none() {
         return;
     }
-    if let Some(handle) = cx.try_global::<CacheWindow>().map(|window| window.0)
+    if let Some(CacheWindow(None)) = cx.try_global::<CacheWindow>() {
+        return;
+    }
+    if let Some(handle) = cx.try_global::<CacheWindow>().and_then(|window| window.0)
         && cx.windows().contains(&handle.into())
     {
         cx.defer(move |cx| {
@@ -242,6 +245,7 @@ pub(crate) fn open(cx: &mut App) {
         return;
     }
     let bounds = Bounds::centered(None, size(px(660.), px(480.)), cx);
+    cx.set_global(CacheWindow(None));
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -275,13 +279,20 @@ pub(crate) fn open(cx: &mut App) {
             })
         },
     );
-    match opened {
-        Ok(handle) => {
-            cx.set_global(CacheWindow(handle));
-            crate::trash_cleanup::check_now(cx);
-        }
-        Err(error) => eprintln!("Fief: could not open the cache cleanup window: {error}"),
-    }
+    cx.spawn(async move |cx| {
+        let opened = opened.await;
+        cx.update(|cx| match opened {
+            Ok(handle) => {
+                cx.set_global(CacheWindow(Some(handle)));
+                crate::trash_cleanup::check_now(cx);
+            }
+            Err(error) => {
+                cx.remove_global::<CacheWindow>();
+                eprintln!("Fief: could not open the cache cleanup window: {error}");
+            }
+        });
+    })
+    .detach();
 }
 
 #[derive(PartialEq, Eq)]

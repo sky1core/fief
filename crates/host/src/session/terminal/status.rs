@@ -2,7 +2,7 @@ use base64::{
     Engine, alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
-use fief_core::protocol::{BlockKind, ProgramState, ProgramStatus};
+use fief_core::protocol::{BlockKind, ProgramState, ProgramStatus, SessionInfo};
 use fief_external::notifications::Notification;
 const MAX_RECORDS: usize = 64;
 const NOTIFICATION_TITLE_LIMIT: usize = 80;
@@ -241,6 +241,21 @@ impl Statuses {
         self.records.iter().any(is_active)
     }
 
+    pub(super) fn has_working(&self) -> bool {
+        self.records
+            .iter()
+            .any(|record| record.state == ProgramState::Working)
+    }
+
+    pub(super) fn store_in(&self, info: &mut SessionInfo) -> bool {
+        let status = self.aggregate();
+        let working = self.has_working() && info.exit.is_none();
+        let changed = info.status != status || info.working != working;
+        info.status = status;
+        info.working = working;
+        changed
+    }
+
     pub(super) fn has_active_group(&self) -> bool {
         self.records
             .iter()
@@ -334,6 +349,8 @@ fn rank(state: ProgramState, seen: bool) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::tests::info;
+    use fief_core::protocol::ExitInfo;
     use fief_external::terminal::{Scanner, Sequence};
 
     fn scan_all(chunks: &[&[u8]]) -> Vec<(usize, usize, Sequence)> {
@@ -733,6 +750,50 @@ mod tests {
         assert_eq!(records.aggregate().unwrap().state, ProgramState::Attention);
         records.mark_seen();
         assert_eq!(records.aggregate().unwrap().state, ProgramState::Working);
+    }
+
+    #[test]
+    fn working_records_persist_under_attention_and_blocked_statuses() {
+        let mut records = statuses(&["state=working:id=first"]);
+        assert!(records.record_bell());
+        assert_eq!(records.aggregate().unwrap().state, ProgramState::Attention);
+        assert!(records.has_working());
+
+        records.apply(parse_report(b"state=blocked:id=second").unwrap(), None);
+        assert_eq!(records.aggregate().unwrap().state, ProgramState::Blocked);
+        assert!(records.has_working());
+
+        records.apply(parse_report(b"state=clear:id=first").unwrap(), None);
+        assert_eq!(records.aggregate().unwrap().state, ProgramState::Blocked);
+        assert!(!records.has_working());
+    }
+
+    #[test]
+    fn storing_status_detects_working_changes_under_attention() {
+        let mut records = statuses(&["state=working:id=first"]);
+        assert!(records.record_bell());
+        let mut info = info();
+        assert!(records.store_in(&mut info));
+        assert!(info.working);
+        assert_eq!(info.status.as_ref().unwrap().state, ProgramState::Attention);
+        let attention = info.status.clone();
+
+        assert!(records.apply(parse_report(b"state=clear:id=first").unwrap(), None));
+        assert!(records.store_in(&mut info));
+        assert_eq!(info.status, attention);
+        assert!(!info.working);
+    }
+
+    #[test]
+    fn storing_status_clears_working_after_exit() {
+        let records = statuses(&["state=working"]);
+        let mut info = info();
+        assert!(records.store_in(&mut info));
+        assert!(info.working);
+
+        info.exit = Some(ExitInfo::Code(0));
+        assert!(records.store_in(&mut info));
+        assert!(!info.working);
     }
 
     #[test]

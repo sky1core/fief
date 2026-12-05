@@ -482,15 +482,11 @@ impl Session {
             self.write_pty(mem::take(&mut out.pty));
             (out.info_changed || out.clear_command_metadata) && {
                 let mut info = lock(&self.info);
-                let status = emulator.statuses.aggregate();
                 let title_changed = info.title != emulator.title;
-                let status_changed = info.status != status;
+                let status_changed = emulator.statuses.store_in(&mut info);
                 let mut changed = title_changed || status_changed;
                 if title_changed {
                     info.title.clone_from(&emulator.title);
-                }
-                if status_changed {
-                    info.status = status;
                 }
                 if out.clear_command_metadata {
                     lock(&self.conversation).take();

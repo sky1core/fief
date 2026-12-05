@@ -336,6 +336,7 @@ impl Root {
     }
 
     pub(super) fn system_quit(&mut self, cx: &Context<Self>) -> impl Future<Output = ()> + use<> {
+        self.host_sessions.clear_working_sessions(cx);
         let state = self.quit_state();
         let written = if state.shutdown_started() {
             self.quit.shutdown_written.take()

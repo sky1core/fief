@@ -26,7 +26,7 @@ use gpui::{
     App, Bounds, ClipboardEntry, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, HoverListenerMode, InteractiveElement, IntoElement,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString, Size,
+    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, Size,
     StatefulInteractiveElement, Styled, Task, UTF16Selection, Window, canvas, div, font, point, px,
     size,
 };
@@ -201,8 +201,9 @@ impl TerminalPane {
                     cx.notify();
                 }
             }),
-            cx.intercept_keystrokes(move |_, window, cx| {
-                if terminal_focus.is_focused(window)
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if !event.keystroke.is_modifier_key()
+                    && terminal_focus.is_focused(window)
                     && let Some(pane) = pane.upgrade()
                 {
                     pane.update(cx, |pane, _| pane.cancel_pending_link_menu());
@@ -967,7 +968,7 @@ impl TerminalPane {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, _: &mut Context<Self>) {
         let Some(metrics) = self.metrics else { return };
         let decision = self.mouse.wheel(
             input::scroll_lines(event.delta, metrics.cell_height),
@@ -1148,7 +1149,7 @@ impl Render for TerminalPane {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(
                 canvas(
                     move |bounds, window, cx| {

@@ -85,7 +85,8 @@ mod tests {
                 ("end", ScrollRequest::Bottom),
             ] {
                 let binding = format!("{modifier}-{name}");
-                let keystroke = Keystroke::parse(&binding).unwrap();
+                let keystroke =
+                    Keystroke::parse_with_os(&binding, gpui::OperatingSystem::Mac).unwrap();
                 let key = key(&keystroke);
                 assert_eq!(
                     scroll_from_key(&key, TerminalMode::empty()),

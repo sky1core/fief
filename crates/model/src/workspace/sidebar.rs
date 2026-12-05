@@ -283,6 +283,7 @@ mod tests {
             process: None,
             shell: "zsh".into(),
             status: None,
+            working: false,
             exit: None,
             resume: None,
         }

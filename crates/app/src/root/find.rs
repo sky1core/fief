@@ -235,6 +235,7 @@ impl Root {
             })
         };
         div()
+            .debug_selector(|| format!("find-bar-{}", id.0))
             .w_full()
             .max_w(px(320.))
             .occlude()
@@ -257,6 +258,7 @@ impl Root {
             .when(not_found, |bar| {
                 bar.child(
                     div()
+                        .debug_selector(|| format!("find-not-found-{}", id.0))
                         .min_w_0()
                         .truncate()
                         .text_color(hsla(theme.error))

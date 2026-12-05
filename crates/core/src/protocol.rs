@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LINK_BYTES: usize = 4096;
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
@@ -276,6 +276,7 @@ pub struct SessionInfo {
     pub process: Option<String>,
     pub shell: String,
     pub status: Option<ProgramStatus>,
+    pub working: bool,
     pub exit: Option<ExitInfo>,
     pub resume: Option<Resume>,
 }

@@ -143,6 +143,7 @@ mod tests {
                 progress: None,
                 seen,
             }),
+            working: false,
             exit: None,
             resume: None,
         }

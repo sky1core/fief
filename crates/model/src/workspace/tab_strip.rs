@@ -192,6 +192,7 @@ mod tests {
                 progress: None,
                 seen,
             }),
+            working: false,
             exit,
             resume: None,
         }
