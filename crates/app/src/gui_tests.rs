@@ -6796,7 +6796,10 @@ fn dragging_nested_dividers_resizes_only_the_target_split(cx: &mut TestAppContex
     let inner_ratio = 0.375;
     let [left, top, _] = check_panes(&mut gui, 0.5, 0.5);
     let from = point((left.right() + top.left()) / 2., top.center().y);
-    let to = point(area.left() + area.size.width * outer_ratio, from.y);
+    let to = point(
+        area.left() + area.size.width * outer_ratio + divider / 2.,
+        from.y,
+    );
     gui.drag(from, to);
     assert_eq!(gui.terminal_requests(), [], "outer divider input");
     let (outer, inner) = saved_ratios(&mut gui);
@@ -6805,7 +6808,10 @@ fn dragging_nested_dividers_resizes_only_the_target_split(cx: &mut TestAppContex
 
     let [_, top, bottom] = check_panes(&mut gui, outer_ratio, 0.5);
     let from = point(top.center().x, (top.bottom() + bottom.top()) / 2.);
-    let to = point(from.x, area.top() + area.size.height * inner_ratio);
+    let to = point(
+        from.x,
+        area.top() + area.size.height * inner_ratio + divider / 2.,
+    );
     gui.drag(from, to);
     assert_eq!(gui.terminal_requests(), [], "inner divider input");
     let (outer_after, inner) = saved_ratios(&mut gui);
@@ -6821,7 +6827,7 @@ fn dragging_nested_dividers_resizes_only_the_target_split(cx: &mut TestAppContex
     let inner_ratio = 0.45;
     let to = point(
         sidebar.center().x,
-        area.top() + area.size.height * inner_ratio,
+        area.top() + area.size.height * inner_ratio + divider / 2.,
     );
     assert!(gui.bounds("floating-pane").contains(&to));
     gui.drag(from, to);
@@ -6831,6 +6837,120 @@ fn dragging_nested_dividers_resizes_only_the_target_split(cx: &mut TestAppContex
         "inner divider input over the sidebar"
     );
     check_panes(&mut gui, outer_ratio, inner_ratio);
+}
+
+#[gpui::test]
+fn nested_divider_drag_follows_the_pointer_and_restores_the_ancestor(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    workspace.sidebar_visible = false;
+    let middle = workspace
+        .split(PaneId(1), Axis::Horizontal, START.into())
+        .unwrap();
+    workspace
+        .split(middle, Axis::Horizontal, START.into())
+        .unwrap();
+    let sessions = [session("left"), session("middle"), session("right")];
+    assign_saved_sessions(
+        &mut workspace,
+        &[
+            (TabId(1), &sessions[0].id),
+            (TabId(2), &sessions[1].id),
+            (TabId(3), &sessions[2].id),
+        ],
+    );
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, false);
+    gui.feed(HostMessage::Sessions(sessions.to_vec()));
+    let pane_bounds = |gui: &mut Gui| {
+        ["pane-body-1", "pane-body-2", "pane-body-3"].map(|selector| gui.bounds(selector))
+    };
+    let before = pane_bounds(&mut gui);
+    let from = point(
+        (before[1].right() + before[2].left()) / 2.,
+        before[1].center().y,
+    );
+    let pushed = from - point(px(80.), px(0.));
+    let modifiers = Modifiers::none();
+    gui.window.simulate_mouse_move(from, None, modifiers);
+    gui.window
+        .simulate_mouse_down(from, MouseButton::Left, modifiers);
+    gui.window
+        .simulate_mouse_move(pushed, MouseButton::Left, modifiers);
+    gui.refresh();
+    let after_push = pane_bounds(&mut gui);
+    assert!(after_push[0].right() < before[0].right() - px(10.));
+    assert!(((after_push[1].right() + after_push[2].left()) / 2. - pushed.x).abs() < px(1.));
+    assert_eq!(after_push[2].right(), before[2].right());
+
+    gui.window
+        .simulate_mouse_move(pushed, MouseButton::Left, modifiers);
+    gui.refresh();
+    assert_eq!(pane_bounds(&mut gui), after_push);
+
+    gui.window
+        .simulate_mouse_move(from, MouseButton::Left, modifiers);
+    gui.refresh();
+    assert_eq!(pane_bounds(&mut gui), before);
+
+    gui.window
+        .simulate_mouse_up(from, MouseButton::Left, modifiers);
+    gui.refresh();
+    assert_eq!(pane_bounds(&mut gui), before);
+}
+
+#[gpui::test]
+fn keyboard_divider_movement_ends_an_active_mouse_drag(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let top = workspace
+        .split(PaneId(1), Axis::Horizontal, START.into())
+        .unwrap();
+    workspace.split(top, Axis::Vertical, START.into()).unwrap();
+    let sessions = [session("left"), session("top"), session("bottom")];
+    assign_saved_sessions(
+        &mut workspace,
+        &[
+            (TabId(1), &sessions[0].id),
+            (TabId(2), &sessions[1].id),
+            (TabId(3), &sessions[2].id),
+        ],
+    );
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, false);
+    gui.feed(HostMessage::Sessions(sessions.to_vec()));
+    gui.click("tab-3");
+    let pane_bounds = |gui: &mut Gui| {
+        ["pane-body-1", "pane-body-2", "pane-body-3"].map(|selector| gui.bounds(selector))
+    };
+    let [left, top, _] = pane_bounds(&mut gui);
+    let from = point((left.right() + top.left()) / 2., top.center().y);
+    let dragged = from - point(px(40.), px(0.));
+    let modifiers = Modifiers::none();
+    gui.window.simulate_mouse_move(from, None, modifiers);
+    gui.window
+        .simulate_mouse_down(from, MouseButton::Left, modifiers);
+    gui.window
+        .simulate_mouse_move(dragged, MouseButton::Left, modifiers);
+    gui.refresh();
+    let [dragged_left, dragged_top, _] = pane_bounds(&mut gui);
+    assert!(dragged_left.right() < left.right() - px(20.));
+
+    gui.window.simulate_keystrokes("ctrl-cmd-up");
+    gui.refresh();
+    let after_key = pane_bounds(&mut gui);
+    assert_eq!(after_key[0], dragged_left);
+    assert!(after_key[1].bottom() < dragged_top.bottom() - px(10.));
+
+    gui.window
+        .simulate_mouse_move(from, MouseButton::Left, modifiers);
+    gui.refresh();
+    assert_eq!(pane_bounds(&mut gui), after_key);
+
+    gui.window
+        .simulate_mouse_up(from, MouseButton::Left, modifiers);
 }
 
 #[gpui::test]

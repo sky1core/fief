@@ -9,8 +9,10 @@ use crate::{
     geometry::{divider_position, gpui_bounds, model_edge, model_point, model_size},
 };
 use fief_model::workspace::{
-    DIVIDER_THICKNESS, floating::FloatingFrame, split::Axis, split::Direction, split::Node,
-    split::NodePath, tabs::PaneId, tabs::TabId,
+    DIVIDER_THICKNESS,
+    floating::FloatingFrame,
+    split::{Axis, Direction, DividerDrag, Node, NodePath},
+    tabs::{PaneId, TabId},
 };
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, CursorStyle, DispatchPhase, DragMoveEvent,
@@ -18,16 +20,7 @@ use gpui::{
     ParentElement, Pixels, Point, ResizeEdge, SharedString, Size, Styled, Window, canvas, div,
     prelude::FluentBuilder, px,
 };
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    rc::Rc,
-};
-
-struct DividerDrag {
-    path: NodePath,
-    axis: Axis,
-}
+use std::{cell::Cell, rc::Rc};
 
 struct FloatingDrag {
     start: Point<Pixels>,
@@ -39,30 +32,31 @@ struct FloatingDrag {
 pub(super) struct DragState {
     drag: Option<DividerDrag>,
     floating_drag: Option<FloatingDrag>,
-    split_bounds: Rc<RefCell<HashMap<NodePath, Bounds<Pixels>>>>,
+    split_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     floating_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     body_size: Rc<Cell<Size<Pixels>>>,
 }
 
 impl Root {
     pub(super) fn move_divider(&mut self, direction: Direction, cx: &mut Context<Self>) {
-        if let Some(id) = self.workspace.focused()
-            && self.workspace.move_divider(id, direction, |path, axis| {
-                let bounds = self.dragging.split_bounds.borrow();
-                let size = crate::geometry::model_size(bounds.get(path)?.size);
+        let ended_drag = self.dragging.drag.take().is_some();
+        let moved = self.workspace.focused().is_some_and(|id| {
+            self.workspace.move_divider(id, direction, |_, axis| {
+                let size = model_size(self.dragging.split_bounds.get()?.size);
                 Some(match axis {
                     Axis::Horizontal => size.width,
                     Axis::Vertical => size.height,
                 })
             })
-        {
+        });
+        if ended_drag || moved {
             self.save_later(cx);
             cx.notify();
         }
     }
 
     pub(super) fn clear_divider_measurements(&self) {
-        self.dragging.split_bounds.borrow_mut().clear();
+        self.dragging.split_bounds.set(None);
     }
 
     pub(super) fn cancel_divider_drag(&mut self) {
@@ -81,10 +75,22 @@ impl Root {
         (!floating).then(|| FloatingOcclusion::new(self.dragging.floating_bounds.clone()))
     }
 
-    fn start_divider_drag(&mut self, path: NodePath, axis: Axis, cx: &mut Context<Self>) {
-        self.dragging.drag = Some(DividerDrag { path, axis });
-        cx.stop_propagation();
-        cx.notify();
+    fn start_divider_drag(
+        &mut self,
+        path: NodePath,
+        axis: Axis,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.dragging.split_bounds.get() else {
+            return;
+        };
+        let (position, extent) = divider_position(axis, pointer - bounds.origin, bounds.size);
+        self.dragging.drag = self.workspace.begin_divider_drag(path, position, extent);
+        if self.dragging.drag.is_some() {
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     pub(super) fn on_tab_drag_move(_: &DragMoveEvent<TabId>, _: &mut Window, cx: &mut App) {
@@ -108,21 +114,23 @@ impl Root {
             cx.stop_propagation();
             return;
         }
-        let Some(drag) = &self.dragging.drag else {
+        let Some(drag) = &mut self.dragging.drag else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
-            self.dragging.drag = None;
-            cx.notify();
+            self.on_drag_end(cx);
             return;
         }
-        let Some(bounds) = self.dragging.split_bounds.borrow().get(&drag.path).copied() else {
+        let Some(bounds) = self.dragging.split_bounds.get() else {
+            self.on_drag_end(cx);
             return;
         };
         let (position, extent) =
-            divider_position(drag.axis, event.position - bounds.origin, bounds.size);
-        if self.workspace.move_divider_to(&drag.path, position, extent) {
-            cx.notify();
+            divider_position(drag.axis(), event.position - bounds.origin, bounds.size);
+        match self.workspace.drag_divider_to(drag, position, extent) {
+            Some(true) => cx.notify(),
+            Some(false) => {}
+            None => self.on_drag_end(cx),
         }
     }
 
@@ -356,8 +364,7 @@ impl Root {
                     elements.push(SplitElement::Divider {
                         axis,
                         ratio: split.ratio(),
-                        element: self.render_divider(axis, path.clone(), cx),
-                        path,
+                        element: self.render_divider(axis, path, cx),
                     });
                     pending.push((split.second(), second));
                     pending.push((split.first(), first));
@@ -367,6 +374,7 @@ impl Root {
         let split_bounds = self.dragging.split_bounds.clone();
         canvas(
             move |bounds, window, cx| {
+                split_bounds.set(Some(bounds));
                 let mut pending_bounds = vec![bounds];
                 let mut painted = Vec::with_capacity(elements.len());
                 for element in elements {
@@ -376,10 +384,8 @@ impl Root {
                         SplitElement::Divider {
                             axis,
                             ratio,
-                            path,
                             element,
                         } => {
-                            split_bounds.borrow_mut().insert(path, bounds);
                             let (first, divider, second) =
                                 split_bounds_by_ratio(bounds, axis, ratio);
                             pending_bounds.push(second);
@@ -413,7 +419,7 @@ impl Root {
             .dragging
             .drag
             .as_ref()
-            .is_some_and(|drag| drag.path == *path);
+            .is_some_and(|drag| drag.path() == path);
         let divider_line = |thickness| {
             let line = div().flex_shrink_0();
             match axis {
@@ -458,8 +464,8 @@ impl Root {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |root, _, _, cx| {
-                    root.start_divider_drag(path.clone(), axis, cx);
+                cx.listener(move |root, event: &MouseDownEvent, _, cx| {
+                    root.start_divider_drag(path.clone(), axis, event.position, cx);
                 }),
             )
             .into_any_element()
@@ -471,7 +477,6 @@ enum SplitElement {
     Divider {
         axis: Axis,
         ratio: f32,
-        path: NodePath,
         element: AnyElement,
     },
 }
