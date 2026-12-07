@@ -8,7 +8,7 @@ use crate::{
     preferences::SettingsGlobal,
     widgets::{action_button, home_dir},
 };
-use fief_core::protocol::{ClientMessage, PROTOCOL_VERSION, SessionInfo};
+use fief_core::protocol::{ClientMessage, PROTOCOL_VERSION, SessionId, SessionInfo};
 use fief_model::{
     connection::{HostConnectStatus, IncompatibleHost},
     labels::quit_program_label,
@@ -30,6 +30,7 @@ pub(super) struct HostConnect {
     connect_host: ConnectHost,
     host_connect_status: HostConnectStatus,
     listener: Option<HostEventListener>,
+    sent_focused_session: Option<SessionId>,
 }
 
 struct HostEventListener {
@@ -43,11 +44,25 @@ impl HostConnect {
             connect_host,
             host_connect_status: HostConnectStatus::Idle,
             listener: None,
+            sent_focused_session: None,
         }
     }
 }
 
 impl Root {
+    pub(super) fn sync_focused_session(&mut self) {
+        if !self.shared.connected() {
+            return;
+        }
+        let session = self.focused_tab_session();
+        if session != self.connection.sent_focused_session.as_ref() {
+            self.connection.sent_focused_session = session.cloned();
+            self.shared.send(ClientMessage::SetFocusedSession(
+                self.connection.sent_focused_session.clone(),
+            ));
+        }
+    }
+
     pub(super) fn take_host_events(&mut self) -> Option<async_channel::Receiver<HostEvent>> {
         let HostEventListener { events, task } = self.connection.listener.take()?;
         drop(task);
@@ -141,8 +156,12 @@ impl Root {
                 } else {
                     self.connection.host_connect_status = HostConnectStatus::Idle;
                 }
-                connection.send(ClientMessage::SetMaxRefreshRate(
-                    cx.global::<SettingsGlobal>().0.max_refresh_rate,
+                connection.send(ClientMessage::SetRefreshRates(
+                    cx.global::<SettingsGlobal>().0.refresh_rates(),
+                ));
+                self.connection.sent_focused_session = self.focused_tab_session().cloned();
+                connection.send(ClientMessage::SetFocusedSession(
+                    self.connection.sent_focused_session.clone(),
                 ));
                 self.shared.install(connection);
                 let incoming = events.clone();

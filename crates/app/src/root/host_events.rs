@@ -262,6 +262,7 @@ impl Root {
                 self.closing.retain_sessions(&self.host_sessions.sessions);
                 self.workspace
                     .reconcile_sessions(&self.host_sessions.sessions, new_session_id);
+                self.sync_focused_session();
                 let ids: Vec<_> = self
                     .workspace
                     .panes()

@@ -1,11 +1,14 @@
 use super::Root;
 use crate::text_field::TextFieldEvent;
-use crate::theme::{hsla, popover_shadow};
 use crate::{
     appearance::theme,
     icons::Icon,
     text_field::TextField,
     widgets::{IconButtonStyle, icon_button},
+};
+use crate::{
+    theme::{hsla, popover_shadow},
+    working_spinner::{Layer, SpinnerOccluder},
 };
 use fief_core::protocol::FindStep;
 use fief_core::protocol::{ClientMessage, SelectAction, SessionId};
@@ -234,7 +237,12 @@ impl Root {
                 root.find_in_pane(id, step, cx);
             })
         };
-        div()
+        let layer = if self.is_floating_pane(id) {
+            Layer::FloatingFind
+        } else {
+            Layer::SplitFind
+        };
+        let bar = div()
             .debug_selector(|| format!("find-bar-{}", id.0))
             .w_full()
             .max_w(px(320.))
@@ -290,6 +298,7 @@ impl Root {
                 cx.listener(move |root, _: &ClickEvent, window, cx| {
                     root.close_find(id, window, cx)
                 }),
-            ))
+            ));
+        SpinnerOccluder::new(bar, layer, None)
     }
 }

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LINK_BYTES: usize = 4096;
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
@@ -47,6 +47,28 @@ impl TryFrom<u32> for RefreshRate {
             .into_iter()
             .find(|&rate| u32::from(rate) == hz)
             .ok_or("unsupported refresh rate")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshRates {
+    pub max: RefreshRate,
+    pub focused_output: RefreshRate,
+    pub other_output: RefreshRate,
+}
+
+impl RefreshRates {
+    pub const DEFAULT_FOCUSED_OUTPUT: RefreshRate = RefreshRate::Hz10;
+    pub const DEFAULT_OTHER_OUTPUT: RefreshRate = RefreshRate::Hz5;
+}
+
+impl Default for RefreshRates {
+    fn default() -> Self {
+        Self {
+            max: RefreshRate::default(),
+            focused_output: Self::DEFAULT_FOCUSED_OUTPUT,
+            other_output: Self::DEFAULT_OTHER_OUTPUT,
+        }
     }
 }
 
@@ -196,7 +218,8 @@ pub enum ClientMessage {
         only_if_empty: bool,
     },
     SetAppearance(Appearance),
-    SetMaxRefreshRate(RefreshRate),
+    SetRefreshRates(RefreshRates),
+    SetFocusedSession(Option<SessionId>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -734,20 +757,36 @@ mod tests {
     }
 
     #[test]
-    fn client_maximum_refresh_rates_round_trip_and_unsupported_values_are_rejected() {
+    fn client_refresh_rates_round_trip_and_unsupported_values_are_rejected() {
         for rate in RefreshRate::ALL {
-            let message = ClientMessage::SetMaxRefreshRate(rate);
+            let message = ClientMessage::SetRefreshRates(RefreshRates {
+                max: rate,
+                ..RefreshRates::default()
+            });
             let mut wire = Vec::new();
             write_client_message(&mut wire, &message).unwrap();
             assert_eq!(read_client_message(&mut wire.as_slice()).unwrap(), message);
 
-            *wire.last_mut().unwrap() = 24;
-            assert_eq!(
-                read_client_message(&mut wire.as_slice())
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidData,
-            );
+            for offset in wire.len() - 3..wire.len() {
+                let mut invalid = wire.clone();
+                invalid[offset] = 24;
+                assert_eq!(
+                    read_client_message(&mut invalid.as_slice())
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn client_focused_session_round_trips() {
+        for session in [None, Some(SessionId("shell".into()))] {
+            let message = ClientMessage::SetFocusedSession(session);
+            let mut wire = Vec::new();
+            write_client_message(&mut wire, &message).unwrap();
+            assert_eq!(read_client_message(&mut wire.as_slice()).unwrap(), message);
         }
     }
 

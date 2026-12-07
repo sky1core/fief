@@ -8,8 +8,24 @@ mod instance;
 mod notifications;
 #[cfg(target_os = "macos")]
 mod power;
+#[cfg(target_os = "macos")]
+mod spinner_layers;
 
 pub(super) use notifications::NotificationResponse;
+
+pub(super) fn spinner_layers(
+    _window: &Window,
+) -> Option<Box<dyn crate::working_spinner::SpinnerLayers>> {
+    #[cfg(target_os = "macos")]
+    {
+        spinner_layers::MacSpinnerLayers::new(_window)
+            .map(|layers| Box::new(layers) as Box<dyn crate::working_spinner::SpinnerLayers>)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
 
 use fief_core::{protocol::SessionId, theme::Appearance};
 use fief_model::screen::{PathCandidate, PathCandidates};

@@ -116,6 +116,7 @@ impl Root {
 
     pub(super) fn pane_did_focus(&mut self, id: PaneId, window: &Window, cx: &mut Context<Self>) {
         if self.pane_focus.record(&mut self.workspace, id) {
+            self.sync_focused_session();
             self.save_later(cx);
             cx.notify();
         }
@@ -132,6 +133,7 @@ impl Root {
         };
         let was_hidden = !self.workspace.pane_visible(id);
         self.pane_focus.record(&mut self.workspace, id);
+        self.sync_focused_session();
         if was_hidden {
             self.sync_floating_visibility(id, window, cx);
         }
@@ -211,6 +213,7 @@ impl Root {
             }
             window.focus(&self.focus, cx);
         }
+        self.sync_focused_session();
         self.save_later(cx);
         cx.notify();
     }
@@ -449,6 +452,7 @@ impl Root {
             self.show_active_tab(id, window, cx);
             self.request_active_tab_reveal(id);
         }
+        self.sync_focused_session();
         self.mark_focused_seen(window);
         self.save_later(cx);
         cx.notify();

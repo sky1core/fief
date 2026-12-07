@@ -5,7 +5,7 @@ use super::{
     widgets::{
         IconButtonStyle, badge_color, badge_mark, home_dir, icon_button, tooltip, truncated_label,
     },
-    working_spinner::SpinnerClock,
+    working_spinner::{Layer, SpinnerClock, SpinnerOccluder},
 };
 use crate::theme::hsla;
 use fief_core::{
@@ -71,7 +71,7 @@ struct SidebarPreview(SharedString);
 impl Render for SidebarPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        div()
+        let preview = div()
             .px_2()
             .py_1()
             .max_w(px(SIDEBAR_WIDTH))
@@ -85,7 +85,8 @@ impl Render for SidebarPreview {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .child(self.0.clone())
+            .child(self.0.clone());
+        SpinnerOccluder::new(preview, Layer::DragPreview, None)
     }
 }
 
@@ -132,7 +133,7 @@ pub(super) fn sidebar_branch_label(
 
 fn sidebar_badge(state: &Badge, selector: &'static str, theme: &Theme) -> Option<gpui::Div> {
     let color = hsla(badge_color(state, theme));
-    let mark = badge_mark(state, px(16.), theme, RootRegion::Sidebar);
+    let mark = badge_mark(state, px(16.), theme, RootRegion::Sidebar, false);
     let label = state.label.clone()?;
     Some(
         div()

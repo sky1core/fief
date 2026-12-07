@@ -36,7 +36,10 @@ use gpui::{
     canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
 };
 
-use crate::{text_field::TextField, working_spinner::SpinnerClock};
+use crate::{
+    text_field::TextField,
+    working_spinner::{HorizontalGradient, Layer, SpinnerClock, SpinnerOccluder},
+};
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 const TAB_DROP_BORDER: f32 = 2.0;
@@ -71,7 +74,8 @@ struct TabPreview {
 impl Render for TabPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        div()
+        let preview = div()
+            .debug_selector(|| "tab-drag-preview".into())
             .flex()
             .items_center()
             .max_w(px(TAB_MAX_WIDTH))
@@ -93,7 +97,8 @@ impl Render for TabPreview {
                     SessionLabelSizing::ProgramFirst,
                 )
                 .min_w_0(),
-            )
+            );
+        SpinnerOccluder::new(preview, Layer::DragPreview, None)
     }
 }
 
@@ -133,6 +138,7 @@ struct TabContent {
     status: Option<Badge>,
     field: Option<Entity<TextField>>,
     tooltips_shown: bool,
+    floating: bool,
 }
 
 impl TabContent {
@@ -149,6 +155,7 @@ impl TabContent {
             status: info.map(badge),
             field: root.tab_name_editor(tab.id()).cloned(),
             tooltips_shown: !root.context_menu_open(),
+            floating: root.is_floating_pane(pane.id()),
         }
     }
 
@@ -217,7 +224,7 @@ impl TabContent {
             })
             .children(self.status.as_ref().and_then(|state| {
                 let size = px(if compact { 12. } else { 14. });
-                badge_mark(state, size, theme, RootRegion::TabBar(id))
+                badge_mark(state, size, theme, RootRegion::TabBar(id), self.floating)
             }))
             .child(match &self.field {
                 Some(field) => div()
@@ -452,25 +459,37 @@ impl Root {
         let fade_width = px(TAB_FADE_WIDTH).min(strip.size.width);
         let strip_left = strip.left() - row.left();
         let strip_right = strip.right() - row.left();
+        let fade_layer = if self.is_floating_pane(id) {
+            Layer::FloatingTabFade
+        } else {
+            Layer::TabFade
+        };
+        let fade = |left, offset| {
+            let clear = shadow.opacity(0.);
+            let (start, end) = if left {
+                (shadow, clear)
+            } else {
+                (clear, shadow)
+            };
+            SpinnerOccluder::fade(
+                tab_edge_fade(id, shadow, left).left(offset).w(fade_width),
+                fade_layer,
+                RootRegion::TabBar(id),
+                HorizontalGradient {
+                    left: start,
+                    right: end,
+                },
+            )
+        };
         div()
             .relative()
             .size_full()
             .when(viewport.hides_left(), |overlay| {
-                overlay.child(
-                    tab_edge_fade(id, shadow, true)
-                        .left(strip_left)
-                        .w(fade_width),
-                )
+                overlay.child(fade(true, strip_left))
             })
             .when(
                 viewport.hides_right(scroll.max_offset().x.into()),
-                |overlay| {
-                    overlay.child(
-                        tab_edge_fade(id, shadow, false)
-                            .left(strip_right - fade_width)
-                            .w(fade_width),
-                    )
-                },
+                |overlay| overlay.child(fade(false, strip_right - fade_width)),
             )
             .when_some(attention, |overlay, state| {
                 overlay.child(
@@ -614,8 +633,10 @@ impl Root {
                         }))
                         .into_any_element()
                 });
+                let tab_bar = window.current_view();
                 SpinnerClock::retain_views(window, cx, |region, view| {
                     region != RootRegion::TabBar(id)
+                        || view == tab_bar
                         || buttons.views.iter().any(|tab| tab.entity_id() == view)
                 });
                 row.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);

@@ -2,7 +2,7 @@ use super::{
     appearance::theme,
     icons::{Icon, icon},
     root::RootRegion,
-    working_spinner::WorkingSpinner,
+    working_spinner::{Layer, SpinnerOccluder, WorkingSpinner},
 };
 use crate::theme::hsla;
 use fief_core::protocol::ProgramState;
@@ -32,6 +32,7 @@ pub(super) fn badge_mark(
     size: Pixels,
     theme: &Theme,
     region: RootRegion,
+    floating: bool,
 ) -> Option<AnyElement> {
     if badge.color_state == Some(ProgramState::Working) {
         return Some(
@@ -39,6 +40,7 @@ pub(super) fn badge_mark(
                 size,
                 color: theme.working,
                 region,
+                floating,
             }
             .into_any_element(),
         );
@@ -291,9 +293,9 @@ impl Render for Tooltip {
     }
 }
 
-pub(super) fn tooltip_body(label: &str, cx: &App) -> gpui::Div {
+pub(super) fn tooltip_body(label: &str, cx: &App) -> SpinnerOccluder {
     let theme = theme(cx);
-    div()
+    let body = div()
         .px_2()
         .py_1()
         .rounded(px(6.))
@@ -309,7 +311,8 @@ pub(super) fn tooltip_body(label: &str, cx: &App) -> gpui::Div {
             div()
                 .debug_selector(|| format!("tooltip-line-{line}"))
                 .child(line.to_owned())
-        }))
+        }));
+    SpinnerOccluder::new(body, Layer::Tooltip, None)
 }
 
 pub(super) fn tooltip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {

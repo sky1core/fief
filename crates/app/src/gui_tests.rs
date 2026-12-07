@@ -4,12 +4,16 @@ use crate::{
     client::{ConnectHost, HostChannel, HostEvent, memory::MemoryHost},
     platform::{AppPlatform, NotificationResponse, Platform},
     preferences::SettingsGlobal,
-    root::Root,
+    root::{Root, RootRegion},
     settings,
     sidebar::sidebar_branch_label,
     terminal_view::TerminalPane,
     theme::hsla,
     widgets::{HomeDirectory, home_dir},
+    working_spinner::{
+        Change, HorizontalGradient, Layer, ShadePaint, SpinnerClock, SpinnerId, SpinnerLayers,
+        SpinnerOccluder, Sprite, Surface,
+    },
     workspace_saver::SAVE_DELAY,
 };
 use fief_core::{
@@ -17,9 +21,9 @@ use fief_core::{
         AgentProgram, AgentStatus, BlockKind, Cell as TerminalCell, CellSide, ClientMessage,
         Cursor, CursorShape, FindStep, Frame, FrameLine, GitHead, GitInfo, GridSize, HostMessage,
         Hyperlink, LineWrap, MAX_LINK_BYTES, ProgramState, ProgramStatus, QuitProgram, RefreshRate,
-        Resume, RunningProgram, ScrollRequest, SelectAction, SelectionKind, SelectionSpan,
-        SessionId, SessionInfo, Style, TerminalMode as Mode, ViewPoint, read_host_message,
-        write_frame,
+        RefreshRates, Resume, RunningProgram, ScrollRequest, SelectAction, SelectionKind,
+        SelectionSpan, SessionId, SessionInfo, Style, TerminalMode as Mode, ViewPoint,
+        read_host_message, write_frame,
     },
     theme::Appearance,
 };
@@ -48,13 +52,13 @@ use gpui::{
     NoopTextSystem, OsAction, ParentElement, Pixels, PlatformAtlas, PlatformHeadlessRenderer,
     PlatformInput, Point, Quad, Scene, ScrollDelta, ScrollEvent, ScrollSource, Size, Styled,
     StyledText, Task, TestAppContext, TouchPhase, VisualTestContext, WindowBounds, WindowHandle,
-    WindowOptions, WindowVisibility, canvas, div, linear_color_stop, linear_gradient, point, px,
-    size,
+    WindowOptions, WindowVisibility, canvas, div, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, size,
 };
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
     path::PathBuf,
@@ -4952,6 +4956,775 @@ fn cached_terminal_repaints_for_focus_font_theme_and_split_size(cx: &mut TestApp
     }
 }
 
+#[derive(Default)]
+struct SpinnerLayerState {
+    surface: Option<Surface>,
+    sprites: HashMap<SpinnerId, Sprite>,
+    updates: usize,
+}
+
+#[derive(Clone, Default)]
+struct RecordingSpinnerLayers(Rc<RefCell<SpinnerLayerState>>);
+
+impl SpinnerLayers for RecordingSpinnerLayers {
+    fn apply(&mut self, surface: Surface, changes: &[Change]) {
+        let mut state = self.0.borrow_mut();
+        state.surface = Some(surface);
+        state.updates += 1;
+        for change in changes {
+            if let Some(sprite) = &change.sprite {
+                state.sprites.insert(change.id, sprite.clone());
+            } else {
+                state.sprites.remove(&change.id);
+            }
+        }
+    }
+}
+
+impl RecordingSpinnerLayers {
+    fn install(gui: &mut Gui) -> Self {
+        let layers = Self::default();
+        gui.window.update(|window, cx| {
+            SpinnerClock::install_layers(window, cx, Box::new(layers.clone()));
+        });
+        layers
+    }
+
+    fn sprite_at(&self, bounds: Bounds<Pixels>) -> Sprite {
+        self.0
+            .borrow()
+            .sprites
+            .values()
+            .find(|sprite| sprite.bounds == bounds)
+            .cloned()
+            .unwrap_or_else(|| panic!("no spinner at {bounds:?}: {:?}", self.0.borrow().sprites))
+    }
+}
+
+fn working_session(mut info: SessionInfo) -> SessionInfo {
+    info.status = Some(ProgramStatus {
+        state: ProgramState::Working,
+        kind: None,
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    info
+}
+
+fn assert_spinner_path(
+    gui: &mut Gui,
+    layers: &RecordingSpinnerLayers,
+    bounds: Bounds<Pixels>,
+    head: &'static str,
+    native: bool,
+    gpui: bool,
+) {
+    assert_eq!(layers.sprite_at(bounds).visible, native);
+    assert_eq!(
+        gui.window
+            .debug_bounds(head)
+            .is_some_and(|dot| bounds.contains(&dot.center())),
+        gpui,
+        "{head} at {bounds:?}",
+    );
+}
+
+#[gpui::test]
+fn unobstructed_working_badges_use_native_layers_without_scheduling_frames(
+    cx: &mut TestAppContext,
+) {
+    let mut first = session("first");
+    first.cwd = None;
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&first));
+    let layers = RecordingSpinnerLayers::install(&mut gui);
+    let frames = Rc::new(Cell::new(0));
+    gui.window.update(|window, cx| {
+        let root = window.root::<Root>().unwrap().unwrap();
+        window.replace_root(cx, |_, _| FrameCounter {
+            root,
+            frames: frames.clone(),
+        });
+    });
+    gui.feed(HostMessage::SessionChanged(Box::new(working_session(
+        first.clone(),
+    ))));
+    let sidebar = gui.bounds("working-spinner-16");
+    let tab = gui.bounds("working-spinner-14");
+    for (bounds, head) in [
+        (sidebar, "working-spinner-head-16"),
+        (tab, "working-spinner-head-14"),
+    ] {
+        assert_spinner_path(&mut gui, &layers, bounds, head, true, false);
+        let sprite = layers.sprite_at(bounds);
+        assert_eq!(sprite.clip, bounds);
+        assert_eq!(sprite.color, Appearance::Dark.theme().working);
+    }
+    assert_eq!(
+        layers.0.borrow().surface.unwrap().timing.interval,
+        Duration::from_millis(100)
+    );
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+    let updates = layers.0.borrow().updates;
+    let frame_count = frames.get();
+    gui.advance_clock(Duration::from_millis(1200));
+    assert_eq!(frames.get(), frame_count);
+    assert_eq!(
+        gui.window
+            .update(|window, cx| window.simulate_next_frame(cx)),
+        0
+    );
+    gui.window.update(|window, _| window.refresh());
+    gui.refresh();
+    assert_eq!(layers.0.borrow().updates, updates);
+
+    cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.max_refresh_rate = RefreshRate::Hz5);
+    gui.refresh();
+    assert_eq!(
+        layers.0.borrow().surface.unwrap().timing.interval,
+        Duration::from_millis(200)
+    );
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Hidden);
+    assert!(!layers.sprite_at(tab).visible);
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+    gui.window
+        .simulate_visibility_change(WindowVisibility::Visible);
+    gui.refresh();
+    assert_spinner_path(
+        &mut gui,
+        &layers,
+        tab,
+        "working-spinner-head-14",
+        true,
+        false,
+    );
+    gui.feed(HostMessage::SessionChanged(Box::new(first)));
+    assert!(layers.0.borrow().sprites.is_empty());
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+}
+
+struct SpinnerFrame {
+    native: Vec<Sprite>,
+    dots: Vec<Bounds<Pixels>>,
+}
+
+impl SpinnerFrame {
+    fn path_at(&self, bounds: Bounds<Pixels>) -> (bool, bool) {
+        (
+            self.native
+                .iter()
+                .any(|sprite| sprite.visible && sprite.bounds == bounds),
+            self.dots.iter().any(|dot| bounds.contains(&dot.center())),
+        )
+    }
+}
+
+struct SpinnerFrameRecorder {
+    root: Entity<Root>,
+    layers: RecordingSpinnerLayers,
+    frames: Rc<RefCell<Vec<SpinnerFrame>>>,
+}
+
+impl gpui::Render for SpinnerFrameRecorder {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let layers = self.layers.clone();
+        let frames = self.frames.clone();
+        div().size_full().child(self.root.clone()).child(
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, cx| {
+                    let layers = layers.clone();
+                    let frames = frames.clone();
+                    window.defer(cx, move |window, cx| {
+                        let scale = window.scale_factor();
+                        let theme = crate::appearance::theme(cx);
+                        let dots = window
+                            .painted_quads()
+                            .into_iter()
+                            .filter_map(|quad| {
+                                let bounds = quad.bounds.map(|p| px(p.0 / scale));
+                                (quad.background == hsla(theme.working).into()
+                                    && bounds.size.width <= px(4.)
+                                    && bounds.size.height <= px(4.))
+                                .then_some(bounds)
+                            })
+                            .collect();
+                        frames.borrow_mut().push(SpinnerFrame {
+                            native: layers.0.borrow().sprites.values().cloned().collect(),
+                            dots,
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .size_0(),
+        )
+    }
+}
+
+fn record_spinner_frames(
+    gui: &mut Gui,
+    layers: &RecordingSpinnerLayers,
+) -> Rc<RefCell<Vec<SpinnerFrame>>> {
+    let frames = Rc::default();
+    gui.window.update(|window, cx| {
+        let root = window.root::<Root>().unwrap().unwrap();
+        window.replace_root(cx, |_, _| SpinnerFrameRecorder {
+            root,
+            layers: layers.clone(),
+            frames: Rc::clone(&frames),
+        });
+    });
+    frames
+}
+
+fn assert_native_spinner_frames(frames: &[SpinnerFrame], bounds: Bounds<Pixels>) {
+    assert!(!frames.is_empty());
+    for frame in frames {
+        assert_eq!(frame.path_at(bounds), (true, false), "{bounds:?}");
+    }
+}
+
+#[track_caller]
+fn assert_native_spinner_quiet(
+    gui: &mut Gui,
+    layers: &RecordingSpinnerLayers,
+    frames: &RefCell<Vec<SpinnerFrame>>,
+) {
+    let count = frames.borrow().len();
+    let updates = layers.0.borrow().updates;
+    gui.advance_clock(Duration::from_millis(1200));
+    assert_eq!(frames.borrow().len(), count);
+    assert_eq!(layers.0.borrow().updates, updates);
+    assert_eq!(
+        gui.window
+            .update(|window, cx| window.simulate_next_frame(cx)),
+        0
+    );
+    gui.window.update(|window, _| window.refresh());
+    gui.refresh();
+    assert_eq!(layers.0.borrow().updates, updates);
+}
+
+#[gpui::test]
+fn tooltips_menus_and_tab_drag_previews_clip_native_working_badges(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_tabs(cx, &[first.clone(), second]);
+    let layers = RecordingSpinnerLayers::install(&mut gui);
+    let frames = record_spinner_frames(&mut gui, &layers);
+    gui.feed(HostMessage::SessionChanged(Box::new(working_session(
+        first,
+    ))));
+    let tab = gui.bounds("working-spinner-14");
+    let sidebar = gui.bounds("working-spinner-16");
+    let hover = tab.origin - point(px(3.), px(5.));
+    let away = gui.bounds("pane-body-1").center();
+    assert!(gui.bounds("tab-1").contains(&hover));
+
+    gui.window
+        .simulate_mouse_move(hover, None, Modifiers::none());
+    gui.refresh();
+    frames.borrow_mut().clear();
+    gui.advance_clock(Duration::from_millis(500));
+    let tooltip = gui.bounds("tooltip-line-/gui/first");
+    let sprite = layers.sprite_at(tab);
+    assert_eq!(sprite.bodies().len(), 1);
+    assert!(sprite.bodies()[0].shape.bounds.contains(&tooltip.center()));
+    assert_eq!(sprite.bodies()[0].shape.corners.top_left, px(6.));
+    assert!(sprite.shades().is_empty());
+    assert!(frames.borrow()[0].native.contains(&sprite));
+    assert_native_spinner_frames(&frames.borrow(), tab);
+    assert_native_spinner_frames(&frames.borrow(), sidebar);
+    assert_native_spinner_quiet(&mut gui, &layers, &frames);
+
+    gui.window
+        .simulate_mouse_move(away, None, Modifiers::none());
+    gui.refresh();
+    assert!(layers.sprite_at(tab).bodies().is_empty());
+
+    frames.borrow_mut().clear();
+    gui.window
+        .simulate_mouse_down(hover, MouseButton::Right, Modifiers::none());
+    gui.window
+        .simulate_mouse_up(hover, MouseButton::Right, Modifiers::none());
+    gui.refresh();
+    let menu = gui.bounds("context-menu");
+    let sprite = layers.sprite_at(tab);
+    assert_eq!(sprite.bodies().len(), 1);
+    assert_eq!(sprite.bodies()[0].shape.bounds, menu);
+    assert_eq!(sprite.bodies()[0].shape.corners.top_left, px(8.));
+    assert!(matches!(sprite.shades(), [shade]
+        if matches!(shade.paint, ShadePaint::Shadow { shape, offset, blur_radius, color }
+            if shape.bounds == menu && offset == point(px(0.), px(4.))
+                && blur_radius == px(12.) && color == crate::theme::popover_shadow(Appearance::Dark.theme())[0].color)));
+    assert!(frames.borrow()[0].native.contains(&sprite));
+    assert_native_spinner_frames(&frames.borrow(), tab);
+    assert_native_spinner_frames(&frames.borrow(), sidebar);
+    assert_native_spinner_quiet(&mut gui, &layers, &frames);
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
+    assert!(layers.sprite_at(tab).bodies().is_empty());
+    assert!(layers.sprite_at(tab).shades().is_empty());
+
+    let second = gui.bounds("tab-2");
+    let from = second.origin + point(px(4.), px(4.));
+    gui.window
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    frames.borrow_mut().clear();
+    gui.window.simulate_mouse_move(
+        from + point(px(8.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    gui.refresh();
+    assert!(layers.sprite_at(tab).bodies().is_empty());
+    assert!(layers.sprite_at(sidebar).bodies().is_empty());
+
+    let over_tab = tab.origin + point(px(8.), px(4.));
+    gui.window
+        .simulate_mouse_move(over_tab, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    let preview = gui.bounds("tab-drag-preview");
+    let sprite = layers.sprite_at(tab);
+    assert_eq!(sprite.bodies().len(), 1);
+    assert_eq!(sprite.bodies()[0].shape.bounds, preview);
+    assert_eq!(sprite.bodies()[0].shape.corners.top_left, px(6.));
+    assert!(sprite.shades().is_empty());
+    assert!(layers.sprite_at(sidebar).bodies().is_empty());
+    assert_native_spinner_frames(&frames.borrow(), tab);
+    assert_native_spinner_frames(&frames.borrow(), sidebar);
+    assert_native_spinner_quiet(&mut gui, &layers, &frames);
+
+    gui.window
+        .simulate_mouse_up(away, MouseButton::Left, Modifiers::none());
+    gui.window
+        .simulate_mouse_move(away, None, Modifiers::none());
+    gui.refresh();
+    assert!(layers.sprite_at(tab).bodies().is_empty());
+}
+
+#[gpui::test]
+fn floating_frame_and_menu_apply_overlapping_covers_to_a_native_badge(cx: &mut TestAppContext) {
+    let first = session("first");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&first));
+    let layers = RecordingSpinnerLayers::install(&mut gui);
+    let frames = record_spinner_frames(&mut gui, &layers);
+    gui.feed(HostMessage::SessionChanged(Box::new(working_session(
+        first,
+    ))));
+    let tab = gui.bounds("working-spinner-14");
+    let sidebar = gui.bounds("working-spinner-16");
+    gui.click("status-floating");
+    assert!(layers.sprite_at(tab).bodies().is_empty());
+
+    let original = gui.bounds("floating-pane");
+    let from = gui.bounds("floating-move-area").center();
+    let below_tab = from + point(tab.left(), tab.bottom() + px(12.)) - original.origin;
+    gui.window
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    frames.borrow_mut().clear();
+    gui.window
+        .simulate_mouse_move(below_tab, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    assert!(gui.bounds("floating-pane").top() > tab.bottom());
+    let sprite = layers.sprite_at(tab);
+    assert!(sprite.bodies().is_empty());
+    let [shade] = sprite.shades() else {
+        panic!("expected only the wide floating shadow: {sprite:?}");
+    };
+    assert!(
+        matches!(shade.paint, ShadePaint::Shadow { blur_radius, .. } if blur_radius == px(32.))
+    );
+
+    let over_tab = from + tab.origin + point(px(4.), px(4.)) - original.origin;
+    gui.window
+        .simulate_mouse_move(over_tab, MouseButton::Left, Modifiers::none());
+    gui.window
+        .simulate_mouse_up(over_tab, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    let floating = gui.bounds("floating-pane");
+    let sprite = layers.sprite_at(tab);
+    assert_eq!(sprite.bodies().len(), 1);
+    assert_eq!(sprite.bodies()[0].shape.bounds, floating);
+    assert_eq!(
+        sprite.bodies()[0].shape.corners.top_left,
+        crate::geometry::FLOATING_RADIUS
+    );
+    assert_eq!(sprite.shades().len(), 2);
+    assert!(layers.sprite_at(sidebar).bodies().is_empty());
+    assert_native_spinner_frames(&frames.borrow(), tab);
+    assert_native_spinner_quiet(&mut gui, &layers, &frames);
+
+    let hover = tab.origin - point(px(3.), px(5.));
+    gui.window
+        .simulate_mouse_down(hover, MouseButton::Right, Modifiers::none());
+    gui.window
+        .simulate_mouse_up(hover, MouseButton::Right, Modifiers::none());
+    gui.refresh();
+    let menu = gui.bounds("context-menu");
+    let sprite = layers.sprite_at(tab);
+    assert_eq!(
+        sprite
+            .bodies()
+            .iter()
+            .map(|body| body.shape.bounds)
+            .collect::<Vec<_>>(),
+        [floating, menu]
+    );
+    assert!(
+        !sprite.bodies()[0]
+            .clip
+            .intersect(&sprite.bodies()[1].clip)
+            .intersect(&floating)
+            .intersect(&menu)
+            .is_empty()
+    );
+    assert_eq!(
+        sprite
+            .shades()
+            .iter()
+            .map(|shade| match shade.paint {
+                ShadePaint::Shadow { blur_radius, .. } => blur_radius,
+                ShadePaint::Gradient { .. } => panic!("unexpected gradient"),
+            })
+            .collect::<Vec<_>>(),
+        [px(32.), px(3.), px(12.)]
+    );
+    assert_native_spinner_frames(&frames.borrow(), tab);
+    assert_native_spinner_quiet(&mut gui, &layers, &frames);
+
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
+    assert_eq!(layers.sprite_at(tab).bodies().len(), 1);
+    gui.click("floating-hide");
+    assert!(layers.sprite_at(tab).bodies().is_empty());
+    assert!(layers.sprite_at(tab).shades().is_empty());
+}
+
+#[gpui::test]
+fn find_bar_shadow_shades_native_working_badge(cx: &mut TestAppContext) {
+    let first = session("first");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&first));
+    let layers = RecordingSpinnerLayers::install(&mut gui);
+    let frames = record_spinner_frames(&mut gui, &layers);
+    gui.window.simulate_resize(size(px(550.), px(720.)));
+    gui.refresh();
+    gui.feed(HostMessage::SessionChanged(Box::new(working_session(
+        first,
+    ))));
+
+    frames.borrow_mut().clear();
+    gui.window.simulate_keystrokes("cmd-f");
+    gui.refresh();
+    let bar = gui.bounds("find-bar-1");
+    let tab = gui.bounds("working-spinner-14");
+    let sprite = layers.sprite_at(tab);
+    assert!(sprite.bodies().is_empty());
+    assert!(
+        matches!(sprite.shades(), [shade]
+        if matches!(shade.paint, ShadePaint::Shadow { shape, blur_radius, .. }
+            if shape.bounds == bar && shape.corners.top_left == px(8.) && blur_radius == px(12.))),
+        "tab={tab:?} find bar={bar:?} sprite={sprite:?}"
+    );
+    assert_native_spinner_frames(&frames.borrow(), tab);
+    assert_native_spinner_quiet(&mut gui, &layers, &frames);
+
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
+    assert!(layers.sprite_at(tab).shades().is_empty());
+}
+
+#[gpui::test]
+fn native_working_badges_follow_the_tab_strip_clip_and_edge_fade(cx: &mut TestAppContext) {
+    let sessions = ["one", "two", "three", "four", "five", "six"].map(session);
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    let layers = RecordingSpinnerLayers::install(&mut gui);
+    let frames = record_spinner_frames(&mut gui, &layers);
+    gui.window.simulate_resize(size(px(640.), px(720.)));
+    gui.refresh();
+    gui.feed(HostMessage::SessionChanged(Box::new(working_session(
+        sessions[0].clone(),
+    ))));
+    let strip = gui.bounds("tab-strip-1");
+    let tab = gui.bounds("working-spinner-14");
+    let sidebar = gui.bounds("working-spinner-16");
+    let shift = tab.left() - strip.left() + tab.size.width / 2.;
+    assert_spinner_path(
+        &mut gui,
+        &layers,
+        tab,
+        "working-spinner-head-14",
+        true,
+        false,
+    );
+
+    frames.borrow_mut().clear();
+    gui.wheel_over("tab-strip-1", ScrollDelta::Pixels(point(-shift, px(0.))));
+    let clipped = gui.bounds("working-spinner-14");
+    let clip = clipped.intersect(&strip);
+    assert!(!clip.is_empty() && clip != clipped);
+    let fade = gui.bounds("tab-fade-left-1");
+    let sprite = layers.sprite_at(clipped);
+    let theme = Appearance::Dark.theme();
+    let shadow = hsla(theme.shadow).opacity(theme.tab_edge_shadow_opacity);
+    assert_eq!(sprite.clip, clip);
+    assert!(sprite.bodies().is_empty());
+    assert!(matches!(sprite.shades(), [shade]
+    if shade.clip == fade.intersect(&clip)
+        && shade.paint == ShadePaint::Gradient {
+            bounds: fade,
+            colors: HorizontalGradient { left: shadow, right: shadow.opacity(0.) },
+        }));
+    assert_native_spinner_frames(&frames.borrow(), clipped);
+    assert_native_spinner_frames(&frames.borrow(), sidebar);
+    assert_native_spinner_quiet(&mut gui, &layers, &frames);
+
+    frames.borrow_mut().clear();
+    gui.wheel_over("tab-strip-1", ScrollDelta::Pixels(point(shift, px(0.))));
+    assert!(gui.window.debug_bounds("tab-fade-left-1").is_none());
+    assert!(layers.sprite_at(tab).shades().is_empty());
+    assert_native_spinner_frames(&frames.borrow(), tab);
+
+    gui.wheel_over(
+        "tab-strip-1",
+        ScrollDelta::Pixels(point(px(-2000.), px(0.))),
+    );
+    assert!(
+        layers
+            .0
+            .borrow()
+            .sprites
+            .values()
+            .all(|sprite| sprite.bounds != tab && sprite.bounds != clipped)
+    );
+    gui.click("tab-list-1");
+    let in_menu = gui.bounds("working-spinner-14");
+    assert!(gui.bounds("tab-list-item-1").contains(&in_menu.center()));
+    assert!(layers.sprite_at(in_menu).bodies().is_empty());
+    assert_spinner_path(
+        &mut gui,
+        &layers,
+        in_menu,
+        "working-spinner-head-14",
+        true,
+        false,
+    );
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
+    assert!(
+        layers
+            .0
+            .borrow()
+            .sprites
+            .values()
+            .all(|sprite| sprite.bounds != in_menu)
+    );
+}
+
+struct CachedSpinnerCover {
+    renders: Rc<Cell<usize>>,
+    shown: bool,
+}
+
+impl gpui::Render for CachedSpinnerCover {
+    fn render(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        self.renders.set(self.renders.get() + 1);
+        SpinnerClock::clear_view(cx.entity_id(), window, cx);
+        let shadow = hsla(Appearance::Dark.theme().shadow).opacity(0.25);
+        let clear = shadow.opacity(0.);
+        div().size_full().when(self.shown, |cover| {
+            cover.child(SpinnerOccluder::fade(
+                div().size_full().bg(linear_gradient(
+                    90.,
+                    linear_color_stop(shadow, 0.),
+                    linear_color_stop(clear, 1.),
+                )),
+                Layer::TabFade,
+                RootRegion::TabBar(PaneId(1)),
+                HorizontalGradient {
+                    left: shadow,
+                    right: clear,
+                },
+            ))
+        })
+    }
+}
+
+struct SpinnerCoverLifetimeView {
+    root: Entity<Root>,
+    fade: Entity<CachedSpinnerCover>,
+    bounds: Bounds<Pixels>,
+    body_shown: bool,
+}
+
+impl gpui::Render for SpinnerCoverLifetimeView {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let position = || {
+            div()
+                .absolute()
+                .left(self.bounds.left())
+                .top(self.bounds.top())
+                .w(self.bounds.size.width)
+                .h(self.bounds.size.height)
+        };
+        div()
+            .relative()
+            .size_full()
+            .child(self.root.clone())
+            .child(self.fade.clone().cached(position().style().clone()))
+            .when(self.body_shown, |root| {
+                root.child(SpinnerOccluder::new(
+                    position().bg(hsla(Appearance::Dark.theme().raised)),
+                    Layer::Menu,
+                    None,
+                ))
+            })
+    }
+}
+
+#[gpui::test]
+fn per_frame_spinner_cover_expires_while_cached_cover_persists(cx: &mut TestAppContext) {
+    let mut first = session("first");
+    first.cwd = None;
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&first));
+    let layers = RecordingSpinnerLayers::install(&mut gui);
+    gui.feed(HostMessage::SessionChanged(Box::new(working_session(
+        first,
+    ))));
+    let tab = gui.bounds("working-spinner-14");
+    let renders = Rc::new(Cell::new(0));
+    let (view, fade) = gui.window.update(|window, cx| {
+        let root = window.root::<Root>().unwrap().unwrap();
+        let fade = cx.new(|_| CachedSpinnerCover {
+            renders: renders.clone(),
+            shown: true,
+        });
+        let view = window.replace_root(cx, |_, _| SpinnerCoverLifetimeView {
+            root,
+            fade: fade.clone(),
+            bounds: tab,
+            body_shown: true,
+        });
+        (view, fade)
+    });
+    gui.refresh();
+    let covered = layers.sprite_at(tab);
+    assert!(covered.visible);
+    assert_eq!(covered.bodies().len(), 1);
+    assert_eq!(covered.shades().len(), 1);
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+
+    let renders_before = renders.get();
+    gui.window.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.body_shown = false;
+            cx.notify();
+        })
+    });
+    gui.refresh();
+    assert_eq!(renders.get(), renders_before);
+    let cached = layers.sprite_at(tab);
+    assert!(cached.visible);
+    assert!(cached.bodies().is_empty());
+    assert_eq!(cached.shades(), covered.shades());
+    assert!(!cx.dispatcher.advance_clock_to_next_timer());
+
+    gui.window.update(|_, cx| {
+        fade.update(cx, |fade, cx| {
+            fade.shown = false;
+            cx.notify();
+        })
+    });
+    gui.refresh();
+    assert_eq!(renders.get(), renders_before + 1);
+    assert!(layers.sprite_at(tab).shades().is_empty());
+}
+
+#[gpui::test]
+fn native_working_badges_follow_the_sidebar_clip_and_remove_scrolled_out_layers(
+    cx: &mut TestAppContext,
+) {
+    let first = session("aaa");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&first));
+    let layers = RecordingSpinnerLayers::install(&mut gui);
+    let sessions = std::iter::once(working_session(first))
+        .chain((0..25).map(|index| session(&format!("session-{index:02}"))))
+        .collect();
+    gui.feed(HostMessage::Sessions(sessions));
+    let list = gui.bounds("sidebar-sessions");
+    let sidebar = gui.bounds("working-spinner-16");
+    let tab = gui.bounds("working-spinner-14");
+    let shift = sidebar.top() - list.top() + sidebar.size.height / 2.;
+    gui.wheel_over(
+        "sidebar-sessions",
+        ScrollDelta::Pixels(point(px(0.), -shift)),
+    );
+    let clipped = gui.bounds("working-spinner-16");
+    let clip = clipped.intersect(&list);
+    assert!(!clip.is_empty() && clip != clipped);
+    assert_eq!(layers.sprite_at(clipped).clip, clip);
+    assert_spinner_path(
+        &mut gui,
+        &layers,
+        clipped,
+        "working-spinner-head-16",
+        true,
+        false,
+    );
+
+    gui.wheel_over(
+        "sidebar-sessions",
+        ScrollDelta::Pixels(point(px(0.), px(-100.))),
+    );
+    let active: Vec<_> = layers
+        .0
+        .borrow()
+        .sprites
+        .values()
+        .map(|sprite| sprite.bounds)
+        .collect();
+    assert_eq!(active, [tab]);
+    assert_spinner_path(
+        &mut gui,
+        &layers,
+        tab,
+        "working-spinner-head-14",
+        true,
+        false,
+    );
+
+    gui.wheel_over(
+        "sidebar-sessions",
+        ScrollDelta::Pixels(point(px(0.), px(200.))),
+    );
+    assert_spinner_path(
+        &mut gui,
+        &layers,
+        sidebar,
+        "working-spinner-head-16",
+        true,
+        false,
+    );
+}
+
 #[gpui::test]
 fn working_badges_rotate_together_and_stop_when_idle(cx: &mut TestAppContext) {
     let mut first = session("first");
@@ -5050,7 +5823,63 @@ impl gpui::Render for FrameCounter {
 }
 
 #[gpui::test]
-fn settings_apply_the_maximum_refresh_rate_to_the_connected_host_and_working_badges(
+fn focused_session_follows_pane_focus_tab_selection_and_close(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let third = session("third");
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    workspace
+        .split(PaneId(1), Axis::Horizontal, START.into())
+        .unwrap();
+    workspace.add_tab(Some(PaneId(1)), third.id.clone(), None, TabState::Live);
+    workspace.activate_tab(PaneId(1), TabId(1));
+    PaneFocus::default().record(&mut workspace, PaneId(1));
+    assign_saved_sessions(
+        &mut workspace,
+        &[(TabId(1), &first.id), (TabId(2), &second.id)],
+    );
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, false);
+    let assert_focus = |gui: &Gui, sessions: &[Option<SessionId>]| {
+        let focused: Vec<_> = gui
+            .requests()
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::SetFocusedSession(session) => Some(session),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(focused, sessions);
+    };
+    assert_focus(&gui, &[Some(first.id.clone())]);
+    gui.feed(HostMessage::Sessions(vec![
+        first.clone(),
+        second.clone(),
+        third.clone(),
+    ]));
+    assert_focus(&gui, &[]);
+
+    gui.click("pane-body-2");
+    assert_focus(&gui, &[Some(second.id.clone())]);
+    gui.click("pane-body-1");
+    assert_focus(&gui, &[Some(first.id.clone())]);
+    gui.click("tab-3");
+    assert_focus(&gui, &[Some(third.id.clone())]);
+    gui.click("pane-body-1");
+    assert_focus(&gui, &[]);
+
+    gui.feed(HostMessage::SessionRemoved(third.id));
+    assert_focus(&gui, &[Some(first.id.clone())]);
+    gui.feed(HostMessage::SessionRemoved(first.id));
+    assert_focus(&gui, &[Some(second.id.clone())]);
+    gui.feed(HostMessage::SessionRemoved(second.id));
+    assert_focus(&gui, &[None]);
+}
+
+#[gpui::test]
+fn settings_apply_refresh_rates_to_the_host_and_the_maximum_to_working_badges(
     cx: &mut TestAppContext,
 ) {
     let mut info = session("working");
@@ -5058,7 +5887,7 @@ fn settings_apply_the_maximum_refresh_rate_to_the_connected_host_and_working_bad
     let mut gui = Gui::with_tabs(cx, &[info.clone()]);
     assert_eq!(
         gui.requests().first(),
-        Some(&ClientMessage::SetMaxRefreshRate(RefreshRate::Hz60)),
+        Some(&ClientMessage::SetRefreshRates(RefreshRates::default())),
     );
 
     let frames = Rc::new(Cell::new(0));
@@ -5103,7 +5932,10 @@ fn settings_apply_the_maximum_refresh_rate_to_the_connected_host_and_working_bad
     gui.refresh();
     assert_eq!(
         gui.requests(),
-        [ClientMessage::SetMaxRefreshRate(RefreshRate::Hz5)]
+        [ClientMessage::SetRefreshRates(RefreshRates {
+            max: RefreshRate::Hz5,
+            ..RefreshRates::default()
+        })]
     );
     let Loaded::Saved(saved) = Settings::load(&gui.state.0.join("settings.json")).unwrap() else {
         panic!("the maximum refresh rate should be saved");
@@ -5130,7 +5962,10 @@ fn settings_apply_the_maximum_refresh_rate_to_the_connected_host_and_working_bad
     gui.refresh();
     assert_eq!(
         gui.requests(),
-        [ClientMessage::SetMaxRefreshRate(RefreshRate::Hz30)]
+        [ClientMessage::SetRefreshRates(RefreshRates {
+            max: RefreshRate::Hz30,
+            ..RefreshRates::default()
+        })]
     );
     let before = frames.get();
     gui.advance_clock(Duration::from_millis(99));
@@ -5138,6 +5973,43 @@ fn settings_apply_the_maximum_refresh_rate_to_the_connected_host_and_working_bad
     gui.advance_clock(Duration::from_millis(1));
     assert_eq!(frames.get(), before + 1);
     check_phase(&mut gui, 5);
+
+    for selector in [
+        "focused-output-refresh-rate-60",
+        "focused-output-refresh-rate-30",
+        "focused-output-refresh-rate-15",
+        "focused-output-refresh-rate-10",
+        "focused-output-refresh-rate-5",
+        "other-output-refresh-rate-60",
+        "other-output-refresh-rate-30",
+        "other-output-refresh-rate-15",
+        "other-output-refresh-rate-10",
+        "other-output-refresh-rate-5",
+    ] {
+        assert!(settings.debug_bounds(selector).is_some());
+    }
+    let focused_changed = RefreshRates {
+        max: RefreshRate::Hz30,
+        focused_output: RefreshRate::Hz60,
+        ..RefreshRates::default()
+    };
+    let both_changed = RefreshRates {
+        other_output: RefreshRate::Hz60,
+        ..focused_changed
+    };
+    for (selector, rates) in [
+        ("focused-output-refresh-rate-60", focused_changed),
+        ("other-output-refresh-rate-60", both_changed),
+    ] {
+        choose(&mut settings, selector);
+        gui.refresh();
+        assert_eq!(gui.requests(), [ClientMessage::SetRefreshRates(rates)]);
+        let Loaded::Saved(saved) = Settings::load(&gui.state.0.join("settings.json")).unwrap()
+        else {
+            panic!("the refresh rates should be saved");
+        };
+        assert_eq!(saved.refresh_rates(), rates);
+    }
 }
 
 #[gpui::test]
@@ -6138,6 +7010,10 @@ fn a_host_disconnect_discards_waiting_input_and_the_tab_accepts_input_after_reco
     gui.click_at(button);
 
     gui.host = reconnected_host;
+    assert!(
+        gui.requests()
+            .contains(&ClientMessage::SetFocusedSession(Some(second.id.clone())))
+    );
     gui.feed(HostMessage::Sessions(sessions));
     let grid = gui.attachment(&second.id);
     gui.frame(
@@ -8718,9 +9594,7 @@ fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
     });
     let handle = open_settings_window(cx);
     let mut view = VisualTestContext::from_window(handle, cx);
-    view.simulate_resize(size(px(560.), px(1200.)));
-    view.run_until_parked();
-    view.update(|window, cx| window.simulate_next_frame(cx));
+    scroll_settings_to_bottom(&mut view);
     assert_eq!(scans.load(Ordering::Relaxed), 0);
     assert_eq!(cx.opened_url(), None);
 

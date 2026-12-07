@@ -5,7 +5,7 @@ use fief_model::{
     labels::{badge, program_title, session_row_labels, session_tooltip_text},
     workspace::tabs::{TabId, TabState},
 };
-use gpui::{AnyView, App, AppContext, Context, Render, WeakEntity, Window, div};
+use gpui::{AnyView, App, AppContext, Context, IntoElement, Render, WeakEntity, Window, div};
 
 #[derive(Clone)]
 pub(crate) enum SessionTooltipTarget {
@@ -84,8 +84,8 @@ impl SessionTooltip {
 impl Render for SessionTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         match self.label(cx) {
-            Some(label) => tooltip_body(&label, cx),
-            None => div(),
+            Some(label) => tooltip_body(&label, cx).into_any_element(),
+            None => div().into_any_element(),
         }
     }
 }

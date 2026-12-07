@@ -151,17 +151,17 @@ impl Root {
         root._subscriptions.push(moved);
         let settings = &cx.global::<SettingsGlobal>().0;
         let mut accent = settings.accent;
-        let mut max_refresh_rate = settings.max_refresh_rate;
+        let mut refresh_rates = settings.refresh_rates();
         let settings = cx.observe_global::<SettingsGlobal>(move |root, cx| {
             let settings = &cx.global::<SettingsGlobal>().0;
             root.host_sessions
                 .set_keep_awake_enabled(settings.keep_awake_while_working, cx);
             let accent_changed = settings.accent != accent;
             accent = settings.accent;
-            if max_refresh_rate != settings.max_refresh_rate {
-                max_refresh_rate = settings.max_refresh_rate;
-                root.shared
-                    .send(ClientMessage::SetMaxRefreshRate(max_refresh_rate));
+            let rates = settings.refresh_rates();
+            if refresh_rates != rates {
+                refresh_rates = rates;
+                root.shared.send(ClientMessage::SetRefreshRates(rates));
             }
             let terminal_font_family = terminal_font_family(settings, cx.text_system()).to_owned();
             for pane in root.panes.values() {

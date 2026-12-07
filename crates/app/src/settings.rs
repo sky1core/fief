@@ -409,16 +409,21 @@ impl SettingsView {
         )
     }
 
-    fn max_refresh_rate_choices(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn refresh_rate_choices(
+        &self,
+        id_prefix: &str,
+        current: RefreshRate,
+        set: impl Fn(&mut Settings, RefreshRate) + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = theme(cx);
-        let current = cx.global::<SettingsGlobal>().0.max_refresh_rate;
         div()
             .flex()
             .flex_wrap()
             .gap_2()
             .children(RefreshRate::ALL.map(|rate| {
                 let hz = u32::from(rate);
-                let id = format!("max-refresh-rate-{hz}");
+                let id = format!("{id_prefix}-{hz}");
                 let label = format!("{hz} Hz");
                 let selected = rate == current;
                 crate::widgets::button_box(id.clone(), label)
@@ -439,7 +444,7 @@ impl SettingsView {
                             .cursor_pointer()
                             .hover(|style| style.bg(hsla(theme.raised)))
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.save_change(|settings| settings.max_refresh_rate = rate, cx);
+                                view.save_change(|settings| set(settings, rate), cx);
                             }))
                     })
             }))
@@ -605,7 +610,24 @@ impl Render for SettingsView {
             .text_size(px(13.))
             .child(section("Appearance").child(self.appearance_choices(cx)))
             .child(section("Accent Color").child(self.accent_choices(cx)))
-            .child(section("Maximum refresh rate").child(self.max_refresh_rate_choices(cx)))
+            .child(section("Maximum refresh rate").child(self.refresh_rate_choices(
+                "max-refresh-rate",
+                settings.max_refresh_rate,
+                |settings, rate| settings.max_refresh_rate = rate,
+                cx,
+            )))
+            .child(section("Focused session output refresh rate").child(self.refresh_rate_choices(
+                "focused-output-refresh-rate",
+                settings.focused_output_refresh_rate,
+                |settings, rate| settings.focused_output_refresh_rate = rate,
+                cx,
+            )))
+            .child(section("Other sessions output refresh rate").child(self.refresh_rate_choices(
+                "other-output-refresh-rate",
+                settings.other_output_refresh_rate,
+                |settings, rate| settings.other_output_refresh_rate = rate,
+                cx,
+            )))
             .child(
                 section("Start folder")
                     .child(

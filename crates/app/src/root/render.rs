@@ -8,7 +8,7 @@ use crate::{
 use fief_model::quit::QuitState;
 use gpui::{
     AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder, px,
+    Render, Styled, Subscription, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px,
 };
 
 use super::{Root, RootRegion};
@@ -198,6 +198,14 @@ impl Render for Root {
                                 .occlude(),
                         )
                     }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    |_, (), window, cx| SpinnerClock::finish_native_frame(window, cx),
+                )
+                .absolute()
+                .size_0(),
             )
     }
 }

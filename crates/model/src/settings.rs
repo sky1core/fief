@@ -2,7 +2,7 @@ use crate::developer_caches::CacheSettings;
 use crate::stored::{self, Loaded};
 use crate::trash::TrashSettings;
 use fief_core::{
-    protocol::{self, RefreshRate},
+    protocol::{self, RefreshRate, RefreshRates},
     theme::AccentPalette,
 };
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,10 @@ pub struct Settings {
     pub keep_awake_while_working: bool,
     #[serde(default)]
     pub max_refresh_rate: RefreshRate,
+    #[serde(default = "default_focused_output_refresh_rate")]
+    pub focused_output_refresh_rate: RefreshRate,
+    #[serde(default = "default_other_output_refresh_rate")]
+    pub other_output_refresh_rate: RefreshRate,
     #[serde(default)]
     pub caches: CacheSettings,
     #[serde(default)]
@@ -96,6 +100,14 @@ fn default_keep_awake_while_working() -> bool {
     true
 }
 
+fn default_focused_output_refresh_rate() -> RefreshRate {
+    RefreshRates::DEFAULT_FOCUSED_OUTPUT
+}
+
+fn default_other_output_refresh_rate() -> RefreshRate {
+    RefreshRates::DEFAULT_OTHER_OUTPUT
+}
+
 impl Settings {
     pub fn defaults(home: &Path) -> Self {
         Self {
@@ -108,8 +120,18 @@ impl Settings {
             audible_bell: default_audible_bell(),
             keep_awake_while_working: default_keep_awake_while_working(),
             max_refresh_rate: RefreshRate::default(),
+            focused_output_refresh_rate: default_focused_output_refresh_rate(),
+            other_output_refresh_rate: default_other_output_refresh_rate(),
             caches: CacheSettings::default(),
             trash: TrashSettings::default(),
+        }
+    }
+
+    pub fn refresh_rates(&self) -> RefreshRates {
+        RefreshRates {
+            max: self.max_refresh_rate,
+            focused_output: self.focused_output_refresh_rate,
+            other_output: self.other_output_refresh_rate,
         }
     }
 
@@ -212,6 +234,8 @@ mod tests {
                 audible_bell: true,
                 keep_awake_while_working: true,
                 max_refresh_rate: RefreshRate::Hz60,
+                focused_output_refresh_rate: RefreshRate::Hz10,
+                other_output_refresh_rate: RefreshRate::Hz5,
                 caches: CacheSettings::default(),
                 trash: TrashSettings::default(),
             },
@@ -307,6 +331,8 @@ mod tests {
         let path = fixture.path();
         let defaults = Settings::defaults(Path::new("/work"));
         assert_eq!(defaults.max_refresh_rate, RefreshRate::Hz60);
+        assert_eq!(defaults.focused_output_refresh_rate, RefreshRate::Hz10);
+        assert_eq!(defaults.other_output_refresh_rate, RefreshRate::Hz5);
         for rate in RefreshRate::ALL {
             let saved = defaults
                 .save_change(Some(&path), |settings| settings.max_refresh_rate = rate)
@@ -339,6 +365,8 @@ mod tests {
                 panic!("the old refresh rate should be ignored");
             };
             assert_eq!(settings.max_refresh_rate, expected);
+            assert_eq!(settings.focused_output_refresh_rate, RefreshRate::Hz10);
+            assert_eq!(settings.other_output_refresh_rate, RefreshRate::Hz5);
         }
     }
 

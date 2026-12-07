@@ -5,7 +5,7 @@ use crate::{
 };
 use fief_core::protocol::{
     self, ClientMessage, GridSize, HostMessage, MAX_SCROLLBACK_LINES, PROTOCOL_VERSION,
-    QuitProgram, RefreshRate, Resume, RunningProgram, SessionId, SessionInfo, read_message,
+    QuitProgram, RefreshRates, Resume, RunningProgram, SessionId, SessionInfo, read_message,
     valid_program_name, valid_resume_line, write_message,
 };
 use fief_core::theme::Appearance;
@@ -33,7 +33,6 @@ use std::{
 
 const METADATA_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const INTERACTIVE_FRAME_WINDOW: Duration = Duration::from_secs(1);
-const OUTPUT_FRAME_INTERVAL: Duration = RefreshRate::Hz10.interval();
 const CLIPBOARD_PART_BYTES: usize = 1024 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const SHUTDOWN_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -381,7 +380,8 @@ impl Host {
                 message: "Hello was already received".into(),
             }),
             ClientMessage::SetAppearance(appearance) => self.set_appearance(appearance),
-            ClientMessage::SetMaxRefreshRate(rate) => outbox.set_max_refresh_rate(rate),
+            ClientMessage::SetRefreshRates(rates) => outbox.set_refresh_rates(rates),
+            ClientMessage::SetFocusedSession(session) => outbox.set_focused_session(session),
             ClientMessage::Create {
                 session,
                 cwd,
@@ -935,7 +935,7 @@ enum TerminalResult {
 struct Pending {
     items: Vec<Outgoing>,
     dirty: HashSet<SessionId>,
-    max_refresh_rate: RefreshRate,
+    frame_schedule: Arc<FrameSchedule>,
     closed: bool,
     finishing: bool,
 }
@@ -947,11 +947,10 @@ impl Pending {
         subscriptions: &HashMap<SessionId, Subscription>,
         frames: &mut FrameBatch,
     ) -> Result<OutgoingBatch, Option<Instant>> {
-        let minimum_interval = self.max_refresh_rate.interval();
-        if self.items.is_empty() {
+        let frame_schedule = if self.items.is_empty() {
             let deadline = take_ready_frames(
                 now,
-                minimum_interval,
+                &self.frame_schedule,
                 subscriptions,
                 &mut self.dirty,
                 &mut frames.ready,
@@ -960,13 +959,15 @@ impl Pending {
             if frames.ready.is_empty() {
                 return Err(deadline);
             }
+            None
         } else {
             mem::swap(&mut self.dirty, &mut frames.dirty);
-        }
+            Some(self.frame_schedule.clone())
+        };
         Ok(OutgoingBatch {
             items: mem::take(&mut self.items),
             now,
-            minimum_interval,
+            frame_schedule,
         })
     }
 }
@@ -974,7 +975,37 @@ impl Pending {
 struct OutgoingBatch {
     items: Vec<Outgoing>,
     now: Instant,
-    minimum_interval: Duration,
+    frame_schedule: Option<Arc<FrameSchedule>>,
+}
+
+#[derive(Clone, Default)]
+struct FrameSchedule {
+    intervals: FrameIntervals,
+    focused_session: Option<SessionId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameIntervals {
+    minimum: Duration,
+    focused_output: Duration,
+    other_output: Duration,
+}
+
+impl FrameIntervals {
+    fn new(rates: RefreshRates) -> Self {
+        let minimum = rates.max.interval();
+        Self {
+            minimum,
+            focused_output: rates.focused_output.interval().max(minimum),
+            other_output: rates.other_output.interval().max(minimum),
+        }
+    }
+}
+
+impl Default for FrameIntervals {
+    fn default() -> Self {
+        Self::new(RefreshRates::default())
+    }
 }
 
 #[derive(Default)]
@@ -986,12 +1017,14 @@ struct FrameBatch {
 
 fn take_ready_frames(
     now: Instant,
-    minimum_interval: Duration,
+    schedule: &FrameSchedule,
     subscriptions: &HashMap<SessionId, Subscription>,
     dirty: &mut HashSet<SessionId>,
     ready: &mut Vec<SessionId>,
     mut batch_frames: bool,
 ) -> Option<Instant> {
+    let intervals = schedule.intervals;
+    let minimum_interval = intervals.minimum;
     let mut deadline: Option<Instant> = None;
     ready.extend(dirty.extract_if(|id| {
         let Some(subscription) = subscriptions.get(id) else {
@@ -1002,8 +1035,10 @@ fn take_ready_frames(
         };
         let output_interval = if active.sent.is_none() {
             minimum_interval
+        } else if schedule.focused_session.as_ref() == Some(id) {
+            intervals.focused_output
         } else {
-            OUTPUT_FRAME_INTERVAL.max(minimum_interval)
+            intervals.other_output
         };
         let batch_interval = if batch_frames {
             minimum_interval
@@ -1044,10 +1079,19 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    fn set_max_refresh_rate(&self, rate: RefreshRate) {
+    fn set_refresh_rates(&self, rates: RefreshRates) {
+        let intervals = FrameIntervals::new(rates);
         let mut pending = lock(&self.pending);
-        if pending.max_refresh_rate != rate {
-            pending.max_refresh_rate = rate;
+        if pending.frame_schedule.intervals != intervals {
+            Arc::make_mut(&mut pending.frame_schedule).intervals = intervals;
+            self.ready.notify_one();
+        }
+    }
+
+    fn set_focused_session(&self, session: Option<SessionId>) {
+        let mut pending = lock(&self.pending);
+        if pending.frame_schedule.focused_session != session {
+            Arc::make_mut(&mut pending.frame_schedule).focused_session = session;
             self.ready.notify_one();
         }
     }
@@ -1378,9 +1422,8 @@ fn append_pending(
     let OutgoingBatch {
         items,
         now,
-        minimum_interval,
+        frame_schedule,
     } = outgoing;
-    let has_items = !items.is_empty();
     let mut result_frame = false;
     for item in items {
         match item {
@@ -1460,10 +1503,10 @@ fn append_pending(
             }
         }
     }
-    if has_items {
+    if let Some(schedule) = frame_schedule {
         take_ready_frames(
             now,
-            minimum_interval,
+            &schedule,
             subscriptions,
             &mut frames.dirty,
             &mut frames.ready,
@@ -1503,6 +1546,16 @@ fn append_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fief_core::protocol::RefreshRate;
+
+    fn rates_with_max(max: RefreshRate) -> RefreshRates {
+        RefreshRates {
+            max,
+            ..RefreshRates::default()
+        }
+    }
+
+    const OTHER_OUTPUT_INTERVAL: Duration = RefreshRates::DEFAULT_OTHER_OUTPUT.interval();
 
     #[test]
     fn a_quiet_session_flushes_without_sending_a_busy_session_above_its_maximum() {
@@ -1911,61 +1964,135 @@ mod tests {
     }
 
     #[test]
-    fn continuous_output_is_capped_at_ten_hertz_and_output_after_idle_is_immediate() {
+    fn continuous_output_uses_the_sessions_rate_capped_by_the_maximum() {
         use crate::session::tests::emulate_output;
 
-        for (rate, nanos) in [
-            (None, 100_000_000),
-            (Some(RefreshRate::Hz60), 100_000_000),
-            (Some(RefreshRate::Hz30), 100_000_000),
-            (Some(RefreshRate::Hz15), 100_000_000),
-            (Some(RefreshRate::Hz10), 100_000_000),
-            (Some(RefreshRate::Hz5), 200_000_000),
+        for (rates, focused_hz, other_hz) in [
+            (None, RefreshRate::Hz10, RefreshRate::Hz5),
+            (
+                Some(RefreshRates {
+                    max: RefreshRate::Hz60,
+                    focused_output: RefreshRate::Hz30,
+                    other_output: RefreshRate::Hz15,
+                }),
+                RefreshRate::Hz30,
+                RefreshRate::Hz15,
+            ),
+            (
+                Some(RefreshRates {
+                    max: RefreshRate::Hz10,
+                    focused_output: RefreshRate::Hz60,
+                    other_output: RefreshRate::Hz30,
+                }),
+                RefreshRate::Hz10,
+                RefreshRate::Hz10,
+            ),
         ] {
-            let start = Instant::now();
-            let interval = Duration::from_nanos(nanos);
-            let id = SessionId("output".into());
-            let session = test_session(&id);
-            let host = host_with(&session);
-            let outbox = Arc::new(Outbox::default());
-            if let Some(rate) = rate {
-                host.handle(&outbox, ClientMessage::SetMaxRefreshRate(rate));
-            }
-            session.subscribe(&outbox, 0);
-            let mut subscriptions = HashMap::new();
-            assert!(frames_at(&outbox, &mut subscriptions, start).unwrap()[0].full);
+            for (focused, rate) in [(true, focused_hz), (false, other_hz)] {
+                let start = Instant::now();
+                let interval = rate.interval();
+                let id = SessionId("output".into());
+                let session = test_session(&id);
+                let host = host_with(&session);
+                let outbox = Arc::new(Outbox::default());
+                if let Some(rates) = rates {
+                    host.handle(&outbox, ClientMessage::SetRefreshRates(rates));
+                }
+                if focused {
+                    host.handle(&outbox, ClientMessage::SetFocusedSession(Some(id.clone())));
+                }
+                session.subscribe(&outbox, 0);
+                let mut subscriptions = HashMap::new();
+                assert!(frames_at(&outbox, &mut subscriptions, start).unwrap()[0].full);
 
-            for tick in 1..=3 {
-                let deadline = start + interval * tick;
-                emulate_output(&session, b"x");
+                for tick in 1..=3 {
+                    let deadline = start + interval * tick;
+                    emulate_output(&session, b"x");
+                    assert_eq!(
+                        frames_at(
+                            &outbox,
+                            &mut subscriptions,
+                            deadline - Duration::from_nanos(1)
+                        ),
+                        Err(Some(deadline)),
+                    );
+                    emulate_output(&session, b"y");
+                    let frames = frames_at(&outbox, &mut subscriptions, deadline).unwrap();
+                    assert_eq!(frames.len(), 1);
+                    let text: String = frames[0].lines[0]
+                        .cells
+                        .iter()
+                        .map(|cell| cell.ch)
+                        .collect();
+                    assert!(text.starts_with(&"xy".repeat(tick as usize)), "{text:?}");
+                }
+
+                let after_idle = start + Duration::from_secs(1);
                 assert_eq!(
-                    frames_at(
-                        &outbox,
-                        &mut subscriptions,
-                        deadline - Duration::from_nanos(1)
-                    ),
-                    Err(Some(deadline)),
+                    frames_at(&outbox, &mut subscriptions, after_idle),
+                    Err(None)
                 );
-                emulate_output(&session, b"y");
-                let frames = frames_at(&outbox, &mut subscriptions, deadline).unwrap();
-                assert_eq!(frames.len(), 1);
-                let text: String = frames[0].lines[0]
-                    .cells
-                    .iter()
-                    .map(|cell| cell.ch)
-                    .collect();
-                assert!(text.starts_with(&"xy".repeat(tick as usize)), "{text:?}");
+                emulate_output(&session, b"z");
+                assert_eq!(
+                    frames_at(&outbox, &mut subscriptions, after_idle)
+                        .unwrap()
+                        .len(),
+                    1
+                );
             }
-
-            let after_idle = start + Duration::from_secs(1);
-            emulate_output(&session, b"z");
-            assert_eq!(
-                frames_at(&outbox, &mut subscriptions, after_idle)
-                    .unwrap()
-                    .len(),
-                1
-            );
         }
+    }
+
+    #[test]
+    fn focus_and_output_rate_changes_retime_pending_frames() {
+        use crate::session::tests::emulate_output;
+
+        let start = Instant::now();
+        let id = SessionId("output".into());
+        let session = test_session(&id);
+        let host = host_with(&session);
+        let outbox = Arc::new(Outbox::default());
+        let mut subscriptions = HashMap::new();
+        session.subscribe(&outbox, 0);
+        frames_at(&outbox, &mut subscriptions, start).unwrap();
+
+        emulate_output(&session, b"one");
+        let focused_at = start + RefreshRate::Hz10.interval();
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, focused_at),
+            Err(Some(start + RefreshRate::Hz5.interval()))
+        );
+        host.handle(&outbox, ClientMessage::SetFocusedSession(Some(id)));
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, focused_at)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        emulate_output(&session, b"two");
+        let next = focused_at + RefreshRate::Hz10.interval();
+        let before = next - Duration::from_nanos(1);
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, before),
+            Err(Some(next))
+        );
+        host.handle(&outbox, ClientMessage::SetFocusedSession(None));
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, next),
+            Err(Some(focused_at + RefreshRate::Hz5.interval()))
+        );
+        host.handle(
+            &outbox,
+            ClientMessage::SetRefreshRates(RefreshRates {
+                other_output: RefreshRate::Hz15,
+                ..RefreshRates::default()
+            }),
+        );
+        assert_eq!(
+            frames_at(&outbox, &mut subscriptions, next).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -1978,8 +2105,17 @@ mod tests {
         let host = host_with(&session);
         let slow = Arc::new(Outbox::default());
         let faster = Arc::new(Outbox::default());
-        host.handle(&slow, ClientMessage::SetMaxRefreshRate(RefreshRate::Hz5));
-        host.handle(&faster, ClientMessage::SetMaxRefreshRate(RefreshRate::Hz30));
+        host.handle(
+            &slow,
+            ClientMessage::SetRefreshRates(rates_with_max(RefreshRate::Hz5)),
+        );
+        host.handle(
+            &faster,
+            ClientMessage::SetRefreshRates(rates_with_max(RefreshRate::Hz30)),
+        );
+        for outbox in [&slow, &faster] {
+            host.handle(outbox, ClientMessage::SetFocusedSession(Some(id.clone())));
+        }
         session.subscribe(&slow, 0);
         session.subscribe(&faster, 0);
         let mut slow_subscriptions = HashMap::new();
@@ -1999,7 +2135,10 @@ mod tests {
                 .len(),
             1
         );
-        host.handle(&slow, ClientMessage::SetMaxRefreshRate(RefreshRate::Hz60));
+        host.handle(
+            &slow,
+            ClientMessage::SetRefreshRates(rates_with_max(RefreshRate::Hz60)),
+        );
         assert_eq!(
             frames_at(&slow, &mut slow_subscriptions, next)
                 .unwrap()
@@ -2008,7 +2147,10 @@ mod tests {
         );
 
         emulate_output(&session, b"two");
-        host.handle(&slow, ClientMessage::SetMaxRefreshRate(RefreshRate::Hz5));
+        host.handle(
+            &slow,
+            ClientMessage::SetRefreshRates(rates_with_max(RefreshRate::Hz5)),
+        );
         let faster_deadline = next + Duration::from_millis(100);
         let slow_deadline = next + Duration::from_millis(200);
         assert_eq!(
@@ -2038,7 +2180,10 @@ mod tests {
         let session = test_session(&id);
         let host = host_with(&session);
         let outbox = Arc::new(Outbox::default());
-        host.handle(&outbox, ClientMessage::SetMaxRefreshRate(RefreshRate::Hz5));
+        host.handle(
+            &outbox,
+            ClientMessage::SetRefreshRates(rates_with_max(RefreshRate::Hz5)),
+        );
         session.subscribe(&outbox, 0);
         let mut subscriptions = HashMap::new();
         assert!(frames_at(&outbox, &mut subscriptions, start).unwrap()[0].full);
@@ -2084,7 +2229,10 @@ mod tests {
             let session = test_session(&id);
             let host = host_with(&session);
             let outbox = Arc::new(Outbox::default());
-            host.handle(&outbox, ClientMessage::SetMaxRefreshRate(rate));
+            host.handle(
+                &outbox,
+                ClientMessage::SetRefreshRates(rates_with_max(rate)),
+            );
             session.subscribe(&outbox, 0);
             let mut subscriptions = HashMap::new();
             assert!(frames_at(&outbox, &mut subscriptions, start).unwrap()[0].full);
@@ -2093,9 +2241,7 @@ mod tests {
             emulate_output(&session, b"timer: ");
             assert_eq!(
                 frames_at(&outbox, &mut subscriptions, input_at),
-                Err(Some(
-                    start + Duration::from_millis(100).max(rate.interval())
-                ))
+                Err(Some(start + OTHER_OUTPUT_INTERVAL.max(rate.interval())))
             );
             host.handle(
                 &outbox,
@@ -2155,7 +2301,10 @@ mod tests {
             emulate_output(&session, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n");
             let host = host_with(&session);
             let outbox = Arc::new(Outbox::default());
-            host.handle(&outbox, ClientMessage::SetMaxRefreshRate(RefreshRate::Hz30));
+            host.handle(
+                &outbox,
+                ClientMessage::SetRefreshRates(rates_with_max(RefreshRate::Hz30)),
+            );
             session.subscribe(&outbox, 0);
             let mut subscriptions = HashMap::new();
             frames_at(&outbox, &mut subscriptions, start).unwrap();
@@ -2236,7 +2385,7 @@ mod tests {
             );
 
             session.set_appearance(Appearance::Dark);
-            let regular_deadline = last_fast_frame_at + Duration::from_millis(100);
+            let regular_deadline = last_fast_frame_at + OTHER_OUTPUT_INTERVAL;
             for now in [last_fast_frame_at, window_end] {
                 assert_eq!(
                     frames_at(&outbox, &mut subscriptions, now),
@@ -2263,8 +2412,9 @@ mod tests {
         let first_session = test_session(&first);
         let second_session = test_session(&second);
         let outbox = Arc::new(Outbox::default());
-        outbox.set_max_refresh_rate(RefreshRate::Hz30);
+        outbox.set_refresh_rates(rates_with_max(RefreshRate::Hz30));
         let mut subscriptions = HashMap::new();
+        outbox.set_focused_session(Some(first.clone()));
         first_session.subscribe(&outbox, 0);
         assert_eq!(
             frames_at(&outbox, &mut subscriptions, start).unwrap().len(),
@@ -2330,7 +2480,7 @@ mod tests {
         let active = test_session(&active_id);
         let busy = test_session(&busy_id);
         let outbox = Arc::new(Outbox::default());
-        outbox.set_max_refresh_rate(RefreshRate::Hz30);
+        outbox.set_refresh_rates(rates_with_max(RefreshRate::Hz30));
         let host = host_with(&active);
         active.subscribe(&outbox, 0);
         busy.subscribe(&outbox, 0);
@@ -2362,7 +2512,7 @@ mod tests {
                 [&active_id]
             );
         }
-        let deadline = start + Duration::from_millis(100);
+        let deadline = start + OTHER_OUTPUT_INTERVAL;
         assert_eq!(
             frames_at(&outbox, &mut subscriptions, fast),
             Err(Some(deadline))
@@ -2406,7 +2556,7 @@ mod tests {
                 last: true,
             }]
         );
-        let deadline = start + OUTPUT_FRAME_INTERVAL;
+        let deadline = start + OTHER_OUTPUT_INTERVAL;
         assert_eq!(
             frames_at(
                 &outbox,
@@ -2429,7 +2579,7 @@ mod tests {
         let id = SessionId("reattached".into());
         let session = test_session(&id);
         let outbox = Arc::new(Outbox::default());
-        outbox.set_max_refresh_rate(RefreshRate::Hz30);
+        outbox.set_refresh_rates(rates_with_max(RefreshRate::Hz30));
         let mut subscriptions = HashMap::new();
         session.subscribe(&outbox, 0);
         assert_eq!(
@@ -2471,7 +2621,7 @@ mod tests {
         let outbox = Arc::new(Outbox::default());
         let host = host_with(&session);
         let mut subscriptions = HashMap::new();
-        outbox.set_max_refresh_rate(RefreshRate::Hz30);
+        outbox.set_refresh_rates(rates_with_max(RefreshRate::Hz30));
         let interval = RefreshRate::Hz30.interval();
         session.subscribe(&outbox, 0);
         frames_at(&outbox, &mut subscriptions, start).unwrap();
@@ -2516,7 +2666,7 @@ mod tests {
         emulate_output(&session, b"w");
         assert_eq!(
             frames_at(&outbox, &mut subscriptions, window_end + interval),
-            Err(Some(window_end + OUTPUT_FRAME_INTERVAL))
+            Err(Some(window_end + OTHER_OUTPUT_INTERVAL))
         );
     }
 
@@ -2541,7 +2691,7 @@ mod tests {
         emulate_output(&other, b"still busy");
         paused.pause_frames(&outbox, 1);
         assert_eq!(
-            messages_at(&outbox, &mut subscriptions, start + OUTPUT_FRAME_INTERVAL).unwrap(),
+            messages_at(&outbox, &mut subscriptions, start + OTHER_OUTPUT_INTERVAL).unwrap(),
             [HostMessage::FramesPaused {
                 session: paused_id,
                 request: 1
@@ -2550,7 +2700,7 @@ mod tests {
         let frames = frames_at(
             &outbox,
             &mut subscriptions,
-            other_start + OUTPUT_FRAME_INTERVAL,
+            other_start + OTHER_OUTPUT_INTERVAL,
         )
         .unwrap();
         assert!(matches!(frames.as_slice(), [frame] if frame.session == other_id));
@@ -2565,7 +2715,7 @@ mod tests {
         let session = test_session(&id);
         let host = host_with(&session);
         let outbox = Arc::new(Outbox::default());
-        outbox.set_max_refresh_rate(RefreshRate::Hz30);
+        outbox.set_refresh_rates(rates_with_max(RefreshRate::Hz30));
         session.subscribe(&outbox, 0);
         let mut subscriptions = HashMap::new();
         frames_at(&outbox, &mut subscriptions, start).unwrap();
@@ -2603,7 +2753,7 @@ mod tests {
                 &mut subscriptions,
                 reattached + RefreshRate::Hz30.interval()
             ),
-            Err(Some(reattached + Duration::from_millis(100))),
+            Err(Some(reattached + OTHER_OUTPUT_INTERVAL)),
         );
     }
 

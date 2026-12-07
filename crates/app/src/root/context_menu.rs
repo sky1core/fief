@@ -7,7 +7,7 @@ use crate::{
     input::{self, clipboard_paste},
     platform,
     widgets::{SessionLabelSizing, badge_mark, home_dir, session_labels},
-    working_spinner::SpinnerClock,
+    working_spinner::{Layer, SpinnerClock, SpinnerOccluder},
 };
 use fief_model::{
     labels::{badge, tab_label},
@@ -326,8 +326,9 @@ impl Root {
                 let label = tab_label(cwd, tab.name.as_deref(), home_dir(cx));
                 let info = self.session_info(&tab.session);
                 let program = info.and_then(|info| info.process.clone());
-                let mark = info
-                    .and_then(|info| badge_mark(&badge(info), px(14.), theme, RootRegion::TabList));
+                let mark = info.and_then(|info| {
+                    badge_mark(&badge(info), px(14.), theme, RootRegion::TabList, false)
+                });
                 div()
                     .id(("tab-list-item", tab_id.0))
                     .debug_selector(|| format!("tab-list-item-{}", tab_id.0))
@@ -491,7 +492,7 @@ impl Root {
                 .absolute()
                 .size_full()
                 .when(!link_menu, |overlay| overlay.occlude())
-                .child(anchor.child(panel)),
+                .child(anchor.child(SpinnerOccluder::new(panel, Layer::Menu, None))),
         )
         .with_priority(1)
     }

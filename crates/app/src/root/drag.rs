@@ -3,10 +3,13 @@ use crate::geometry::{
     FLOATING_RADIUS, FLOATING_RESIZE_CORNER, FLOATING_RESIZE_EDGE, FloatingOcclusion, PANE_BORDER,
     TAB_BAR_HEIGHT,
 };
-use crate::theme::{floating_shadow, hsla};
 use crate::{
     appearance::theme,
     geometry::{divider_position, gpui_bounds, model_edge, model_point, model_size},
+};
+use crate::{
+    theme::{floating_shadow, hsla},
+    working_spinner::{Layer, SpinnerOccluder},
 };
 use fief_model::workspace::{
     DIVIDER_THICKNESS,
@@ -254,7 +257,7 @@ impl Root {
             .filter(|floating| floating.is_visible())
             .map(|floating| {
                 let id = floating.pane().id();
-                div()
+                let frame = div()
                     .relative()
                     .size_full()
                     .occlude()
@@ -276,8 +279,8 @@ impl Root {
                             ]
                             .map(|edge| Self::render_floating_resize_zone(id, edge, cx)),
                         )
-                    })
-                    .into_any_element()
+                    });
+                SpinnerOccluder::new(frame, Layer::Floating, None).into_any_element()
             });
         let hidden = floating
             .filter(|floating| !floating.is_visible())
