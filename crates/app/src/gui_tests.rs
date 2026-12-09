@@ -6,7 +6,7 @@ use crate::{
     preferences::SettingsGlobal,
     root::{Root, RootRegion},
     settings,
-    sidebar::sidebar_branch_label,
+    sidebar::sidebar_row_label,
     terminal_view::TerminalPane,
     theme::hsla,
     widgets::{HomeDirectory, home_dir},
@@ -579,6 +579,19 @@ fn session(id: &str) -> SessionInfo {
         exit: None,
         resume: None,
     }
+}
+
+fn repository_session(id: &str) -> SessionInfo {
+    let mut info = session(id);
+    let root = Path::new("/gui").join(id);
+    info.git = Some(GitInfo {
+        repository: root.join(".git"),
+        root,
+        repo: id.into(),
+        worktree: None,
+        head: GitHead::Branch("main".into()),
+    });
+    info
 }
 
 fn input(session: &SessionId, bytes: &[u8]) -> ClientMessage {
@@ -3110,9 +3123,9 @@ fn floating_pane_maximizes_over_the_sidebar(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn floating_pane_blocks_clicks_on_covered_sidebar_rows(cx: &mut TestAppContext) {
-    let main = session("main");
-    let uncovered = session("a-uncovered");
-    let covered = session("b-covered");
+    let main = repository_session("main");
+    let uncovered = repository_session("a-uncovered");
+    let covered = repository_session("b-covered");
     let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
     gui.feed(HostMessage::Sessions(vec![
         main,
@@ -4390,30 +4403,30 @@ fn sidebar_group_headers_precede_their_rows_and_fit_long_labels(cx: &mut TestApp
     let mut gui = Gui::with_tabs(cx, &[home, web, docs, dashboard]);
 
     let mut top = gui.bounds("sidebar-sessions").top();
-    for (header, name, row, branch) in [
+    for (header, name, row, label) in [
         (
             "sidebar-group-home",
-            "sidebar-location-home-~",
+            "sidebar-location-home-Folders",
             "session-home",
-            None,
+            "sidebar-folder-home-~",
         ),
         (
             "sidebar-group-web",
             "sidebar-location-web-project-infrastructure",
             "session-web",
-            Some("sidebar-branch-web-feature/update-the-project-dashboard-for-mobile"),
+            "sidebar-branch-web-feature/update-the-project-dashboard-for-mobile",
         ),
         (
             "sidebar-group-docs",
             "sidebar-location-docs-docs",
             "session-docs",
-            Some("sidebar-branch-docs-main"),
+            "sidebar-branch-docs-main",
         ),
         (
             "sidebar-group-dashboard",
             "sidebar-location-dashboard-customer-dashboard-infrastructure-and-deployment-tools",
             "session-dashboard",
-            Some("sidebar-branch-dashboard-feature/replace-the-customer-dashboard-navigation"),
+            "sidebar-branch-dashboard-feature/replace-the-customer-dashboard-navigation",
         ),
     ] {
         let header = gui.bounds(header);
@@ -4423,11 +4436,132 @@ fn sidebar_group_headers_precede_their_rows_and_fit_long_labels(cx: &mut TestApp
         assert_eq!(header.bottom(), row.top());
         assert_eq!(row.size.height, px(28.));
         assert!(name.is_contained_within(&header));
-        if let Some(branch) = branch {
-            let branch = gui.bounds(branch);
-            assert!(branch.is_contained_within(&row));
-        }
+        assert!(gui.bounds(label).is_contained_within(&row));
         top = row.bottom();
+    }
+}
+
+#[gpui::test]
+fn sidebar_shows_folder_rows_together_with_a_label_for_each_session() {
+    let (paint, mut cx) = PaintTracking::with_test_context();
+    let cx = &mut cx;
+    let mut shell = session("shell");
+    shell.cwd = Some(START.into());
+    let git = GitInfo {
+        root: "/gui/repo".into(),
+        repository: "/gui/repo/.git".into(),
+        repo: "project".into(),
+        worktree: None,
+        head: GitHead::Branch("feature/ui".into()),
+    };
+    let mut claude = session("claude");
+    claude.agent_program = Some(AgentProgram::Claude);
+    claude.agent_place = Some(AgentPlace {
+        cwd: Path::new(START).join("notes"),
+        git: None,
+        edited_git: Some(git.clone()),
+    });
+    claude.status = Some(ProgramStatus {
+        state: ProgramState::Blocked,
+        kind: Some(BlockKind::Permission),
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut unknown = session("unknown");
+    unknown.cwd = None;
+    let mut repo = session("repo");
+    repo.git = Some(git.clone());
+    let mut gui = Gui::with_tabs(cx, &[shell, unknown, repo]);
+    gui.feed(HostMessage::SessionChanged(Box::new(claude)));
+    gui.window.update(|window, cx| {
+        window
+            .root::<Root>()
+            .unwrap()
+            .unwrap()
+            .update(cx, |root, cx| {
+                root.complete_sidebar_pull_request(
+                    PullRequestKey::for_git(&git).unwrap(),
+                    Some(1234567),
+                    cx,
+                );
+            });
+    });
+    gui.refresh();
+
+    let header = gui.bounds("sidebar-group-shell");
+    assert!(
+        gui.bounds("sidebar-location-shell-Folders")
+            .is_contained_within(&header)
+    );
+    assert!(gui.window.debug_bounds("sidebar-group-unknown").is_none());
+    assert!(gui.window.debug_bounds("sidebar-group-claude").is_none());
+    let mut top = header.bottom();
+    for (row, icon, label) in [
+        (
+            "session-shell",
+            "sidebar-icon-shell-shell",
+            "sidebar-folder-shell-~",
+        ),
+        (
+            "session-unknown",
+            "sidebar-icon-unknown-shell",
+            "sidebar-folder-unknown-Unknown folder",
+        ),
+        (
+            "session-claude",
+            "sidebar-icon-claude-claude",
+            "sidebar-folder-claude-~/notes",
+        ),
+    ] {
+        let row = gui.bounds(row);
+        let icon = gui.bounds(icon);
+        let label = gui.bounds(label);
+        assert_eq!(row.top(), top);
+        assert!(label.is_contained_within(&row));
+        assert!(icon.right() <= label.left());
+        top = row.bottom();
+    }
+    assert_eq!(gui.bounds("sidebar-group-repo").top(), top);
+    let repo = gui.bounds("session-repo");
+    let branch = gui.bounds("sidebar-branch-repo-feature/ui");
+    let pr = gui.bounds("sidebar-pr-repo-1234567");
+    assert!(branch.is_contained_within(&repo));
+    assert!(pr.is_contained_within(&repo));
+    assert!(branch.right() <= pr.left());
+    assert!(
+        gui.window
+            .debug_bounds("sidebar-pr-claude-1234567")
+            .is_none()
+    );
+
+    let sprites = paint.visible_sprites(&mut gui, "sidebar-folder-claude-~/notes");
+    assert!(!sprites.is_empty());
+    assert!(
+        sprites
+            .iter()
+            .all(|sprite| sprite.color == hsla(Appearance::Dark.theme().text_muted))
+    );
+    gui.click("sidebar-group-shell");
+    assert!(
+        gui.bounds("sidebar-count-shell-3")
+            .is_contained_within(&header)
+    );
+    for row in ["session-shell", "session-unknown", "session-claude"] {
+        assert!(gui.window.debug_bounds(row).is_none());
+    }
+    gui.bounds("session-repo");
+    gui.window.simulate_mouse_move(
+        header.center() + point(px(1.), px(0.)),
+        None,
+        Modifiers::none(),
+    );
+    gui.advance_clock(Duration::from_secs(1));
+    gui.bounds("tooltip-line-Needs approval");
+    for line in ["tooltip-line-/gui/start", "tooltip-line-/gui/start/notes"] {
+        assert!(gui.window.debug_bounds(line).is_none());
     }
 }
 
@@ -4908,10 +5042,11 @@ fn sidebar_groups_distinct_worktrees_of_one_repository_and_shows_collapsed_statu
 
 #[gpui::test]
 fn sidebar_drag_respects_group_boundaries_and_persists_order_and_collapse(cx: &mut TestAppContext) {
-    let a = session("a");
+    let a = repository_session("a");
     let mut b = session("b");
     b.cwd = a.cwd.clone();
-    let c = session("c");
+    b.git = a.git.clone();
+    let c = repository_session("c");
     let sessions = [a, b, c];
     let state = StateDir::new();
     let mut workspace = state.load_layout();
@@ -4963,6 +5098,40 @@ fn sidebar_drag_respects_group_boundaries_and_persists_order_and_collapse(cx: &m
     assert!(groups[1].collapsed);
     assert!(gui.window.debug_bounds("session-a").is_none());
     assert!(gui.window.debug_bounds("session-b").is_none());
+}
+
+#[gpui::test]
+fn sidebar_drags_rows_within_the_folders_group(cx: &mut TestAppContext) {
+    let mut home = session("home");
+    home.cwd = Some(START.into());
+    let mut notes = session("notes");
+    notes.cwd = Some(Path::new(START).join("notes"));
+    let mut unknown = session("unknown");
+    unknown.cwd = None;
+    let mut gui = Gui::with_tabs(cx, &[home, notes, unknown]);
+    let first = gui.bounds("session-home");
+    let from = gui.bounds("session-unknown").center();
+    let modifiers = Modifiers::none();
+    gui.window.simulate_mouse_move(from, None, modifiers);
+    gui.window
+        .simulate_mouse_down(from, MouseButton::Left, modifiers);
+    gui.window
+        .simulate_mouse_move(from + point(px(8.), px(0.)), MouseButton::Left, modifiers);
+    gui.refresh();
+    gui.bounds("sidebar-preview-Unknown folder");
+    let to = point(first.center().x, first.top() + px(4.));
+    gui.window
+        .simulate_mouse_move(to, MouseButton::Left, modifiers);
+    gui.refresh();
+    gui.window
+        .simulate_mouse_up(to, MouseButton::Left, modifiers);
+    gui.refresh();
+    assert!(gui.bounds("session-unknown").top() < gui.bounds("session-home").top());
+    assert!(gui.bounds("session-home").top() < gui.bounds("session-notes").top());
+    assert!(
+        gui.bounds("sidebar-folder-notes-~/notes")
+            .is_contained_within(&gui.bounds("session-notes"))
+    );
 }
 
 #[gpui::test]
@@ -5046,9 +5215,10 @@ fn close_refused_restores_the_tab_opened_from_the_sidebar(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAppContext) {
+fn sidebar_row_label_keeps_the_start_and_end_of_long_branches_and_folders(cx: &mut TestAppContext) {
     const TUNING: &str = "feature/invoice-retry-backoff-tuning";
     const METRICS: &str = "feature/invoice-retry-backoff-metrics";
+    const NOTES: &str = "~/notes/previous-project-research/customer-interviews";
     let mut invoice = session("invoice");
     invoice.git = Some(GitInfo {
         root: "/gui/invoice".into(),
@@ -5063,13 +5233,17 @@ fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAp
         head: GitHead::Branch(METRICS.into()),
         ..invoice.git.clone().unwrap()
     });
-    let mut gui = Gui::with_tabs(cx, &[invoice, metrics]);
-    for (session, row, selector, branch, suffix) in [
+    let mut notes = session("notes");
+    notes.cwd = Some(Path::new(START).join("notes/previous-project-research/customer-interviews"));
+    let mut gui = Gui::with_tabs(cx, &[invoice, metrics, notes]);
+    for (session, row, selector, label, is_branch, prefix, suffix) in [
         (
             "invoice",
             "session-invoice",
             "sidebar-branch-invoice-feature/invoice-retry-backoff-tuning",
             TUNING,
+            true,
+            "feature/",
             "ing",
         ),
         (
@@ -5077,13 +5251,24 @@ fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAp
             "session-metrics",
             "sidebar-branch-metrics-feature/invoice-retry-backoff-metrics",
             METRICS,
+            true,
+            "feature/",
             "ics",
+        ),
+        (
+            "notes",
+            "session-notes",
+            "sidebar-folder-notes-~/notes/previous-project-research/customer-interviews",
+            NOTES,
+            false,
+            "~/notes/",
+            "ews",
         ),
     ] {
         let bounds = gui.bounds(selector);
         assert!(bounds.is_contained_within(&gui.bounds(row)));
 
-        let text = StyledText::new(branch);
+        let text = StyledText::new(label);
         let layout = text.layout().clone();
         gui.window.draw(bounds.origin, bounds.size, |_, _| {
             div()
@@ -5091,19 +5276,20 @@ fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAp
                 .w(bounds.size.width)
                 .h(bounds.size.height)
                 .text_size(px(13.))
-                .child(sidebar_branch_label(
+                .child(sidebar_row_label(
                     &SessionId(session.into()),
-                    branch,
+                    is_branch,
+                    label,
                     text,
                 ))
         });
         let rendered = layout.text();
         let (start, end) = rendered.split_once('…').expect(&rendered);
         assert!(
-            start.starts_with("feature/") && branch.starts_with(start),
+            start.starts_with(prefix) && label.starts_with(start),
             "{rendered}"
         );
-        assert!(end.ends_with(suffix) && branch.ends_with(end), "{rendered}");
+        assert!(end.ends_with(suffix) && label.ends_with(end), "{rendered}");
     }
 }
 
@@ -5114,7 +5300,7 @@ fn seen_done_clears_the_sidebar_and_tab_badges(cx: &mut TestAppContext) {
     let label_inset =
         |gui: &mut Gui| gui.bounds("label-finished").left() - gui.bounds("tab-2").left();
     let bare_inset = label_inset(&mut gui);
-    let location = gui.bounds("sidebar-location-finished-finished");
+    let location = gui.bounds("sidebar-location-first-Folders");
     finished.status = Some(ProgramStatus {
         state: ProgramState::Done,
         kind: None,
@@ -5146,7 +5332,7 @@ fn seen_done_clears_the_sidebar_and_tab_badges(cx: &mut TestAppContext) {
     gui.window
         .simulate_mouse_move(location.center(), None, Modifiers::none());
     gui.refresh();
-    assert_eq!(gui.bounds("sidebar-location-finished-finished"), location);
+    assert_eq!(gui.bounds("sidebar-location-first-Folders"), location);
 }
 
 #[gpui::test]
@@ -5395,7 +5581,7 @@ fn cached_session_chrome_updates_after_output_in_another_pane() {
     gui.refresh();
     assert!(status_line.contains(&gui.bounds("label-/gui/renamed").center()));
 
-    let group = gui.bounds("sidebar-group-second").center();
+    let group = gui.bounds("sidebar-group-first").center();
     gui.window.simulate_click(group, Modifiers::none());
     gui.refresh();
     second.status.as_mut().unwrap().progress = Some(78);
@@ -10000,27 +10186,24 @@ fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppCont
         settings
     };
     assert!(load().caches.automatic);
+    let weeks = |count| fief_model::trash::TrashPeriod {
+        count: std::num::NonZeroU32::new(count).unwrap(),
+        unit: fief_model::trash::TrashUnit::Weeks,
+    };
     click(&mut cache, "trash-period-Weeks");
+    assert_eq!(load().trash.period, weeks(30));
     click(&mut cache, "trash-period-count");
     cache.simulate_keystrokes("cmd-a");
     cache.simulate_input("0");
     cache.update(|window, cx| window.simulate_next_frame(cx));
-    click(&mut cache, "apply-trash-period");
-    assert_eq!(
-        load().trash.period,
-        fief_model::trash::TrashPeriod::default()
-    );
+    assert_eq!(load().trash.period, weeks(30));
 
-    click(&mut cache, "trash-period-count");
     cache.simulate_keystrokes("cmd-a");
     cache.simulate_input("12");
     cache.update(|window, cx| window.simulate_next_frame(cx));
-    assert_eq!(load().trash.period.count.get(), 30);
-    click(&mut cache, "apply-trash-period");
     let saved = load();
     assert!(saved.caches.automatic);
-    assert_eq!(saved.trash.period.unit, fief_model::trash::TrashUnit::Weeks);
-    assert_eq!(saved.trash.period.count.get(), 12);
+    assert_eq!(saved.trash.period, weeks(12));
     assert!(!saved.trash.automatic);
 
     scroll_settings_to_bottom(&mut settings);
@@ -10028,14 +10211,11 @@ fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppCont
     settings.simulate_keystrokes("cmd-right");
     settings.simulate_input("3");
     settings.update(|window, cx| window.simulate_next_frame(cx));
-    click(&mut settings, "apply-trash-period");
-    let saved = load();
-    assert_eq!(saved.trash.period.count.get(), 123);
-    assert_eq!(saved.trash.period.unit, fief_model::trash::TrashUnit::Weeks);
+    assert_eq!(load().trash.period, weeks(123));
 }
 
 #[gpui::test]
-fn enabling_automatic_trash_empty_saves_the_visible_period(cx: &mut TestAppContext) {
+fn enabling_automatic_trash_empty_needs_a_valid_period(cx: &mut TestAppContext) {
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
     open_main_window(cx, &state, false, connect_host);
@@ -10056,25 +10236,26 @@ fn enabling_automatic_trash_empty_saves_the_visible_period(cx: &mut TestAppConte
         settings.update(|_, cx| cx.global::<SettingsGlobal>().0.trash)
     };
 
+    let weeks = |count| fief_model::trash::TrashSettings {
+        automatic: false,
+        period: fief_model::trash::TrashPeriod {
+            count: std::num::NonZeroU32::new(count).unwrap(),
+            unit: fief_model::trash::TrashUnit::Weeks,
+        },
+    };
     click(&mut settings, "trash-period-Weeks");
     click(&mut settings, "trash-period-count");
     settings.simulate_keystrokes("cmd-a");
     settings.simulate_input("0");
     frame(&mut settings);
     click(&mut settings, "automatic-trash-empty");
-    assert_eq!(
-        current(&mut settings),
-        fief_model::trash::TrashSettings::default()
-    );
+    assert_eq!(current(&mut settings), weeks(30));
 
     click(&mut settings, "trash-period-count");
     settings.simulate_keystrokes("cmd-a");
     settings.simulate_input("12");
     frame(&mut settings);
-    assert_eq!(
-        current(&mut settings),
-        fief_model::trash::TrashSettings::default()
-    );
+    assert_eq!(current(&mut settings), weeks(12));
     click(&mut settings, "automatic-trash-empty");
     let Loaded::Saved(saved) = Settings::load(&state.0.join("settings.json")).unwrap() else {
         panic!("enabling automatic Trash emptying should save the settings");
@@ -10097,9 +10278,10 @@ fn trash_deletion_failure_and_read_permission_have_distinct_settings_messages(
     let (connect_host, _host) = MemoryHost::pair();
     open_main_window(cx, &state, false, connect_host);
     cx.update(|cx| {
-        cx.set_global(TrashCleanup::new(Arc::new(|_, _, _| {
-            TrashReport::default()
-        })));
+        cx.set_global(TrashCleanup::new(
+            Arc::new(|_, _, _| TrashReport::default()),
+            cx.background_executor().now(),
+        ));
     });
     let handle = open_settings_window(cx);
     cx.update(|cx| cx.global_mut::<SettingsGlobal>().0.trash.automatic = true);
@@ -10172,10 +10354,13 @@ fn trash_permission_denial_offers_full_disk_access_settings_in_both_windows(
             fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
             cx,
         );
-        cx.set_global(TrashCleanup::new(Arc::new(|_, _, _| TrashReport {
-            full_disk_access_denied: true,
-            ..TrashReport::default()
-        })));
+        cx.set_global(TrashCleanup::new(
+            Arc::new(|_, _, _| TrashReport {
+                full_disk_access_denied: true,
+                ..TrashReport::default()
+            }),
+            cx.background_executor().now(),
+        ));
         cx.global_mut::<SettingsGlobal>().0.trash.automatic = true;
     });
     let main = main.into();
@@ -10227,6 +10412,129 @@ fn click_full_disk_access_settings(view: &mut VisualTestContext) {
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
+fn trash_is_emptied_only_without_trash_settings_open_and_five_minutes_after_a_change(
+    cx: &mut TestAppContext,
+) {
+    use crate::{preferences, trash_cleanup::TrashCleanup};
+    use fief_external::trash::TrashReport;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    let main = open_main_window(cx, &state, false, connect_host);
+    let deleting = Arc::new(AtomicUsize::new(0));
+    let reading = Arc::new(AtomicUsize::new(0));
+    cx.update(|cx| {
+        crate::developer_caches::initialize(
+            main,
+            fief_external::developer_caches::CacheTools::new(state.0.clone(), Vec::new()),
+            cx,
+        );
+        let (deleting, reading) = (deleting.clone(), reading.clone());
+        cx.set_global(TrashCleanup::new(
+            Arc::new(move |_, check, _| {
+                let scans = if check.is_some() { &deleting } else { &reading };
+                scans.fetch_add(1, Ordering::Relaxed);
+                TrashReport::default()
+            }),
+            cx.background_executor().now(),
+        ));
+    });
+    let main: AnyWindowHandle = main.into();
+    let deleted = || deleting.load(Ordering::Relaxed);
+    let close = |cx: &mut TestAppContext, window: AnyWindowHandle| {
+        VisualTestContext::from_window(window, cx).update(|window, _| window.remove_window());
+        cx.run_until_parked();
+    };
+    let advance = |cx: &mut TestAppContext, seconds| {
+        cx.background_executor
+            .advance_clock(Duration::from_secs(seconds));
+        cx.run_until_parked();
+    };
+
+    let settings = open_settings_window(cx);
+    cx.update(|cx| {
+        preferences::save_change(|settings| settings.trash.automatic = true, cx).unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!((deleted(), reading.load(Ordering::Relaxed)), (0, 1));
+
+    cx.dispatch_action(main, crate::actions::ReviewCaches);
+    cx.run_until_parked();
+    let cache = cx
+        .windows()
+        .into_iter()
+        .find(|window| *window != main && *window != settings)
+        .unwrap();
+    close(cx, settings);
+    close(cx, cache);
+    advance(cx, 4 * 60);
+    assert_eq!(deleted(), 0);
+    advance(cx, 60);
+    assert_eq!(deleted(), 1);
+
+    let settings = open_settings_window(cx);
+    advance(cx, 2 * 60 * 60);
+    assert_eq!(deleted(), 1);
+    close(cx, settings);
+    assert_eq!(deleted(), 2);
+
+    let settings = open_settings_window(cx);
+    let mut view = VisualTestContext::from_window(settings, cx);
+    scroll_settings_to_bottom(&mut view);
+    let weeks = view.debug_bounds("trash-period-Weeks").unwrap().center();
+    view.simulate_mouse_move(weeks, None, Modifiers::none());
+    view.simulate_click(weeks, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| cx.global::<SettingsGlobal>().0.trash.period.unit),
+        fief_model::trash::TrashUnit::Weeks
+    );
+    close(cx, settings);
+    advance(cx, 4 * 60);
+    assert_eq!(deleted(), 2);
+    advance(cx, 60);
+    assert_eq!(deleted(), 3);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn trash_is_not_emptied_in_the_first_five_minutes_after_launch(cx: &mut TestAppContext) {
+    use crate::trash_cleanup::{self, TrashCleanup};
+    use fief_external::trash::TrashReport;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    open_main_window(cx, &state, false, connect_host);
+    let deleting = Arc::new(AtomicUsize::new(0));
+    cx.update(|cx| {
+        cx.global_mut::<SettingsGlobal>().0.trash.automatic = true;
+        let deleting = deleting.clone();
+        cx.set_global(TrashCleanup::new(
+            Arc::new(move |_, check, _| {
+                if check.is_some() {
+                    deleting.fetch_add(1, Ordering::Relaxed);
+                }
+                TrashReport::default()
+            }),
+            cx.background_executor().now(),
+        ));
+        trash_cleanup::check_now(cx);
+    });
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_secs(4 * 60));
+    cx.run_until_parked();
+    assert_eq!(deleting.load(Ordering::Relaxed), 0);
+    cx.background_executor
+        .advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(deleting.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
 fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
     cx: &mut TestAppContext,
 ) {
@@ -10248,15 +10556,18 @@ fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
     cx.update(|cx| {
         let scans = scans.clone();
         let full_disk_access_denied = full_disk_access_denied.clone();
-        cx.set_global(TrashCleanup::new(Arc::new(move |_, _, _| {
-            scans.fetch_add(1, Ordering::Relaxed);
-            let full_disk_access_denied = full_disk_access_denied.load(Ordering::Relaxed);
-            TrashReport {
-                full_disk_access_denied,
-                scan_error: (!full_disk_access_denied).then(|| "Permission denied".into()),
-                ..TrashReport::default()
-            }
-        })));
+        cx.set_global(TrashCleanup::new(
+            Arc::new(move |_, _, _| {
+                scans.fetch_add(1, Ordering::Relaxed);
+                let full_disk_access_denied = full_disk_access_denied.load(Ordering::Relaxed);
+                TrashReport {
+                    full_disk_access_denied,
+                    scan_error: (!full_disk_access_denied).then(|| "Permission denied".into()),
+                    ..TrashReport::default()
+                }
+            }),
+            cx.background_executor().now(),
+        ));
     });
     let handle = open_settings_window(cx);
     let mut view = VisualTestContext::from_window(handle, cx);
@@ -10275,15 +10586,16 @@ fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
     view.update(|window, _| window.remove_window());
     cx.run_until_parked();
     assert_eq!(cx.windows(), vec![main]);
+    assert_eq!(scans.load(Ordering::Relaxed), 2);
     cx.update(settings::open);
     cx.run_until_parked();
-    assert_eq!(scans.load(Ordering::Relaxed), 2);
+    assert_eq!(scans.load(Ordering::Relaxed), 3);
     assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
 
     cx.background_executor
         .advance_clock(Duration::from_secs(3_600));
     cx.run_until_parked();
-    assert_eq!(scans.load(Ordering::Relaxed), 3);
+    assert_eq!(scans.load(Ordering::Relaxed), 4);
     assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
 
     let restart_automatic = |cx: &mut App| {
@@ -10292,7 +10604,7 @@ fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
     };
     cx.update(restart_automatic);
     while cx.dispatcher.tick(true) {}
-    assert_eq!(scans.load(Ordering::Relaxed), 4);
+    assert_eq!(scans.load(Ordering::Relaxed), 5);
     assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
 
     cx.update(|cx| {
@@ -10301,8 +10613,9 @@ fn enabling_automatic_trash_empty_opens_full_disk_access_only_for_that_check(
     });
     cx.run_until_parked();
     assert_eq!(scans.load(Ordering::Relaxed), 5);
-    assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+    assert_eq!(cx.opened_url().as_deref(), Some(FULL_DISK_ACCESS_URL));
 
+    cx.update(|cx| cx.open_url("about:blank"));
     full_disk_access_denied.store(false, Ordering::Relaxed);
     cx.update(restart_automatic);
     cx.run_until_parked();

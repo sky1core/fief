@@ -56,6 +56,7 @@ pub fn run() {
         let (settings, settings_notice) = settings::load(settings_path, home_dir(cx), cx);
         let startup = load_startup(&state_dir, &settings.0.start_folder, settings_notice);
         cx.set_global(settings);
+        trash_cleanup::initialize(cx);
         appearance::apply(cx);
         set_menus(startup.recent_folders.folders(), cx);
         let saved = startup.workspace.window.as_ref().and_then(|frame| {
@@ -115,7 +116,6 @@ pub fn run() {
                         CacheTools::for_account(home_dir(cx).to_owned()),
                         cx,
                     );
-                    trash_cleanup::initialize(cx);
                     cx.activate(true);
                 }
                 Err(error) => {

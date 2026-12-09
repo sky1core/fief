@@ -5,7 +5,7 @@ use crate::{
     text_field::{TextField, TextFieldEvent},
     theme::hsla,
     trash_cleanup,
-    widgets::{action_button, button_box},
+    widgets::action_button,
 };
 use fief_model::trash::{TrashPeriod, TrashSettings, TrashUnit};
 use gpui::{
@@ -45,9 +45,9 @@ impl TrashControls {
         let saved_period = cx.global::<SettingsGlobal>().0.trash.period;
         let count = cx
             .new(|cx| TextField::new("Period", &saved_period.count.to_string(), None, window, cx));
-        let count_changes = cx.subscribe(&count, |_, _, event, cx| {
+        let count_changes = cx.subscribe(&count, |view, _, event, cx| {
             if matches!(event, TextFieldEvent::Changed) {
-                cx.notify();
+                view.save_period(cx);
             }
         });
         let settings_changes = cx.observe_global::<SettingsGlobal>(|view, cx| {
@@ -67,6 +67,9 @@ impl TrashControls {
         #[cfg(target_os = "macos")]
         cx.observe_global::<trash_cleanup::TrashCleanup>(|_, cx| cx.notify())
             .detach();
+        trash_cleanup::controls_opened(cx);
+        cx.on_release(|_, cx| trash_cleanup::controls_closed(cx))
+            .detach();
         Self {
             count,
             saved_period,
@@ -75,6 +78,16 @@ impl TrashControls {
             _count_changes: count_changes,
             _settings_changes: settings_changes,
         }
+    }
+
+    fn save_period(&mut self, cx: &mut Context<Self>) {
+        if let Some(period) = self.shown_period(cx)
+            && period != cx.global::<SettingsGlobal>().0.trash.period
+        {
+            self.error =
+                preferences::save_change(|settings| settings.trash.period = period, cx).err();
+        }
+        cx.notify();
     }
 
     fn shown_period(&self, cx: &App) -> Option<TrashPeriod> {
@@ -95,22 +108,6 @@ impl Render for TrashControls {
         let theme = theme(cx);
         let settings = cx.global::<SettingsGlobal>().0.trash;
         let period = self.shown_period(cx);
-        let changed_period = period.filter(|period| *period != settings.period);
-        let apply = if let Some(period) = changed_period {
-            action_button(
-                theme,
-                "apply-trash-period".into(),
-                "Apply",
-                cx.listener(move |view, _, _, cx| {
-                    view.error =
-                        preferences::save_change(|settings| settings.trash.period = period, cx)
-                            .err();
-                    cx.notify();
-                }),
-            )
-        } else {
-            button_box("apply-trash-period".into(), "Apply").text_color(hsla(theme.text_muted))
-        };
         let controls = div()
             .flex()
             .flex_col()
@@ -201,12 +198,11 @@ impl Render for TrashControls {
                                         .hover(|style| style.bg(hsla(theme.raised)))
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.unit = unit;
-                                            cx.notify();
+                                            view.save_period(cx);
                                         }))
                                 })
                         }),
-                    )
-                    .child(apply.debug_selector(|| "apply-trash-period".into())),
+                    ),
             )
             .children(
                 [period.is_none().then_some("Enter a whole number of at least 1."), self.error.as_deref()]

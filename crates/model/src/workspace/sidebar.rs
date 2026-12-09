@@ -17,16 +17,18 @@ pub enum SidebarGroupKey<'a> {
     #[serde(rename = "Worktree")]
     LegacyWorktree(Cow<'a, Path>),
     Repository(Cow<'a, Path>),
-    Folder(Cow<'a, Path>),
-    Unknown,
+    #[serde(rename = "Folder")]
+    LegacyFolder(Cow<'a, Path>),
+    #[serde(rename = "Unknown")]
+    LegacyUnknown,
+    Folders,
 }
 
 impl<'a> SidebarGroupKey<'a> {
     fn for_session(info: &'a SessionInfo) -> Self {
         match sidebar_location(info) {
             (Some(_), Some(git)) => Self::Repository(Cow::Borrowed(&git.repository)),
-            (Some(cwd), None) => Self::Folder(Cow::Borrowed(cwd)),
-            (None, _) => Self::Unknown,
+            _ => Self::Folders,
         }
     }
 
@@ -36,15 +38,20 @@ impl<'a> SidebarGroupKey<'a> {
                 SidebarGroupKey::LegacyWorktree(Cow::Owned(path.to_path_buf()))
             }
             Self::Repository(path) => SidebarGroupKey::Repository(Cow::Owned(path.to_path_buf())),
-            Self::Folder(path) => SidebarGroupKey::Folder(Cow::Owned(path.to_path_buf())),
-            Self::Unknown => SidebarGroupKey::Unknown,
+            Self::LegacyFolder(path) => {
+                SidebarGroupKey::LegacyFolder(Cow::Owned(path.to_path_buf()))
+            }
+            Self::LegacyUnknown => SidebarGroupKey::LegacyUnknown,
+            Self::Folders => SidebarGroupKey::Folders,
         }
     }
 
     pub fn path(&self) -> Option<&Path> {
         match self {
-            Self::LegacyWorktree(path) | Self::Repository(path) | Self::Folder(path) => Some(path),
-            Self::Unknown => None,
+            Self::LegacyWorktree(path) | Self::Repository(path) | Self::LegacyFolder(path) => {
+                Some(path)
+            }
+            Self::LegacyUnknown | Self::Folders => None,
         }
     }
 }
@@ -121,6 +128,13 @@ pub struct SidebarGroup<'a> {
 }
 
 impl SidebarGroup<'_> {
+    pub fn display_label(&self) -> &str {
+        match sidebar_location(self.entries[0].info) {
+            (Some(_), Some(git)) => &git.repo,
+            _ => "Folders",
+        }
+    }
+
     pub fn display_path(&self) -> Option<&Path> {
         let SidebarGroupKey::Repository(git_dir) = &self.key else {
             return self.key.path();
@@ -393,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_share_a_repository_or_folder_and_unknown_folders_share_one_group() {
+    fn sessions_share_a_repository_or_the_folders_group() {
         let workspace = workspace(&["repo", "folder", "unknown", "linked", "nested"]);
         let mut linked = session("linked", Some("/linked/nested"), Some("/linked"));
         linked.git.as_mut().unwrap().repository = "/repo/.git".into();
@@ -402,7 +416,7 @@ mod tests {
             session("nested", Some("/repo/nested"), Some("/repo")),
             linked,
             session("folder", Some("/folder"), None),
-            session("same-folder", Some("/folder"), None),
+            session("other-folder", Some("/other"), None),
             session("unknown", None, None),
             session("also-unknown", None, None),
         ]);
@@ -411,8 +425,7 @@ mod tests {
             rows(&workspace, &sessions),
             [
                 vec!["repo", "linked", "nested"],
-                vec!["folder", "same-folder"],
-                vec!["unknown", "also-unknown"],
+                vec!["folder", "unknown", "also-unknown", "other-folder"],
             ]
         );
         assert_eq!(
@@ -420,7 +433,14 @@ mod tests {
                 .iter()
                 .map(SidebarGroup::display_path)
                 .collect::<Vec<_>>(),
-            [Some(Path::new("/repo")), Some(Path::new("/folder")), None]
+            [Some(Path::new("/repo")), None]
+        );
+        assert_eq!(
+            groups
+                .iter()
+                .map(SidebarGroup::display_label)
+                .collect::<Vec<_>>(),
+            ["project", "Folders"]
         );
         assert_eq!(
             groups
@@ -429,8 +449,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 SidebarGroupKey::Repository(Cow::Borrowed(Path::new("/repo/.git"))),
-                SidebarGroupKey::Folder(Cow::Borrowed(Path::new("/folder"))),
-                SidebarGroupKey::Unknown,
+                SidebarGroupKey::Folders,
             ]
         );
     }
@@ -476,13 +495,34 @@ mod tests {
     }
 
     #[test]
+    fn loads_layouts_with_old_folder_collapse_keys_without_collapsing_folders() {
+        let workspace = workspace(&["folder", "unknown", "repo"]);
+        let mut layout = serde_json::to_value(&workspace).unwrap();
+        layout["sidebar"]["collapsed"] =
+            serde_json::json!([{"Folder": "/folder"}, "Unknown", {"Repository": "/repo/.git"}]);
+        let restored = decode(&serde_json::to_vec(&layout).unwrap()).unwrap();
+        let sessions = session_map([
+            session("folder", Some("/folder"), None),
+            session("unknown", None, None),
+            session("repo", Some("/repo"), Some("/repo")),
+        ]);
+        assert_eq!(
+            rows(&restored, &sessions),
+            [vec!["folder", "unknown"], vec!["repo"]]
+        );
+        let groups = restored.sidebar_groups(&sessions);
+        assert!(!groups[0].collapsed);
+        assert!(groups[1].collapsed);
+    }
+
+    #[test]
     fn moves_use_the_visible_order_and_new_sessions_follow_the_saved_entries() {
         let mut workspace = workspace(&["a", "c", "b"]);
         let mut sessions = session_map([
-            session("a", Some("/one"), None),
-            session("b", Some("/one"), None),
-            session("c", Some("/two"), None),
-            session("orphan", Some("/three"), None),
+            session("a", Some("/one"), Some("/one")),
+            session("b", Some("/one"), Some("/one")),
+            session("c", Some("/two"), Some("/two")),
+            session("orphan", Some("/three"), Some("/three")),
         ]);
         let a = SessionId("a".into());
         let b = SessionId("b".into());
@@ -503,8 +543,8 @@ mod tests {
             SidebarItem::Session(&a),
             SidebarDropSide::Before,
         ));
-        let one = SidebarGroupKey::Folder(Cow::Borrowed(Path::new("/one")));
-        let two = SidebarGroupKey::Folder(Cow::Borrowed(Path::new("/two")));
+        let one = SidebarGroupKey::Repository(Cow::Borrowed(Path::new("/one/.git")));
+        let two = SidebarGroupKey::Repository(Cow::Borrowed(Path::new("/two/.git")));
         workspace.toggle_sidebar_group(&one.to_owned_key());
         assert!(workspace.move_sidebar_item(
             &sessions,
@@ -522,7 +562,7 @@ mod tests {
             ("a-unassigned", false),
             ("y-new-tab", true),
         ] {
-            let info = session(id, Some("/one"), None);
+            let info = session(id, Some("/one"), Some("/one"));
             if with_tab {
                 workspace.add_tab(workspace.focused(), info.id.clone(), None, TabState::Live);
             }
@@ -578,7 +618,7 @@ mod tests {
         }
         sessions.get_mut(&SessionId("exited".into())).unwrap().exit = Some(ExitInfo::Code(1));
         let mut workspace = workspace(&[]);
-        workspace.toggle_sidebar_group(&SidebarGroupKey::Unknown);
+        workspace.toggle_sidebar_group(&SidebarGroupKey::Folders);
         for (id, state) in [
             ("blocked", ProgramState::Blocked),
             ("error", ProgramState::Error),
@@ -745,7 +785,7 @@ mod tests {
         let sessions = session_map([
             session("a", Some("/folder"), None),
             session("b", Some("/folder"), None),
-            session("orphan", None, None),
+            session("orphan", Some("/repo"), Some("/repo")),
         ]);
         let a = SessionId("a".into());
         let b = SessionId("b".into());
@@ -755,8 +795,7 @@ mod tests {
             SidebarItem::Session(&a),
             SidebarDropSide::Before,
         ));
-        let folder = SidebarGroupKey::Folder(Cow::Owned("/folder".into()));
-        workspace.toggle_sidebar_group(&folder);
+        workspace.toggle_sidebar_group(&SidebarGroupKey::Folders);
         let saved = serde_json::to_vec(&workspace).unwrap();
         let mut restored = decode(&saved).unwrap();
         assert_eq!(rows(&restored, &sessions), [vec!["b", "a"], vec!["orphan"]]);

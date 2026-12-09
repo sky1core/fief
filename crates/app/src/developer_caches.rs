@@ -7,7 +7,7 @@ use crate::{
     root::Root,
     settings::checkbox,
     theme::hsla,
-    widgets::{action_button, button_box},
+    widgets::{action_button, disabled_button},
 };
 use fief_external::developer_caches::CacheTools;
 use fief_model::developer_caches::{CacheKind, CacheScan, Candidate, CleanupReport};
@@ -567,8 +567,7 @@ impl Render for CacheView {
                                 }),
                             )
                         } else {
-                            button_box("refresh-caches".into(), "Refresh")
-                                .text_color(hsla(theme.text_muted))
+                            disabled_button(theme, "refresh-caches".into(), "Refresh")
                         })
                         .debug_selector(|| "refresh-caches".into()),
                     )
@@ -583,8 +582,7 @@ impl Render for CacheView {
                                 }),
                             )
                         } else {
-                            button_box("delete-caches".into(), "Delete…")
-                                .text_color(hsla(theme.text_muted))
+                            disabled_button(theme, "delete-caches".into(), "Delete…")
                         })
                         .debug_selector(|| "delete-caches".into()),
                     ),

@@ -53,13 +53,6 @@ pub fn sidebar_location(info: &SessionInfo) -> (Option<&Path>, Option<&GitInfo>)
     }
 }
 
-pub fn sidebar_group_label(info: &SessionInfo, home: &Path) -> String {
-    match sidebar_location(info) {
-        (Some(_), Some(git)) => git.repo.clone(),
-        (cwd, _) => tab_folder_label(cwd, home),
-    }
-}
-
 pub fn sidebar_branch_git(info: &SessionInfo) -> Option<&GitInfo> {
     let (cwd, git) = sidebar_location(info);
     cwd?;
@@ -73,6 +66,17 @@ pub fn sidebar_branch_git(info: &SessionInfo) -> Option<&GitInfo> {
         return Some(edited);
     }
     Some(git)
+}
+
+pub fn sidebar_row_text<'a>(info: &'a SessionInfo, home: &Path) -> (String, Option<&'a GitInfo>) {
+    if let Some(git) = sidebar_branch_git(info) {
+        return (git_head_label(&git.head), Some(git));
+    }
+    let text = match sidebar_location(info).0 {
+        Some(path) => tilde_path(path, home),
+        None => "Unknown folder".into(),
+    };
+    (text, None)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -402,14 +406,18 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_headers_only_show_the_repository_or_folder_name() {
+    fn sidebar_rows_show_the_branch_or_the_home_relative_folder() {
         let mut info = session();
-        let home = Path::new("/home/user");
-        assert_eq!(sidebar_group_label(&info, home), "Unknown folder");
-
-        info.cwd = Some(home.into());
-        assert_eq!(sidebar_group_label(&info, home), "~");
-        assert!(sidebar_branch_git(&info).is_none());
+        let home = Path::new("/fixture-home");
+        for (cwd, label) in [
+            (None, "Unknown folder"),
+            (Some("/fixture-home"), "~"),
+            (Some("/fixture-home/notes"), "~/notes"),
+            (Some("/tmp/x"), "/tmp/x"),
+        ] {
+            info.cwd = cwd.map(Into::into);
+            assert_eq!(sidebar_row_text(&info, home), (label.into(), None));
+        }
 
         info.cwd = Some(home.join("web/src"));
         info.git = Some(GitInfo {
@@ -419,17 +427,21 @@ mod tests {
             worktree: None,
             head: GitHead::Branch("feature/ui".into()),
         });
-        assert_eq!(sidebar_group_label(&info, home), "web");
         assert_eq!(
-            sidebar_branch_git(&info).unwrap().head,
-            GitHead::Branch("feature/ui".into())
+            sidebar_row_text(&info, home),
+            ("feature/ui".into(), info.git.as_ref())
         );
 
         info.git.as_mut().unwrap().head = GitHead::Detached("123abcd".into());
-        assert_eq!(sidebar_group_label(&info, home), "web");
-        let git = sidebar_branch_git(&info).unwrap();
-        assert_eq!(git_head_label(&git.head), "@123abcd");
-        assert!(crate::pull_requests::PullRequestKey::for_git(git).is_none());
+        let (text, git) = sidebar_row_text(&info, home);
+        assert_eq!(text, "@123abcd");
+        assert!(crate::pull_requests::PullRequestKey::for_git(git.unwrap()).is_none());
+
+        info.cwd = None;
+        assert_eq!(
+            sidebar_row_text(&info, home),
+            ("Unknown folder".into(), None)
+        );
     }
 
     #[test]
@@ -476,6 +488,18 @@ mod tests {
         assert_eq!(
             sidebar_branch_git(&info).unwrap().root,
             Path::new("/fixture-home/linked")
+        );
+        assert_eq!(
+            sidebar_row_text(&info, home),
+            (
+                "feature/ui".into(),
+                info.agent_place.as_ref().unwrap().edited_git.as_ref()
+            )
+        );
+        info.agent_place.as_mut().unwrap().git = None;
+        assert_eq!(
+            sidebar_row_text(&info, home),
+            ("~/project/src".into(), None)
         );
     }
 

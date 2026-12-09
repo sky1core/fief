@@ -433,6 +433,17 @@ pub(super) fn action_button(
         .on_click(on_click)
 }
 
+pub(super) fn disabled_button(
+    theme: &Theme,
+    id: String,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    button_box(id, label)
+        .border_1()
+        .border_color(hsla(theme.border))
+        .text_color(hsla(theme.text_muted))
+}
+
 pub(super) fn button_box(id: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))

@@ -11,7 +11,7 @@ use fief_core::{
     theme::Theme,
 };
 use fief_model::{
-    labels::{Badge, badge, git_head_label, sidebar_branch_git, sidebar_group_label},
+    labels::{Badge, badge, sidebar_row_text},
     menu::ContextMenuTarget,
     pull_requests::PullRequestKey,
     workspace::sidebar::{
@@ -73,6 +73,7 @@ impl Render for SidebarPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let preview = div()
+            .debug_selector(|| format!("sidebar-preview-{}", self.0))
             .px_2()
             .py_1()
             .max_w(px(DEFAULT_SIDEBAR_WIDTH))
@@ -117,16 +118,15 @@ fn drop_zone<D: SidebarDrag>(target: D, side: SidebarDropSide, cx: &Context<Root
         }))
 }
 
-pub(super) fn sidebar_branch_label(
-    first_session: &SessionId,
-    branch: &str,
+pub(super) fn sidebar_row_label(
+    session: &SessionId,
+    is_branch: bool,
+    label: &str,
     text: StyledText,
 ) -> gpui::Div {
-    branch_text(text).debug_selector(|| format!("sidebar-branch-{first_session}-{branch}"))
-}
-
-fn branch_text(text: StyledText) -> gpui::Div {
+    let kind = if is_branch { "branch" } else { "folder" };
     div()
+        .debug_selector(|| format!("sidebar-{kind}-{session}-{label}"))
         .flex_initial()
         .min_w_0()
         .overflow_hidden()
@@ -151,7 +151,8 @@ fn sidebar_summary_mark(state: &Badge, theme: &Theme) -> Option<gpui::Div> {
 #[derive(PartialEq, Eq)]
 struct SessionRow {
     drag: SessionDrag,
-    branch: Option<String>,
+    text: SharedString,
+    is_branch: bool,
     pull_request_key: Option<PullRequestKey>,
     pull_request: Option<u64>,
     agent: Option<AgentProgram>,
@@ -167,11 +168,12 @@ impl SessionRow {
         entry: SidebarEntry<'_>,
         selected: bool,
         key: &Rc<SidebarGroupKey<'static>>,
+        home: &Path,
         root: &Root,
         missing: &mut Vec<PullRequestKey>,
     ) -> Self {
         let info = entry.info;
-        let git = sidebar_branch_git(info);
+        let (text, git) = sidebar_row_text(info, home);
         let pull_request_key = git.and_then(PullRequestKey::for_git);
         let pull_request = pull_request_key.as_ref().and_then(|key| {
             if root.sidebar_pull_request_needs_lookup(key) {
@@ -184,7 +186,8 @@ impl SessionRow {
                 id: Rc::new(info.id.clone()),
                 group: key.clone(),
             },
-            branch: git.map(|git| git_head_label(&git.head)),
+            text: text.into(),
+            is_branch: git.is_some(),
             pull_request_key,
             pull_request,
             agent: info.agent_program,
@@ -221,7 +224,7 @@ impl SessionRow {
         let select = id.clone();
         let menu_session = id.clone();
         let element_id = SharedString::from(format!("session-{id}"));
-        let preview = SharedString::from(self.branch.clone().unwrap_or_default());
+        let preview = self.text.clone();
         let trailing = if hovered {
             Some(
                 icon_button(
@@ -311,13 +314,12 @@ impl SessionRow {
                     .min_w_0()
                     .items_center()
                     .text_color(hsla(text_color))
-                    .when_some(self.branch.as_deref(), |labels, branch| {
-                        labels.child(sidebar_branch_label(
-                            &drag.id,
-                            branch,
-                            StyledText::new(branch.to_owned()),
-                        ))
-                    })
+                    .child(sidebar_row_label(
+                        &drag.id,
+                        self.is_branch,
+                        &self.text,
+                        StyledText::new(self.text.clone()),
+                    ))
                     .when_some(self.pull_request, |labels, number| {
                         labels.child(
                             div()
@@ -346,13 +348,11 @@ struct GroupHeader {
 }
 
 impl GroupHeader {
-    fn new(group: &SidebarGroup<'_>, drag: GroupDrag, home: &Path, tooltips_shown: bool) -> Self {
-        let first = group.entries[0].info;
-        let name = sidebar_group_label(first, home);
+    fn new(group: &SidebarGroup<'_>, drag: GroupDrag, tooltips_shown: bool) -> Self {
         Self {
             drag,
-            first: first.id.clone(),
-            name,
+            first: group.entries[0].info.id.clone(),
+            name: group.display_label().into(),
             path: group.display_path().map(Path::to_path_buf),
             tooltips_shown,
             collapsed: group
@@ -563,18 +563,15 @@ impl Sidebar {
     fn update_rows(&mut self, root: &Entity<Root>, cx: &mut Context<Self>) {
         let mut missing = Vec::new();
         let groups = {
+            let home = home_dir(cx);
             let root = root.read(cx);
             let focused = root.focused_tab_session();
             root.sidebar_groups()
                 .into_iter()
                 .map(|group| {
                     let key = Rc::new(group.key.to_owned_key());
-                    let header = GroupHeader::new(
-                        &group,
-                        GroupDrag(key.clone()),
-                        home_dir(cx),
-                        !root.context_menu_open(),
-                    );
+                    let header =
+                        GroupHeader::new(&group, GroupDrag(key.clone()), !root.context_menu_open());
                     let rows = if group.collapsed {
                         Vec::new()
                     } else {
@@ -583,7 +580,7 @@ impl Sidebar {
                             .into_iter()
                             .map(|entry| {
                                 let selected = focused == Some(&entry.info.id);
-                                SessionRow::new(entry, selected, &key, root, &mut missing)
+                                SessionRow::new(entry, selected, &key, home, root, &mut missing)
                             })
                             .collect()
                     };

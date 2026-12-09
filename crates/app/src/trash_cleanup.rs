@@ -12,12 +12,15 @@ use {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
-        time::SystemTime,
+        time::{Duration, Instant, SystemTime},
     },
 };
 
 #[cfg(target_os = "macos")]
-type ScanTrash = dyn Fn(&Path, &mut TrashCheck, &AtomicBool) -> TrashReport + Send + Sync;
+type ScanTrash = dyn Fn(&Path, Option<&mut TrashCheck>, &AtomicBool) -> TrashReport + Send + Sync;
+
+#[cfg(target_os = "macos")]
+const DELETION_HOLD: Duration = Duration::from_secs(5 * 60);
 
 #[cfg(target_os = "macos")]
 pub(super) struct TrashCleanup {
@@ -27,11 +30,13 @@ pub(super) struct TrashCleanup {
     requested: bool,
     open_settings_on_denial: bool,
     report: TrashReport,
+    open_controls: usize,
+    hold_until: Option<Instant>,
 }
 
 #[cfg(target_os = "macos")]
 impl TrashCleanup {
-    pub(super) fn new(scan: Arc<ScanTrash>) -> Self {
+    pub(super) fn new(scan: Arc<ScanTrash>, now: Instant) -> Self {
         Self {
             scan,
             timer: None,
@@ -39,6 +44,8 @@ impl TrashCleanup {
             requested: false,
             open_settings_on_denial: false,
             report: TrashReport::default(),
+            open_controls: 0,
+            hold_until: Some(now + DELETION_HOLD),
         }
     }
 }
@@ -46,16 +53,20 @@ impl TrashCleanup {
 #[cfg(target_os = "macos")]
 impl Global for TrashCleanup {}
 
-pub(super) fn initialize(cx: &mut App) {
+pub(super) fn initialize(_cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.set_global(TrashCleanup::new(Arc::new(|home, check, cancelled| {
-        empty_trash(
-            home,
-            |added| check.is_due(Some(added)),
-            || cancelled.load(Ordering::Relaxed),
-        )
-    })));
-    check_now(cx);
+    {
+        let scan: Arc<ScanTrash> = Arc::new(|home, check, cancelled| {
+            let cancelled = || cancelled.load(Ordering::Relaxed);
+            match check {
+                Some(check) => empty_trash(home, |added| check.is_due(Some(added)), cancelled),
+                None => empty_trash(home, |_| false, cancelled),
+            }
+        });
+        let now = _cx.background_executor().now();
+        _cx.set_global(TrashCleanup::new(scan, now));
+        schedule(Some(DELETION_HOLD), _cx);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -94,16 +105,43 @@ pub(super) fn publish_report(report: TrashReport, cx: &mut App) {
     }
 }
 
-pub(super) fn settings_changed(_automatic_enabled: bool, cx: &mut App) {
+pub(super) fn settings_changed(_automatic_enabled: bool, _cx: &mut App) {
     #[cfg(target_os = "macos")]
-    if cx.has_global::<TrashCleanup>() {
-        let state = cx.global_mut::<TrashCleanup>();
+    if _cx.has_global::<TrashCleanup>() {
+        let automatic = _cx.global::<SettingsGlobal>().0.trash.automatic;
+        let hold_until = _cx.background_executor().now() + DELETION_HOLD;
+        let state = _cx.global_mut::<TrashCleanup>();
+        state.hold_until = Some(hold_until);
+        if _automatic_enabled || !automatic {
+            if let Some(active) = &state.active {
+                active.store(true, Ordering::Relaxed);
+            }
+            state.open_settings_on_denial = _automatic_enabled;
+            check_now(_cx);
+        }
+    }
+}
+
+pub(super) fn controls_opened(_cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    if _cx.has_global::<TrashCleanup>() {
+        let state = _cx.global_mut::<TrashCleanup>();
+        state.open_controls += 1;
         if let Some(active) = &state.active {
             active.store(true, Ordering::Relaxed);
         }
-        state.open_settings_on_denial = _automatic_enabled;
     }
-    check_now(cx);
+}
+
+pub(super) fn controls_closed(_cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    if _cx.has_global::<TrashCleanup>() {
+        let state = _cx.global_mut::<TrashCleanup>();
+        state.open_controls -= 1;
+        if state.open_controls == 0 {
+            check_now(_cx);
+        }
+    }
 }
 
 pub(super) fn check_now(_cx: &mut App) {
@@ -112,21 +150,19 @@ pub(super) fn check_now(_cx: &mut App) {
 }
 
 #[cfg(target_os = "macos")]
-fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
+fn schedule(delay: Option<Duration>, cx: &mut App) {
     if !cx.has_global::<TrashCleanup>() {
         return;
     }
     let policy = cx.global::<SettingsGlobal>().0.trash;
+    let now = cx.background_executor().now();
     let state = cx.global_mut::<TrashCleanup>();
     state.timer = None;
-    state.requested = policy.automatic && deadline.is_none();
+    state.requested = policy.automatic && delay.is_none();
     if !policy.automatic || state.active.is_some() {
         return;
     }
-    if let Some(deadline) = deadline {
-        let delay = deadline
-            .duration_since(SystemTime::now())
-            .unwrap_or_default();
+    if let Some(delay) = delay {
         let timer = cx.background_executor().timer(delay);
         let task = cx.spawn(async move |cx| {
             timer.await;
@@ -136,6 +172,7 @@ fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
         return;
     }
 
+    let deleting = state.open_controls == 0 && state.hold_until.is_none_or(|hold| hold <= now);
     let cancelled = Arc::new(AtomicBool::new(false));
     state.active = Some(cancelled.clone());
     state.requested = false;
@@ -148,9 +185,12 @@ fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
             if cancelled.load(Ordering::Relaxed) {
                 return None;
             }
+            if !deleting {
+                return Some((scan(&home, None, &cancelled), None));
+            }
             let mut check = TrashCheck::new(policy.period, SystemTime::now());
-            let report = scan(&home, &mut check, &cancelled);
-            Some((report, check.next_check()))
+            let report = scan(&home, Some(&mut check), &cancelled);
+            Some((report, Some(check.next_check())))
         });
     cx.spawn(async move |cx| {
         let report = work.await;
@@ -161,7 +201,7 @@ fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
                 .take()
                 .is_some_and(|active| active.load(Ordering::Relaxed));
             let requested = state.requested;
-            let deadline = if let Some((report, deadline)) = report {
+            let next = if let Some((report, next)) = report {
                 if !cancelled {
                     if open_settings_on_denial && report.full_disk_access_denied {
                         open_full_disk_access_settings(cx);
@@ -172,11 +212,32 @@ fn schedule(deadline: Option<SystemTime>, cx: &mut App) {
                 {
                     state.report.deletion_errors = report.deletion_errors;
                 }
-                (!requested && !cancelled).then_some(deadline)
+                (!requested && !cancelled).then_some(next)
             } else {
                 None
             };
-            schedule(deadline, cx);
+            match next {
+                None => schedule(None, cx),
+                Some(Some(deadline)) => schedule(
+                    Some(
+                        deadline
+                            .duration_since(SystemTime::now())
+                            .unwrap_or_default(),
+                    ),
+                    cx,
+                ),
+                Some(None) => {
+                    let now = cx.background_executor().now();
+                    let state = cx.global::<TrashCleanup>();
+                    let hold = state
+                        .hold_until
+                        .filter(|hold| *hold > now)
+                        .map(|hold| hold - now);
+                    if hold.is_some() || state.open_controls == 0 {
+                        schedule(hold, cx);
+                    }
+                }
+            }
         });
     })
     .detach();
