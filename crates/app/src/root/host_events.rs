@@ -179,6 +179,7 @@ impl Root {
             || previous.git != info.git
             || previous.agent_place != info.agent_place
             || previous.agent_program != info.agent_program
+            || previous.agent_session_id.is_some() != info.agent_session_id.is_some()
             || previous.process != info.process
             || previous.shell != info.shell
             || previous.exit != info.exit
@@ -321,6 +322,7 @@ impl Root {
                 }
                 self.host_sessions.insert(*info, cx);
                 if display_changed {
+                    self.close_context_menu_if_target_missing(window, cx);
                     cx.notify();
                 }
                 return;
@@ -333,6 +335,8 @@ impl Root {
                 self.closing.session_removed(&session);
                 if let Some((pane, tab)) = self.workspace.find_session(&session) {
                     self.close_tab(pane, tab, window, cx);
+                } else {
+                    self.close_context_menu_if_target_missing(window, cx);
                 }
             }
             HostMessage::CloseRefused { sessions, running } => {

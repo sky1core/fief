@@ -12,7 +12,7 @@ use crate::geometry::{
     FLOATING_INNER_RADIUS, FLOATING_RADIUS, FLOATING_RESIZE_EDGE, PANE_BORDER, TAB_BAR_HEIGHT,
 };
 use crate::preferences::start_folder;
-use crate::theme::hsla;
+use crate::theme::{hsla, popover_shadow};
 use fief_core::{
     protocol::{AgentProgram, ExitInfo},
     theme::Theme,
@@ -35,8 +35,9 @@ use fief_model::{
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, ExternalPaths, FontWeight,
     Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
-    canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
+    Render, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
+    size,
 };
 
 use crate::{
@@ -400,43 +401,124 @@ impl TabButtons {
     }
 }
 
+const PANE_CONTROLS_PADDING: f32 = 4.0;
+const PANE_CONTROLS_GAP: f32 = 4.0;
+const PANE_CONTROLS_BORDER: f32 = 1.0;
+const FLOATING_CONTROL_COUNT: usize = 2;
+
+pub(crate) fn pane_controls_size(floating: bool) -> Size<Pixels> {
+    let count = if floating {
+        FLOATING_CONTROL_COUNT
+    } else {
+        PANE_CONTROL_COUNT
+    } as f32;
+    let frame = PANE_CONTROLS_PADDING * 2. + PANE_CONTROLS_BORDER * 2.;
+    size(
+        px(ICON_BUTTON_SIZE * count + PANE_CONTROLS_GAP * (count - 1.) + frame),
+        px(ICON_BUTTON_SIZE + frame),
+    )
+}
+
 impl Root {
-    fn render_floating_controls(
-        &self,
-        id: PaneId,
-        maximized: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    pub(crate) fn render_pane_controls(&self, id: PaneId, cx: &Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        let (zoom_icon, zoom_label) = if maximized {
-            (Icon::Restore, "Restore Floating Pane")
-        } else {
-            (Icon::Maximize, "Maximize Floating Pane")
+        let floating = self
+            .floating_pane()
+            .filter(|floating| floating.pane().id() == id);
+        let controls: Vec<_> = match floating {
+            Some(floating) => {
+                let (zoom_icon, zoom_label) = if floating.is_maximized() {
+                    (Icon::Restore, "Restore Floating Pane")
+                } else {
+                    (Icon::Maximize, "Maximize Floating Pane")
+                };
+                vec![
+                    icon_button(
+                        theme,
+                        "floating-zoom".into(),
+                        zoom_icon,
+                        IconButtonStyle::Raised,
+                        Some(zoom_label),
+                        cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.toggle_zoom(id, window, cx)
+                        }),
+                    ),
+                    icon_button(
+                        theme,
+                        "floating-hide".into(),
+                        Icon::Minus,
+                        IconButtonStyle::Raised,
+                        (!self.context_menu_open()).then_some("Hide Floating Pane  ⌥⌘A"),
+                        cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.hide_floating_pane(id, window, cx)
+                        }),
+                    ),
+                ]
+            }
+            None => {
+                let (zoom_icon, zoom_label) = if self.is_zoomed_pane(id) {
+                    (Icon::Restore, "Restore Pane  ⇧⌘↩")
+                } else {
+                    (Icon::Maximize, "Zoom Pane  ⇧⌘↩")
+                };
+                let controls: [_; PANE_CONTROL_COUNT] = [
+                    icon_button(
+                        theme,
+                        format!("split-right-{}", id.0),
+                        Icon::Columns,
+                        IconButtonStyle::Raised,
+                        Some("Split Right  ⌘D"),
+                        cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.split(Some(id), Axis::Horizontal, window, cx);
+                        }),
+                    ),
+                    icon_button(
+                        theme,
+                        format!("split-down-{}", id.0),
+                        Icon::Rows,
+                        IconButtonStyle::Raised,
+                        Some("Split Down  ⇧⌘D"),
+                        cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.split(Some(id), Axis::Vertical, window, cx);
+                        }),
+                    ),
+                    icon_button(
+                        theme,
+                        format!("zoom-{}", id.0),
+                        zoom_icon,
+                        IconButtonStyle::Raised,
+                        Some(zoom_label),
+                        cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.toggle_zoom(id, window, cx)
+                        }),
+                    ),
+                ];
+                controls.into()
+            }
         };
-        div()
-            .flex_shrink_0()
+        let layer = if floating.is_some() {
+            Layer::FloatingFind
+        } else {
+            Layer::SplitFind
+        };
+        let group = div()
+            .debug_selector(|| format!("pane-controls-{}", id.0))
+            .occlude()
+            .when(floating.is_some(), |group| {
+                group.on_drop(Self::floating_pane_drop_listener(id, cx))
+            })
             .flex()
+            .flex_shrink_0()
             .items_center()
-            .child(icon_button(
-                theme,
-                "floating-zoom".into(),
-                zoom_icon,
-                IconButtonStyle::Chrome,
-                Some(zoom_label),
-                cx.listener(move |root, _: &ClickEvent, window, cx| {
-                    root.toggle_zoom(id, window, cx)
-                }),
-            ))
-            .child(icon_button(
-                theme,
-                "floating-hide".into(),
-                Icon::Minus,
-                IconButtonStyle::Chrome,
-                (!self.context_menu_open()).then_some("Hide Floating Pane  ⌥⌘A"),
-                cx.listener(move |root, _: &ClickEvent, window, cx| {
-                    root.hide_floating_pane(id, window, cx)
-                }),
-            ))
+            .gap(px(PANE_CONTROLS_GAP))
+            .p(px(PANE_CONTROLS_PADDING))
+            .rounded(px(8.))
+            .border(px(PANE_CONTROLS_BORDER))
+            .border_color(hsla(theme.border_strong))
+            .shadow(popover_shadow(theme))
+            .bg(hsla(theme.raised))
+            .children(controls);
+        SpinnerOccluder::new(group, layer, Some(RootRegion::PaneControls(id)))
     }
 
     fn tab_overflow_indicators(
@@ -704,58 +786,10 @@ impl Root {
                 }),
             )
             .child(row)
-            .when_some(floating, |bar, floating| {
+            .when(floating.is_some(), |bar| {
                 bar.rounded_t(FLOATING_INNER_RADIUS)
                     .px(FLOATING_RESIZE_EDGE - PANE_BORDER)
                     .pt(FLOATING_RESIZE_EDGE - PANE_BORDER)
-                    .child(self.render_floating_controls(id, floating.is_maximized(), cx))
-            })
-            .when(floating.is_none(), |bar| {
-                let (zoom_icon, zoom_label) = if self.is_zoomed_pane(id) {
-                    (Icon::Restore, "Restore Pane  ⇧⌘↩")
-                } else {
-                    (Icon::Maximize, "Zoom Pane  ⇧⌘↩")
-                };
-                let controls: [_; PANE_CONTROL_COUNT] = [
-                    icon_button(
-                        theme,
-                        format!("split-right-{}", id.0),
-                        Icon::Columns,
-                        IconButtonStyle::Chrome,
-                        Some("Split Right  ⌘D"),
-                        cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.split(Some(id), Axis::Horizontal, window, cx);
-                        }),
-                    ),
-                    icon_button(
-                        theme,
-                        format!("split-down-{}", id.0),
-                        Icon::Rows,
-                        IconButtonStyle::Chrome,
-                        Some("Split Down  ⇧⌘D"),
-                        cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.split(Some(id), Axis::Vertical, window, cx);
-                        }),
-                    ),
-                    icon_button(
-                        theme,
-                        format!("zoom-{}", id.0),
-                        zoom_icon,
-                        IconButtonStyle::Chrome,
-                        Some(zoom_label),
-                        cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.toggle_zoom(id, window, cx)
-                        }),
-                    ),
-                ];
-                bar.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .gap(px(TAB_BAR_GAP))
-                        .children(controls),
-                )
             })
     }
 
@@ -968,18 +1002,19 @@ impl Root {
                         )
                     })
                     .child(self.render_pane_drop(id, cx))
-                    .when_some(self.find_overlay(id, cx), |body, bar| {
-                        body.child(
-                            div()
-                                .absolute()
-                                .top_1()
-                                .left_1()
-                                .right_1()
-                                .flex()
-                                .justify_end()
-                                .child(bar),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .absolute()
+                            .top_1()
+                            .left_1()
+                            .right_1()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap_1()
+                            .child(self.pane_controls(id))
+                            .children(self.find_overlay(id, cx)),
+                    ),
             )
             .into_any_element()
     }

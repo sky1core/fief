@@ -18,6 +18,7 @@ pub mod macos_login_session;
 pub mod macos_process;
 pub mod notifications;
 pub mod process_terminal;
+pub mod pull_requests;
 pub mod shell_integration;
 pub mod terminal;
 pub mod terminal_input;

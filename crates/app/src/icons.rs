@@ -53,6 +53,7 @@ embedded_icons! {
     ChevronRight => "chevron-right",
     Claude => "claude",
     Codex => "openai",
+    Shell => "square-terminal",
     GitBranch => "git-branch",
     Folder => "folder",
     PanelLeft => "panel-left",

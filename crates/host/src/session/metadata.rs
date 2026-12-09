@@ -300,9 +300,13 @@ fn update_foreground(
 ) -> (bool, bool) {
     let cwd_changed = info.cwd != cwd;
     let linked_changed = conversation.as_ref().map(|read| &read.linked.file) != file.as_ref();
+    let agent_session_id = agent_program
+        .and(file.as_ref())
+        .and_then(ConversationFile::session_id);
     let info_changed = cwd_changed
         || info.process != process
         || info.agent_program != agent_program
+        || info.agent_session_id.as_deref() != agent_session_id
         || info.resume != resume
         || (linked_changed && (info.agent.is_some() || info.agent_place.is_some()));
     let changed = info_changed || linked_changed;
@@ -310,6 +314,7 @@ fn update_foreground(
         if cwd_changed {
             info.git = None;
         }
+        info.agent_session_id = agent_session_id.map(str::to_owned);
         if linked_changed {
             *conversation = file.map(|file| ConversationRead {
                 linked: Arc::new(LinkedConversation {
@@ -952,9 +957,48 @@ mod tests {
     }
 
     #[test]
+    fn publishes_only_the_confirmed_running_agent_session_id() {
+        let mut info = info();
+        let mut conversation = None;
+        let claude_id = "2e8280d4-e4f2-467c-87db-b704871ea088";
+        let codex_id = "2a3933ac-95ea-4c01-83bc-dc93ff7e844e";
+        let claude = ConversationFile::Claude(format!("/transcripts/{claude_id}.jsonl").into());
+        let codex = |thread_id| ConversationFile::Codex {
+            path: "/rollouts/rollout-distinct-filename.jsonl".into(),
+            thread_id,
+        };
+        for (program, file, expected) in [
+            (Some(AgentProgram::Claude), None, None),
+            (Some(AgentProgram::Claude), Some(claude), Some(claude_id)),
+            (Some(AgentProgram::Codex), Some(codex(None)), None),
+            (
+                Some(AgentProgram::Codex),
+                Some(codex(Some(codex_id.into()))),
+                Some(codex_id),
+            ),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                update_foreground(
+                    &mut info,
+                    &mut conversation,
+                    None,
+                    None,
+                    program,
+                    None,
+                    file
+                ),
+                (true, true)
+            );
+            assert_eq!(info.agent_session_id.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn a_patch_over_several_worktrees_shows_one_that_differs_from_the_group() {
         let git = |root: &str| GitInfo {
             root: root.into(),
+            repository: Path::new(root).join(".git"),
             repo: root.trim_start_matches('/').into(),
             worktree: None,
             head: GitHead::Branch("main".into()),

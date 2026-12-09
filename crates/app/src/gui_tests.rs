@@ -29,11 +29,12 @@ use fief_core::{
 };
 use fief_model::{
     geometry::Size as WorkspaceSize,
+    pull_requests::PullRequestKey,
     quit::HOST_SHUTDOWN_TIMEOUT,
     settings::{AccentSetting, Settings},
     stored::{self, Loaded},
     workspace::{
-        DIVIDER_THICKNESS, Workspace,
+        DIVIDER_THICKNESS, TAB_BAR_PADDING, Workspace,
         focus::PaneFocus,
         persistence::load_startup,
         restore::{Restore, RestoreChange},
@@ -566,6 +567,7 @@ fn session(id: &str) -> SessionInfo {
         git: None,
         agent_place: None,
         agent_program: None,
+        agent_session_id: None,
         agent: None,
         pid: 42,
         created_unix_ms: 0,
@@ -1558,9 +1560,10 @@ fn terminal_path_menu_stays_below_the_row_when_it_opens_to_the_left(cx: &mut Tes
         Mode::empty(),
         false,
         Some(gui.state.0.clone()),
-        &[(&line, &[])],
+        &[("", &[]), ("", &[]), ("", &[]), (&line, &[])],
     );
-    let hit = gui.cell(col + 2, 0, grid);
+    let hit = gui.cell(col + 2, 3, grid);
+    assert!(!gui.bounds("pane-controls-1").contains(&hit));
     gui.window.simulate_click(hit, Modifiers::none());
     gui.refresh();
 
@@ -3014,13 +3017,16 @@ fn pane_focus_keys_include_the_visible_floating_pane_last(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn floating_tab_bar_controls_share_the_top_row(cx: &mut TestAppContext) {
+fn floating_pane_keeps_tabs_in_its_bar_and_controls_over_the_terminal(cx: &mut TestAppContext) {
     let mut gui = Gui::with_tabs(cx, &[session("main")]);
     gui.click("status-floating");
     let frame = gui.bounds("floating-pane");
     let bar = gui.bounds("tab-bar-2");
+    let body = gui.bounds("pane-body-2");
     let tab = gui.bounds("tab-2");
     let new_tab = gui.bounds("new-tab-2");
+    let move_area = gui.bounds("floating-move-area");
+    let controls = gui.bounds("pane-controls-2");
     let zoom = gui.bounds("floating-zoom");
     let hide = gui.bounds("floating-hide");
     assert_eq!(
@@ -3028,14 +3034,22 @@ fn floating_tab_bar_controls_share_the_top_row(cx: &mut TestAppContext) {
         frame.top() + crate::geometry::FLOATING_RESIZE_EDGE
     );
     assert_eq!(bar.top(), frame.top() + crate::geometry::PANE_BORDER);
-    assert_eq!(bar.bottom(), gui.bounds("pane-body-2").top());
-    for item in [tab, new_tab, zoom, hide] {
+    assert_eq!(bar.bottom(), body.top());
+    for item in [tab, new_tab] {
         assert!(bar.contains(&item.origin));
         assert!(item.bottom() <= bar.bottom() && item.right() <= bar.right());
         assert!((item.center().y - tab.center().y).abs() <= px(1.));
     }
     assert!(tab.right() <= new_tab.left());
-    assert!(new_tab.right() + px(32.) <= zoom.left());
+    assert!(new_tab.right() <= move_area.left());
+    assert!(move_area.size.width >= px(32.));
+    assert_eq!(body.intersect(&controls), controls);
+    assert!((controls.right() - (body.right() - px(4.))).abs() <= px(1.));
+    assert!((controls.top() - (body.top() + px(4.))).abs() <= px(1.));
+    for item in [zoom, hide] {
+        assert_eq!(controls.intersect(&item), item);
+        assert!(!bar.intersects(&item));
+    }
     assert!(zoom.right() <= hide.left());
     gui.click("new-tab-2");
     assert!(bar.contains(&gui.bounds("tab-3").center()));
@@ -3293,6 +3307,47 @@ fn tab_list_attention_follows_a_hidden_tab_and_menu_selection_reveals_it(cx: &mu
 }
 
 #[gpui::test]
+fn split_pane_controls_float_over_the_terminal_above_the_find_bar(cx: &mut TestAppContext) {
+    let sessions = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ]
+    .map(session);
+    let mut gui = Gui::with_tabs(cx, &sessions);
+    let bar = gui.bounds("tab-bar-1");
+    let body = gui.bounds("pane-body-1");
+    let new_tab = gui.bounds("new-tab-1");
+    let controls = gui.bounds("pane-controls-1");
+    gui.bounds("tab-list-1");
+    assert!(gui.bounds("tab-strip-1").right() <= gui.bounds("tab-list-1").left());
+    assert!(bar.right() - new_tab.right() <= px(TAB_BAR_PADDING + 1.));
+    assert_eq!(body.intersect(&controls), controls);
+    assert!((controls.right() - (body.right() - px(4.))).abs() <= px(1.));
+    assert!((controls.top() - (body.top() + px(4.))).abs() <= px(1.));
+    let buttons = ["split-right-1", "split-down-1", "zoom-1"].map(|selector| gui.bounds(selector));
+    for (index, button) in buttons.iter().enumerate() {
+        assert_eq!(controls.intersect(button), *button);
+        assert!(!bar.intersects(button));
+        if index > 0 {
+            assert!(buttons[index - 1].right() <= button.left());
+        }
+    }
+
+    gui.window.simulate_keystrokes("cmd-f");
+    gui.refresh();
+    let find_bar = gui.bounds("find-bar-1");
+    assert!(controls.bottom() <= find_bar.top());
+    assert!((find_bar.right() - controls.right()).abs() <= px(1.));
+    assert_eq!(body.intersect(&find_bar), find_bar);
+
+    gui.click("split-right-1");
+    gui.bounds("pane-body-2");
+    gui.click("zoom-2");
+    assert!(gui.window.debug_bounds("pane-body-1").is_none());
+    gui.click("zoom-2");
+    gui.bounds("pane-body-1");
+}
+
+#[gpui::test]
 fn narrow_split_keeps_tab_bar_controls_separate(cx: &mut TestAppContext) {
     let sessions = ["one", "two", "three"].map(session);
     let mut gui = Gui::with_tabs(cx, &sessions);
@@ -3320,7 +3375,10 @@ fn narrow_split_keeps_tab_bar_controls_separate(cx: &mut TestAppContext) {
             assert!(!control.intersects(other), "{control:?} overlaps {other:?}");
         }
     }
-    assert!(controls.last().unwrap().right() > gui.bounds("tab-bar-1").right());
+    let bar = gui.bounds("tab-bar-1");
+    for control in &controls[2..] {
+        assert!(control.top() >= bar.bottom());
+    }
     gui.click("tab-list-1");
     gui.bounds("tab-list-item-3");
 }
@@ -3361,20 +3419,24 @@ fn divider_minimum_keeps_tab_and_find_controls_visible(cx: &mut TestAppContext) 
     assert_eq!(bar.size.width + crate::geometry::PANE_BORDER * 2., px(259.));
     gui.assert_tab_revealed("tab-strip-1", "tab-1");
     gui.assert_tab_revealed("tab-1", "close-tab-1");
-    for control in [
-        "tab-1",
-        "tab-list-1",
-        "new-tab-1",
-        "split-right-1",
-        "split-down-1",
-        "zoom-1",
-    ] {
+    for control in ["tab-1", "tab-list-1", "new-tab-1"] {
         let bounds = gui.bounds(control);
         assert_eq!(bar.intersect(&bounds), bounds, "{control}: {bar:?}");
     }
 
     let body = gui.bounds("pane-body-1");
     let find_bar = gui.bounds("find-bar-1");
+    let controls = gui.bounds("pane-controls-1");
+    assert_eq!(body.intersect(&controls), controls);
+    assert!(controls.bottom() <= find_bar.top());
+    for control in ["split-right-1", "split-down-1", "zoom-1"] {
+        let bounds = gui.bounds(control);
+        assert_eq!(
+            controls.intersect(&bounds),
+            bounds,
+            "{control}: {controls:?}"
+        );
+    }
     let label = gui.bounds("find-not-found-1");
     let buttons =
         ["find-next-1", "find-previous-1", "find-close-1"].map(|selector| gui.bounds(selector));
@@ -3651,7 +3713,10 @@ fn overflowing_floating_tab_preserves_the_program_name_with_status(cx: &mut Test
 fn floating_tab_bar_keeps_a_move_area_when_tabs_overflow(cx: &mut TestAppContext) {
     let state = StateDir::new();
     let mut workspace = state.load_layout();
-    let sessions = ["main", "first", "second", "third", "fourth"].map(session);
+    let sessions = [
+        "main", "first", "second", "third", "fourth", "fifth", "sixth",
+    ]
+    .map(session);
     workspace.toggle_floating(
         || START.into(),
         WorkspaceSize {
@@ -3675,9 +3740,9 @@ fn floating_tab_bar_keeps_a_move_area_when_tabs_overflow(cx: &mut TestAppContext
     let frame = gui.bounds("floating-pane");
     let handle = gui.bounds("floating-move-area");
     assert!(handle.size.width >= px(32.));
-    assert!(gui.bounds("tab-5").right() > gui.bounds("new-tab-2").left());
+    assert!(gui.bounds("tab-7").right() > gui.bounds("new-tab-2").left());
     assert!(gui.bounds("new-tab-2").right() <= handle.left());
-    assert!(handle.right() <= gui.bounds("floating-zoom").left());
+    assert!(handle.right() <= gui.bounds("tab-bar-2").right());
     let delta = point(px(-60.), px(-40.));
     gui.drag(handle.center(), handle.center() + delta);
     let moved = gui.bounds("floating-pane");
@@ -3695,7 +3760,7 @@ fn floating_tab_bar_keeps_a_move_area_when_tabs_overflow(cx: &mut TestAppContext
     gui.drag(second, handle);
     assert_eq!(gui.bounds("floating-pane"), moved);
     let appended = gui.bounds("tab-3").left();
-    for tab in ["tab-2", "tab-4", "tab-5"] {
+    for tab in ["tab-2", "tab-4", "tab-5", "tab-6", "tab-7"] {
         assert!(gui.bounds(tab).left() < appended);
     }
 
@@ -3944,6 +4009,7 @@ fn title_bar_text_stays_clear_of_font_buttons_in_windowed_and_fullscreen_layouts
     let cwd = Path::new(START).join("long-folder-name-".repeat(8));
     info.cwd = Some(cwd.clone());
     info.git = Some(GitInfo {
+        repository: cwd.join(".git"),
         root: cwd,
         repo: "fief".into(),
         worktree: None,
@@ -4000,6 +4066,7 @@ fn status_line_displays_location_and_agent_updates_for_the_active_tab(cx: &mut T
     first.cwd = Some("/gui/linked/subdir".into());
     first.git = Some(GitInfo {
         root: "/gui/linked".into(),
+        repository: "/gui/linked/.git".into(),
         repo: "repo-name".into(),
         worktree: Some("linked".into()),
         head: GitHead::Branch("feature/status".into()),
@@ -4204,7 +4271,7 @@ fn status_line_hides_disk_space_to_keep_agent_info_visible(cx: &mut TestAppConte
         bounds[4].right() <= bounds[5].left() - px(12.),
         "{bounds:?}"
     );
-    assert!(bounds[1].contains(&gui.bounds("label-claude-alt").center()));
+    assert!(bounds[1].contains(&gui.bounds("status-program-name-claude-alt").center()));
     assert!(
         gui.window
             .debug_bounds("label-Claude Opus 4.6 Extended")
@@ -4233,6 +4300,7 @@ fn status_line_displays_and_refreshes_disk_space_for_the_focused_folder(cx: &mut
     first.cwd = Some(folders.0.clone());
     first.git = Some(GitInfo {
         root: folders.0.clone(),
+        repository: folders.0.join(".git"),
         repo: "a-long-repository-name-that-takes-up-space".into(),
         worktree: None,
         head: GitHead::Branch("a-long-branch-name-that-takes-up-space".into()),
@@ -4288,6 +4356,7 @@ fn sidebar_group_headers_precede_their_rows_and_fit_long_labels(cx: &mut TestApp
     web.cwd = Some("/gui/checkouts/web/src".into());
     web.git = Some(GitInfo {
         root: "/gui/checkouts/web".into(),
+        repository: "/gui/checkouts/web/.git".into(),
         repo: "project-infrastructure".into(),
         worktree: None,
         head: GitHead::Branch("feature/update-the-project-dashboard-for-mobile".into()),
@@ -4305,6 +4374,7 @@ fn sidebar_group_headers_precede_their_rows_and_fit_long_labels(cx: &mut TestApp
     let mut docs = session("docs");
     docs.git = Some(GitInfo {
         root: "/gui/docs".into(),
+        repository: "/gui/docs/.git".into(),
         repo: "docs".into(),
         worktree: None,
         head: GitHead::Branch("main".into()),
@@ -4312,6 +4382,7 @@ fn sidebar_group_headers_precede_their_rows_and_fit_long_labels(cx: &mut TestApp
     let mut dashboard = session("dashboard");
     dashboard.git = Some(GitInfo {
         root: "/gui/dashboard".into(),
+        repository: "/gui/dashboard/.git".into(),
         repo: "customer-dashboard-infrastructure-and-deployment-tools".into(),
         worktree: None,
         head: GitHead::Branch("feature/replace-the-customer-dashboard-navigation".into()),
@@ -4354,38 +4425,14 @@ fn sidebar_group_headers_precede_their_rows_and_fit_long_labels(cx: &mut TestApp
         assert!(name.is_contained_within(&header));
         if let Some(branch) = branch {
             let branch = gui.bounds(branch);
-            assert!(branch.is_contained_within(&header));
-            assert_eq!(name.center().y, branch.center().y);
-            assert!(name.right() < branch.left());
+            assert!(branch.is_contained_within(&row));
         }
         top = row.bottom();
     }
-
-    let line = gui.bounds("sidebar-location-line-dashboard");
-    let repo = gui.bounds(
-        "sidebar-location-dashboard-customer-dashboard-infrastructure-and-deployment-tools",
-    );
-    let branch =
-        gui.bounds("sidebar-branch-dashboard-feature/replace-the-customer-dashboard-navigation");
-    assert!(branch.right() <= line.right());
-    assert!(repo.size.width <= line.size.width * 0.6 + px(1.));
-
-    let row = gui.bounds("session-web");
-    let status = gui.bounds("sidebar-status-Needs approval");
-    let close = gui.bounds("close-session-web");
-    let title = gui.bounds("label-fish");
-    assert!(row.contains(&status.center()));
-    assert!((status.center().y - row.center().y).abs() <= px(1.));
-    assert!((status.center().y - title.center().y).abs() <= px(1.));
-    assert!((status.center().y - close.center().y).abs() <= px(1.));
-    assert!(title.right() <= status.left());
-    assert!(status.right() <= close.left());
 }
 
 #[gpui::test]
-fn sidebar_shows_agent_icons_and_conversation_titles_in_place_of_program_names(
-    cx: &mut TestAppContext,
-) {
+fn sidebar_uses_agent_and_shell_icons_without_program_names_or_titles(cx: &mut TestAppContext) {
     let mut editor = session("editor");
     editor.process = Some("vim".into());
     let mut claude = session("claude");
@@ -4399,27 +4446,27 @@ fn sidebar_shows_agent_icons_and_conversation_titles_in_place_of_program_names(
     let main = session("main");
     let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
     gui.feed(HostMessage::Sessions(vec![main, editor, claude, codex]));
-    for (row, icon, title, program) in [
-        (
-            "session-claude",
-            "sidebar-agent-claude-claude",
-            "label-Review changes",
-            "label-claude",
-        ),
-        (
-            "session-codex",
-            "sidebar-agent-codex-codex",
-            "label-Run tests",
-            "label-codex",
-        ),
+    for (row, glyph) in [
+        ("session-main", "sidebar-icon-main-shell"),
+        ("session-editor", "sidebar-icon-editor-shell"),
+        ("session-claude", "sidebar-icon-claude-claude"),
+        ("session-codex", "sidebar-icon-codex-codex"),
     ] {
         let row = gui.bounds(row);
-        assert!(gui.bounds(icon).is_contained_within(&row));
-        assert!(gui.bounds(title).is_contained_within(&row));
-        assert!(gui.window.debug_bounds(program).is_none());
+        let glyph = gui.bounds(glyph);
+        assert_eq!(glyph.size, size(px(16.), px(16.)));
+        assert!(glyph.is_contained_within(&row));
     }
-    let editor = gui.bounds("session-editor");
-    assert!(editor.contains(&gui.bounds("label-vim").center()));
+    for selector in [
+        "label-vim",
+        "label-claude",
+        "label-codex",
+        "label-Review changes",
+        "label-Run tests",
+        "sidebar-no-tab-codex",
+    ] {
+        assert!(gui.window.debug_bounds(selector).is_none(), "{selector}");
+    }
 }
 
 #[gpui::test]
@@ -4437,15 +4484,25 @@ fn agent_tabs_draw_the_program_icon_and_the_status_line_names_the_launched_comma
     let mut gui = Gui::with_tabs(cx, &[claude, codex, editor]);
     let status_line = gui.bounds("status-line");
     for (tab, label, icon, command) in [
-        ("tab-1", "label-first", "tab-agent-1", "label-claude-alt"),
-        ("tab-2", "label-second", "tab-agent-2", "label-codex"),
+        (
+            "tab-1",
+            "label-first",
+            "tab-agent-1",
+            "status-program-name-claude-alt",
+        ),
+        (
+            "tab-2",
+            "label-second",
+            "tab-agent-2",
+            "status-program-name-codex",
+        ),
     ] {
         gui.click(tab);
         let tab = gui.bounds(tab);
         let label = gui.bounds(label);
         let icon = gui.bounds(icon);
         assert!(icon.is_contained_within(&tab));
-        assert!(label.right() <= icon.left());
+        assert!(icon.right() <= label.left());
         let program = gui.bounds("status-program");
         let command = gui.bounds(command);
         assert!(program.is_contained_within(&status_line));
@@ -4454,11 +4511,14 @@ fn agent_tabs_draw_the_program_icon_and_the_status_line_names_the_launched_comma
     }
     gui.click("tab-3");
     assert!(
-        gui.bounds("tab-3")
-            .contains(&gui.bounds("label-vim").center())
+        gui.bounds("status-program")
+            .is_contained_within(&status_line)
+    );
+    assert!(
+        gui.bounds("status-program")
+            .contains(&gui.bounds("status-program-name-vim").center())
     );
     assert!(gui.window.debug_bounds("tab-agent-3").is_none());
-    assert!(gui.window.debug_bounds("status-program").is_none());
 
     let from = gui.bounds("tab-1").origin + point(px(4.), px(4.));
     gui.window
@@ -4470,77 +4530,46 @@ fn agent_tabs_draw_the_program_icon_and_the_status_line_names_the_launched_comma
     );
     gui.refresh();
     let preview = gui.bounds("tab-drag-preview");
+    let preview_icon = gui.bounds("tab-drag-preview-agent");
+    let preview_label = gui.bounds("label-first");
+    assert!(preview_icon.is_contained_within(&preview));
+    assert!(preview.contains(&preview_label.center()));
+    assert!(preview_icon.right() <= preview_label.left());
     assert!(
-        gui.bounds("tab-drag-preview-agent")
-            .is_contained_within(&preview)
+        gui.window
+            .debug_bounds("status-program-name-claude-alt")
+            .is_none()
     );
-    assert!(preview.contains(&gui.bounds("label-first").center()));
-    assert!(gui.window.debug_bounds("label-claude-alt").is_none());
 }
 
 #[gpui::test]
-fn narrow_sidebar_shortens_the_status_and_keeps_the_close_button_in_the_row(
-    cx: &mut TestAppContext,
-) {
-    let mut codex = session("codex");
-    codex.process = Some("codex".into());
-    codex.agent_program = Some(AgentProgram::Codex);
-    codex.status = Some(ProgramStatus {
-        state: ProgramState::Blocked,
-        kind: Some(BlockKind::Permission),
-        app: None,
-        title: None,
-        message: None,
-        progress: None,
-        seen: false,
-    });
-    let main = session("main");
-    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
-    gui.feed(HostMessage::Sessions(vec![main, codex]));
-    let status = "sidebar-status-Needs approval";
-    let full_status = gui.bounds(status).size.width;
-    let start = gui.bounds("sidebar-resize-edge").center();
-    gui.drag(start, start + point(px(-600.), px(0.)));
-    assert_eq!(
-        gui.bounds("sidebar-resize-edge").right(),
-        px(MIN_SIDEBAR_WIDTH)
-    );
-    let row = gui.bounds("session-codex");
-    for part in [status, "sidebar-no-tab-codex", "close-session-codex"] {
-        assert!(gui.bounds(part).is_contained_within(&row), "{part}");
-    }
-    assert!(gui.bounds(status).size.width < full_status);
-}
-
-#[gpui::test]
-fn sidebar_shows_the_other_edited_worktree_branch_and_keeps_the_close_button_inside(
-    cx: &mut TestAppContext,
-) {
+fn sidebar_shortens_the_edited_branch_before_the_pull_request_and_swaps_status_on_hover() {
+    let (paint, mut cx) = PaintTracking::with_test_context();
+    let cx = &mut cx;
     const BRANCH: &str = "feature/update-the-project-dashboard-for-mobile";
+    const BRANCH_LABEL: &str =
+        "sidebar-branch-codex-feature/update-the-project-dashboard-for-mobile";
+    const PR_LABEL: &str = "sidebar-pr-codex-1234567";
     let mut codex = session("codex");
-    codex.git = Some(GitInfo {
-        root: "/gui/codex".into(),
-        repo: "shell-project".into(),
-        worktree: None,
-        head: GitHead::Branch("shell-branch".into()),
-    });
-    codex.process = Some("codex".into());
-    codex.agent_program = Some(AgentProgram::Codex);
-    codex.title = Some("Review the dashboard and run the integration tests".into());
-    let recorded_git = GitInfo {
+    let main = GitInfo {
         root: "/gui/recorded".into(),
+        repository: "/gui/recorded/.git".into(),
         repo: "agent-project".into(),
         worktree: None,
         head: GitHead::Branch("main".into()),
     };
+    let edited = GitInfo {
+        root: "/gui/edited".into(),
+        head: GitHead::Branch(BRANCH.into()),
+        ..main.clone()
+    };
+    codex.process = Some("codex".into());
+    codex.agent_program = Some(AgentProgram::Codex);
+    codex.title = Some("Review the dashboard".into());
     codex.agent_place = Some(AgentPlace {
         cwd: "/gui/recorded/src".into(),
-        git: Some(recorded_git.clone()),
-        edited_git: Some(GitInfo {
-            root: "/gui/edited".into(),
-            head: GitHead::Branch(BRANCH.into()),
-            ..recorded_git.clone()
-        }),
+        git: Some(main.clone()),
+        edited_git: Some(edited.clone()),
     });
     codex.status = Some(ProgramStatus {
         state: ProgramState::Blocked,
@@ -4551,18 +4580,38 @@ fn sidebar_shows_the_other_edited_worktree_branch_and_keeps_the_close_button_ins
         progress: None,
         seen: false,
     });
-    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&codex));
+    let mut gui = Gui::with_tabs(cx, &[session("shell"), codex.clone()]);
     let header = gui.bounds("sidebar-group-codex");
     assert!(
         gui.bounds("sidebar-location-codex-agent-project")
             .is_contained_within(&header)
     );
     assert!(
-        gui.bounds("sidebar-branch-codex-main")
-            .is_contained_within(&header)
+        gui.window
+            .debug_bounds("sidebar-branch-codex-main")
+            .is_none()
     );
-    let selector = "sidebar-edited-branch-codex-feature/update-the-project-dashboard-for-mobile";
-    let branch = gui.bounds(selector);
+    assert!(gui.window.debug_bounds(PR_LABEL).is_none());
+
+    let unrelated = paint.tiles(&mut gui, "session-shell");
+    gui.window.update(|window, cx| {
+        window
+            .root::<Root>()
+            .unwrap()
+            .unwrap()
+            .update(cx, |root, cx| {
+                root.complete_sidebar_pull_request(
+                    PullRequestKey::for_git(&edited).unwrap(),
+                    Some(1234567),
+                    cx,
+                );
+            });
+    });
+    gui.refresh();
+    assert_eq!(paint.tiles(&mut gui, "session-shell"), unrelated);
+    let branch = gui.bounds(BRANCH_LABEL);
+    let pr = gui.bounds(PR_LABEL);
+    assert_eq!(paint.tiles(&mut gui, PR_LABEL).len(), "#1234567".len());
 
     let start = gui.bounds("sidebar-resize-edge").center();
     gui.drag(start, start + point(px(-600.), px(0.)));
@@ -4571,40 +4620,196 @@ fn sidebar_shows_the_other_edited_worktree_branch_and_keeps_the_close_button_ins
         px(MIN_SIDEBAR_WIDTH)
     );
     let row = gui.bounds("session-codex");
-    let narrow_branch = gui.bounds(selector);
-    let close = gui.bounds("close-session-codex");
-    let status = gui.bounds("sidebar-status-Needs approval");
-    assert!(narrow_branch.size.width > px(0.) && narrow_branch.size.width < branch.size.width);
-    assert!(narrow_branch.right() <= status.left());
-    assert!(status.right() <= close.left());
-    assert!(close.is_contained_within(&row));
+    let shortened = gui.bounds(BRANCH_LABEL);
+    let narrow_pr = gui.bounds(PR_LABEL);
+    let status = gui.bounds("sidebar-status-codex");
+    assert!(shortened.size.width < branch.size.width);
+    assert_eq!(narrow_pr.size.width, pr.size.width);
+    assert_eq!(paint.tiles(&mut gui, PR_LABEL).len(), "#1234567".len());
+    assert!(shortened.right() <= narrow_pr.left());
+    assert!(narrow_pr.right() <= status.left());
+    assert_eq!(paint.tiles(&mut gui, "sidebar-status-codex").len(), 1);
+    assert!(gui.window.debug_bounds("close-session-codex").is_none());
 
     gui.window
         .simulate_mouse_move(row.center(), None, Modifiers::none());
     gui.refresh();
+    assert!(gui.window.debug_bounds("sidebar-status-codex").is_none());
+    let close = gui.bounds("close-session-codex");
+    assert!(close.is_contained_within(&row));
+    assert_eq!(close.center().x, status.center().x);
+    assert_eq!(gui.bounds(PR_LABEL), narrow_pr);
     gui.advance_clock(Duration::from_millis(500));
-    assert!(gui.bounds("tooltip-line-/gui/recorded/src").top() > row.center().y);
-    assert!(gui.bounds("tooltip-line-main").top() > row.center().y);
+    for line in [
+        "tooltip-line-/gui/recorded/src",
+        "tooltip-line-feature/update-the-project-dashboard-for-mobile #1234567",
+        "tooltip-line-Needs approval",
+        "tooltip-line-Review the dashboard",
+    ] {
+        assert!(gui.bounds(line).top() > row.center().y);
+    }
+    gui.window
+        .simulate_mouse_move(header.center(), None, Modifiers::none());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("close-session-codex").is_none());
+    assert_eq!(gui.bounds("sidebar-status-codex"), status);
 
-    let place = codex.agent_place.as_mut().unwrap();
-    place.edited_git = Some(recorded_git);
+    codex.agent_place.as_mut().unwrap().edited_git = None;
     gui.feed(HostMessage::SessionChanged(Box::new(codex)));
-    assert!(gui.window.debug_bounds(selector).is_none());
+    assert!(gui.window.debug_bounds(BRANCH_LABEL).is_none());
+    assert!(gui.window.debug_bounds(PR_LABEL).is_none());
     assert!(
-        gui.window
-            .debug_bounds("sidebar-edited-branch-codex-main")
-            .is_none()
+        gui.bounds("sidebar-branch-codex-main")
+            .is_contained_within(&row)
     );
 }
 
 #[gpui::test]
-fn sidebar_groups_worktree_sessions_and_shows_collapsed_status_and_agent_icons(
+fn sidebar_without_status_reserves_no_space_for_the_close_button_and_mutes_unassigned_text() {
+    let (paint, mut cx) = PaintTracking::with_test_context();
+    let cx = &mut cx;
+    const BRANCH: &str =
+        "sidebar-branch-unassigned-feature/update-the-project-dashboard-for-mobile";
+    let main = session("main");
+    let mut unassigned = session("unassigned");
+    unassigned.git = Some(GitInfo {
+        root: "/gui/unassigned".into(),
+        repository: "/gui/unassigned/.git".into(),
+        repo: "unassigned".into(),
+        worktree: None,
+        head: GitHead::Branch("feature/update-the-project-dashboard-for-mobile".into()),
+    });
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
+    gui.feed(HostMessage::Sessions(vec![main, unassigned]));
+    let branch = gui.bounds(BRANCH);
+    let colors = |gui: &mut Gui| {
+        paint
+            .visible_sprites(gui, BRANCH)
+            .iter()
+            .map(|sprite| sprite.color)
+            .collect::<Vec<_>>()
+    };
+    let muted = colors(&mut gui);
+    assert!(!muted.is_empty());
+    assert!(
+        muted
+            .iter()
+            .all(|color| *color == hsla(Appearance::Dark.theme().text_muted))
+    );
+    for (icon, color) in [
+        (
+            "sidebar-icon-unassigned-shell",
+            Appearance::Dark.theme().text_muted,
+        ),
+        ("sidebar-icon-main-shell", Appearance::Dark.theme().text),
+    ] {
+        let sprites = paint.visible_sprites(&mut gui, icon);
+        assert!(!sprites.is_empty(), "{icon}");
+        assert!(
+            sprites.iter().all(|sprite| sprite.color == hsla(color)),
+            "{icon}"
+        );
+    }
+    assert!(
+        gui.window
+            .debug_bounds("close-session-unassigned")
+            .is_none()
+    );
+    assert!(
+        gui.window
+            .debug_bounds("sidebar-status-unassigned")
+            .is_none()
+    );
+    assert!(
+        gui.window
+            .debug_bounds("sidebar-no-tab-unassigned")
+            .is_none()
+    );
+
+    let row = gui.bounds("session-unassigned");
+    gui.window
+        .simulate_mouse_move(row.center(), None, Modifiers::none());
+    gui.refresh();
+    let close = gui.bounds("close-session-unassigned");
+    let hovered_branch = gui.bounds(BRANCH);
+    assert_eq!(
+        branch.right() - hovered_branch.right(),
+        close.size.width + px(4.)
+    );
+    gui.advance_clock(Duration::from_millis(500));
+    gui.bounds("tooltip-line-No tab");
+
+    gui.click("session-unassigned");
+    gui.bounds("tab-2");
+    let assigned = colors(&mut gui);
+    assert!(!assigned.is_empty());
+    assert!(
+        assigned
+            .iter()
+            .all(|color| *color == hsla(Appearance::Dark.theme().text))
+    );
+}
+
+#[gpui::test]
+fn copies_the_agent_session_id_from_sidebar_and_tab_only_when_known(cx: &mut TestAppContext) {
+    const ITEM: &str = "context-menu-Copy Session ID";
+    const CLAUDE_ID: &str = "2e8280d4-e4f2-467c-87db-b704871ea088";
+    const CODEX_ID: &str = "2a3933ac-95ea-4c01-83bc-dc93ff7e844e";
+    let mut claude = session("claude");
+    claude.agent_program = Some(AgentProgram::Claude);
+    let mut codex = session("codex");
+    codex.agent_program = Some(AgentProgram::Codex);
+    codex.agent_session_id = Some(CODEX_ID.into());
+    let mut gui = Gui::with_tabs(cx, &[claude.clone(), codex.clone()]);
+
+    let sidebar = gui.bounds("session-claude").center();
+    gui.secondary_click(sidebar);
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+    let tab = gui.bounds("tab-1").center();
+    gui.secondary_click(tab);
+    gui.bounds("context-menu-Rename Tab…");
+    assert!(gui.window.debug_bounds(ITEM).is_none());
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
+
+    claude.agent_session_id = Some(CLAUDE_ID.into());
+    gui.feed(HostMessage::SessionChanged(Box::new(claude)));
+    for (selector, id) in [
+        ("session-claude", CLAUDE_ID),
+        ("tab-1", CLAUDE_ID),
+        ("session-codex", CODEX_ID),
+        ("tab-2", CODEX_ID),
+    ] {
+        let anchor = gui.bounds(selector).center();
+        gui.secondary_click(anchor);
+        gui.click(ITEM);
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
+            Some(id.into())
+        );
+        assert!(gui.window.debug_bounds("context-menu").is_none());
+    }
+
+    let row = gui.bounds("session-codex").center();
+    gui.window.simulate_mouse_move(row, None, Modifiers::none());
+    gui.secondary_click(row);
+    gui.bounds(ITEM);
+    gui.advance_clock(Duration::from_secs(1));
+    assert!(gui.window.debug_bounds("tooltip-line-/gui/codex").is_none());
+    codex.agent_session_id = None;
+    gui.feed(HostMessage::SessionChanged(Box::new(codex)));
+    assert!(gui.window.debug_bounds("context-menu").is_none());
+}
+
+#[gpui::test]
+fn sidebar_groups_distinct_worktrees_of_one_repository_and_shows_collapsed_status(
     cx: &mut TestAppContext,
 ) {
     let mut claude = session("claude");
     claude.cwd = Some("/gui/worktree/src".into());
     claude.git = Some(GitInfo {
         root: "/gui/worktree".into(),
+        repository: "/gui/project/.git".into(),
         repo: "project".into(),
         worktree: Some("worktree".into()),
         head: GitHead::Branch("feature/ui".into()),
@@ -4612,8 +4817,13 @@ fn sidebar_groups_worktree_sessions_and_shows_collapsed_status_and_agent_icons(
     claude.process = Some("claude".into());
     claude.agent_program = Some(AgentProgram::Claude);
     let mut codex = session("codex");
-    codex.cwd = Some("/gui/worktree/tests".into());
-    codex.git = claude.git.clone();
+    codex.cwd = Some("/gui/project/tests".into());
+    codex.git = Some(GitInfo {
+        root: "/gui/project".into(),
+        worktree: None,
+        head: GitHead::Branch("main".into()),
+        ..claude.git.clone().unwrap()
+    });
     codex.process = Some("codex".into());
     codex.agent_program = Some(AgentProgram::Codex);
     codex.status = Some(ProgramStatus {
@@ -4633,17 +4843,21 @@ fn sidebar_groups_worktree_sessions_and_shows_collapsed_status_and_agent_icons(
     );
     assert!(
         gui.bounds("sidebar-branch-claude-feature/ui")
-            .is_contained_within(&header)
+            .is_contained_within(&gui.bounds("session-claude"))
     );
     assert!(gui.window.debug_bounds("sidebar-group-codex").is_none());
+    assert!(
+        gui.bounds("sidebar-branch-codex-main")
+            .is_contained_within(&gui.bounds("session-codex"))
+    );
     assert_eq!(gui.bounds("session-claude").top(), header.bottom());
     assert_eq!(
         gui.bounds("session-codex").top(),
         gui.bounds("session-claude").bottom()
     );
     for (row, icon) in [
-        ("session-claude", "sidebar-agent-claude-claude"),
-        ("session-codex", "sidebar-agent-codex-codex"),
+        ("session-claude", "sidebar-icon-claude-claude"),
+        ("session-codex", "sidebar-icon-codex-codex"),
     ] {
         let row = gui.bounds(row);
         let icon = gui.bounds(icon);
@@ -4654,7 +4868,12 @@ fn sidebar_groups_worktree_sessions_and_shows_collapsed_status_and_agent_icons(
     gui.window
         .simulate_mouse_move(header.center(), None, Modifiers::none());
     gui.advance_clock(Duration::from_secs(1));
-    gui.bounds("tooltip-line-/gui/worktree");
+    gui.bounds("tooltip-line-/gui/project");
+    assert!(
+        gui.window
+            .debug_bounds("tooltip-line-/gui/project/.git")
+            .is_none()
+    );
     gui.click("sidebar-group-claude");
     assert!(gui.window.debug_bounds("session-claude").is_none());
     assert!(gui.window.debug_bounds("session-codex").is_none());
@@ -4662,10 +4881,16 @@ fn sidebar_groups_worktree_sessions_and_shows_collapsed_status_and_agent_icons(
         gui.bounds("sidebar-count-claude-2")
             .is_contained_within(&header)
     );
-    assert!(
-        gui.bounds("sidebar-summary-Needs approval")
-            .is_contained_within(&header)
+    let summary = gui.bounds("sidebar-summary-Needs approval");
+    assert!(summary.is_contained_within(&header));
+    assert_eq!(summary.size.width, px(16.));
+    gui.window.simulate_mouse_move(
+        header.center() + point(px(1.), px(0.)),
+        None,
+        Modifiers::none(),
     );
+    gui.advance_clock(Duration::from_secs(1));
+    gui.bounds("tooltip-line-Needs approval");
     gui.click("sidebar-group-claude");
     gui.bounds("session-claude");
     gui.bounds("session-codex");
@@ -4676,7 +4901,7 @@ fn sidebar_groups_worktree_sessions_and_shows_collapsed_status_and_agent_icons(
     gui.bounds("session-codex");
     assert!(
         gui.window
-            .debug_bounds("sidebar-agent-codex-codex")
+            .debug_bounds("sidebar-icon-codex-codex")
             .is_none()
     );
 }
@@ -4747,8 +4972,8 @@ fn sidebar_opens_an_unassigned_session_in_a_tab(cx: &mut TestAppContext) {
     other.cwd = first.cwd.clone();
     let mut gui = Gui::with_tabs(cx, &[first]);
     gui.feed(HostMessage::SessionChanged(Box::new(other.clone())));
-    let row = gui.bounds("session-other");
-    assert!(gui.bounds("sidebar-no-tab-other").is_contained_within(&row));
+    gui.bounds("session-other");
+    assert!(gui.window.debug_bounds("sidebar-no-tab-other").is_none());
     assert!(gui.window.debug_bounds("sidebar-group-other").is_none());
     gui.click("session-other");
     gui.bounds("tab-2");
@@ -4766,7 +4991,10 @@ fn close_refused_restores_the_tab_opened_from_the_sidebar(cx: &mut TestAppContex
     other.process = Some("editor".into());
     let mut gui = Gui::with_tabs(cx, &[first]);
     gui.feed(HostMessage::SessionChanged(Box::new(other.clone())));
-    gui.bounds("sidebar-no-tab-other");
+    let other_row = gui.bounds("session-other");
+    gui.window
+        .simulate_mouse_move(other_row.center(), None, Modifiers::none());
+    gui.refresh();
     gui.requests();
 
     gui.click("close-session-other");
@@ -4824,6 +5052,7 @@ fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAp
     let mut invoice = session("invoice");
     invoice.git = Some(GitInfo {
         root: "/gui/invoice".into(),
+        repository: "/gui/invoice/.git".into(),
         repo: "billing".into(),
         worktree: None,
         head: GitHead::Branch(TUNING.into()),
@@ -4838,14 +5067,14 @@ fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAp
     for (session, row, selector, branch, suffix) in [
         (
             "invoice",
-            "sidebar-group-invoice",
+            "session-invoice",
             "sidebar-branch-invoice-feature/invoice-retry-backoff-tuning",
             TUNING,
             "ing",
         ),
         (
             "metrics",
-            "sidebar-group-metrics",
+            "session-metrics",
             "sidebar-branch-metrics-feature/invoice-retry-backoff-metrics",
             METRICS,
             "ics",
@@ -4861,7 +5090,7 @@ fn sidebar_branch_label_keeps_the_start_and_end_of_a_long_branch(cx: &mut TestAp
                 .flex()
                 .w(bounds.size.width)
                 .h(bounds.size.height)
-                .text_size(px(12.))
+                .text_size(px(13.))
                 .child(sidebar_branch_label(
                     &SessionId(session.into()),
                     branch,
@@ -4897,7 +5126,7 @@ fn seen_done_clears_the_sidebar_and_tab_badges(cx: &mut TestAppContext) {
     });
     gui.feed(HostMessage::SessionChanged(Box::new(finished.clone())));
     let row = gui.bounds("session-finished");
-    let status = gui.bounds("sidebar-status-Done");
+    let status = gui.bounds("sidebar-status-finished");
     assert!(row.contains(&status.center()));
     assert!((status.center().y - row.center().y).abs() <= px(1.));
     assert!(location.center().y < row.top());
@@ -4911,7 +5140,7 @@ fn seen_done_clears_the_sidebar_and_tab_badges(cx: &mut TestAppContext) {
     finished.status.as_mut().unwrap().seen = true;
     gui.feed(HostMessage::SessionChanged(Box::new(finished)));
     assert_eq!(gui.bounds("session-finished"), row);
-    assert!(gui.window.debug_bounds("sidebar-status-Done").is_none());
+    assert!(gui.window.debug_bounds("sidebar-status-finished").is_none());
     assert_eq!(label_inset(&mut gui), bare_inset);
 
     gui.window
@@ -4925,6 +5154,7 @@ fn open_session_tooltips_update_without_moving_the_pointer(cx: &mut TestAppConte
     let mut finished = session("finished");
     finished.git = Some(GitInfo {
         root: "/gui/finished".into(),
+        repository: "/gui/finished/.git".into(),
         repo: "work".into(),
         worktree: None,
         head: GitHead::Branch("feature/finished".into()),
@@ -4941,7 +5171,7 @@ fn open_session_tooltips_update_without_moving_the_pointer(cx: &mut TestAppConte
     });
     let mut gui = Gui::with_tabs(cx, &[session("first"), finished.clone()]);
     for (anchor, updated_title) in [
-        ("session-finished", "tooltip-line-codex"),
+        ("session-finished", "tooltip-line-Updated title"),
         ("tab-2", "tooltip-line-Updated title"),
     ] {
         gui.feed(HostMessage::SessionChanged(Box::new(finished.clone())));
@@ -4957,14 +5187,21 @@ fn open_session_tooltips_update_without_moving_the_pointer(cx: &mut TestAppConte
         let done = gui.bounds("tooltip-line-Done");
         assert!(path.top() > hover.y);
         assert!(path.bottom() <= branch.top());
-        assert!(branch.bottom() <= title.top());
         assert!(title.bottom() <= done.top());
+        if anchor == "session-finished" {
+            assert!(done.bottom() <= path.top());
+        } else {
+            assert!(branch.bottom() <= title.top());
+        }
 
         let mut seen = finished.clone();
         seen.status.as_mut().unwrap().seen = true;
         gui.feed(HostMessage::SessionChanged(Box::new(seen.clone())));
-        assert_eq!(gui.bounds("tooltip-line-/gui/finished"), path);
-        assert_eq!(gui.bounds("tooltip-line-feature/finished"), branch);
+        assert_eq!(gui.bounds("tooltip-line-/gui/finished").size, path.size);
+        assert_eq!(
+            gui.bounds("tooltip-line-feature/finished").size,
+            branch.size
+        );
         assert_eq!(gui.bounds("tooltip-line-codex"), title);
         assert!(
             gui.window.debug_bounds("tooltip-line-Done").is_none(),
@@ -5130,7 +5367,8 @@ fn cached_session_chrome_updates_after_output_in_another_pane() {
     gui.host
         .send(HostMessage::SessionChanged(Box::new(second.clone())));
     gui.refresh();
-    assert!(sidebar.contains(&gui.bounds("label-new conversation").center()));
+    assert!(gui.window.debug_bounds("label-new conversation").is_none());
+    assert_eq!(paint.tiles(&mut gui, "session-second"), sidebar_tiles);
 
     second.cwd = Some(PathBuf::from("/gui/renamed"));
     gui.host
@@ -5151,7 +5389,7 @@ fn cached_session_chrome_updates_after_output_in_another_pane() {
         .send(HostMessage::SessionChanged(Box::new(second.clone())));
     gui.refresh();
     assert!(second_tab.contains(&gui.bounds("working-spinner-14").center()));
-    assert!(sidebar.contains(&gui.bounds("sidebar-status-Working 42%").center()));
+    assert!(sidebar.contains(&gui.bounds("sidebar-status-second").center()));
 
     gui.window.simulate_keystrokes("cmd-]");
     gui.refresh();
@@ -5164,11 +5402,7 @@ fn cached_session_chrome_updates_after_output_in_another_pane() {
     gui.host.send(HostMessage::SessionChanged(Box::new(second)));
     gui.refresh();
     assert!(sidebar.contains(&gui.bounds("sidebar-summary-Working 78%").center()));
-    assert!(
-        gui.window
-            .debug_bounds("sidebar-status-Working 78%")
-            .is_none()
-    );
+    assert!(gui.window.debug_bounds("sidebar-status-second").is_none());
     let collapsed_head = gui.bounds("working-spinner-head-16");
     gui.advance_clock(Duration::from_millis(100));
     assert_ne!(gui.bounds("working-spinner-head-16"), collapsed_head);
@@ -5761,36 +5995,32 @@ fn floating_frame_and_menu_apply_overlapping_covers_to_a_native_badge(cx: &mut T
 }
 
 #[gpui::test]
-fn find_bar_shadow_shades_native_working_badge(cx: &mut TestAppContext) {
-    let first = session("first");
-    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&first));
+fn pane_controls_shadow_shades_native_working_badge(cx: &mut TestAppContext) {
+    let sessions = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ]
+    .map(session);
+    let mut gui = Gui::with_tabs(cx, &sessions);
     let layers = RecordingSpinnerLayers::install(&mut gui);
     let frames = record_spinner_frames(&mut gui, &layers);
-    gui.window.simulate_resize(size(px(550.), px(720.)));
-    gui.refresh();
     gui.feed(HostMessage::SessionChanged(Box::new(working_session(
-        first,
+        sessions[6].clone(),
     ))));
-
+    let controls = gui.bounds("pane-controls-1");
+    let shift = gui.bounds("working-spinner-14").left() - (controls.left() - px(24.));
     frames.borrow_mut().clear();
-    gui.window.simulate_keystrokes("cmd-f");
-    gui.refresh();
-    let bar = gui.bounds("find-bar-1");
+    gui.wheel_over("tab-strip-1", ScrollDelta::Pixels(point(-shift, px(0.))));
     let tab = gui.bounds("working-spinner-14");
     let sprite = layers.sprite_at(tab);
     assert!(sprite.bodies().is_empty());
     assert!(
         matches!(sprite.shades(), [shade]
         if matches!(shade.paint, ShadePaint::Shadow { shape, blur_radius, .. }
-            if shape.bounds == bar && shape.corners.top_left == px(8.) && blur_radius == px(12.))),
-        "tab={tab:?} find bar={bar:?} sprite={sprite:?}"
+            if shape.bounds == controls && shape.corners.top_left == px(8.) && blur_radius == px(12.))),
+        "tab={tab:?} controls={controls:?} sprite={sprite:?}"
     );
     assert_native_spinner_frames(&frames.borrow(), tab);
     assert_native_spinner_quiet(&mut gui, &layers, &frames);
-
-    gui.window.simulate_keystrokes("escape");
-    gui.refresh();
-    assert!(layers.sprite_at(tab).shades().is_empty());
 }
 
 #[gpui::test]
@@ -6511,7 +6741,6 @@ fn working_badges_leave_unrelated_views_cached_and_accept_updates() {
     let mut gui = Gui::with_split(cx, &first, &second);
     let grid = gui.attachment(&second.id);
     let right = gui.bounds("pane-body-2");
-    let sidebar = gui.bounds("sidebar-sessions");
     let old_head = gui.bounds("working-spinner-head-14");
 
     let cell_background = 0xc06020;
@@ -6566,7 +6795,7 @@ fn working_badges_leave_unrelated_views_cached_and_accept_updates() {
     gui.host.send_frame(frame);
     gui.host.send(HostMessage::SessionChanged(Box::new(second)));
     gui.refresh();
-    assert!(sidebar.contains(&gui.bounds("label-New title").center()));
+    assert!(gui.window.debug_bounds("label-New title").is_none());
     assert!(painted_background(&mut gui, updated_background));
     assert!(!painted_background(&mut gui, cell_background));
 
@@ -7411,7 +7640,13 @@ fn hidden_windows_replay_input_in_order_after_the_fresh_full_frame(cx: &mut Test
         ClientMessage::Select { .. } | ClientMessage::Scroll { .. }
     )));
     info.process = Some("vim".into());
-    info.title = Some("resumed".into());
+    info.git = Some(GitInfo {
+        root: "/gui/hidden-window".into(),
+        repository: "/gui/hidden-window/.git".into(),
+        repo: "hidden-window".into(),
+        worktree: None,
+        head: GitHead::Detached("cab1234".into()),
+    });
     gui.host
         .send(HostMessage::SessionChanged(Box::new(info.clone())));
     gui.host.send(HostMessage::ClipboardPart {
@@ -7434,8 +7669,8 @@ fn hidden_windows_replay_input_in_order_after_the_fresh_full_frame(cx: &mut Test
     gui.refresh();
     let (grid, attachment_request) = gui.attachment_request(&info.id);
     assert_ne!(grid, before);
-    gui.bounds("label-vim");
-    gui.bounds("label-resumed");
+    gui.bounds("status-program-name-vim");
+    gui.bounds("sidebar-branch-hidden-window-@cab1234");
     let mut frame =
         Gui::terminal_frame(&info.id, grid, Mode::empty(), true, None, &[("kept", &[])]);
     gui.window.simulate_keystrokes("up a");
@@ -7507,15 +7742,27 @@ fn hidden_sidebar_displays_the_latest_session_when_reopened(cx: &mut TestAppCont
     gui.window.simulate_keystrokes("cmd-b");
     gui.refresh();
     assert!(gui.window.debug_bounds("sidebar-sessions").is_none());
-    info.title = Some("new title".into());
+    info.git = Some(GitInfo {
+        root: "/gui/hidden-sidebar".into(),
+        repository: "/gui/hidden-sidebar/.git".into(),
+        repo: "hidden-sidebar".into(),
+        worktree: None,
+        head: GitHead::Detached("cab1234".into()),
+    });
     gui.feed(HostMessage::SessionChanged(Box::new(info)));
-    assert!(gui.window.debug_bounds("label-new title").is_none());
+    assert!(
+        gui.window
+            .debug_bounds("sidebar-branch-hidden-sidebar-@cab1234")
+            .is_none()
+    );
 
     gui.window.simulate_keystrokes("cmd-b");
     gui.refresh();
     assert!(
-        gui.bounds("sidebar-sessions")
-            .contains(&gui.bounds("label-new title").center())
+        gui.bounds("sidebar-sessions").contains(
+            &gui.bounds("sidebar-branch-hidden-sidebar-@cab1234")
+                .center()
+        )
     );
 }
 
@@ -7536,7 +7783,7 @@ fn maximized_floating_pane_pauses_the_sidebar_until_revealed(cx: &mut TestAppCon
     let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
     gui.feed(HostMessage::Sessions(vec![main, working.clone()]));
     let sidebar = gui.bounds("sidebar-sessions");
-    assert!(sidebar.contains(&gui.bounds("sidebar-status-Working 42%").center()));
+    assert!(sidebar.contains(&gui.bounds("sidebar-status-sidebar-only").center()));
     gui.bounds("working-spinner-head-16");
     assert!(gui.window.debug_bounds("working-spinner-14").is_none());
 
@@ -7549,7 +7796,7 @@ fn maximized_floating_pane_pauses_the_sidebar_until_revealed(cx: &mut TestAppCon
     working.status.as_mut().unwrap().progress = Some(78);
     gui.feed(HostMessage::SessionChanged(Box::new(working)));
     let covered_sidebar = gui.window.debug_bounds("sidebar-sessions");
-    let covered_update = gui.window.debug_bounds("sidebar-status-Working 78%");
+    let covered_update = gui.window.debug_bounds("sidebar-status-sidebar-only");
     gui.advance_clock(Duration::from_millis(600));
     assert_eq!(
         (
@@ -7563,7 +7810,7 @@ fn maximized_floating_pane_pauses_the_sidebar_until_revealed(cx: &mut TestAppCon
 
     gui.click("floating-zoom");
     assert_eq!(gui.bounds("sidebar-sessions"), sidebar);
-    assert!(sidebar.contains(&gui.bounds("sidebar-status-Working 78%").center()));
+    assert!(sidebar.contains(&gui.bounds("sidebar-status-sidebar-only").center()));
     let head = gui.bounds("working-spinner-head-16");
     gui.advance_clock(Duration::from_millis(100));
     assert_ne!(gui.bounds("working-spinner-head-16"), head);
@@ -8444,21 +8691,32 @@ impl PaintTracking {
         )
     }
 
-    fn tiles(&self, gui: &mut Gui, selector: &'static str) -> Vec<u32> {
+    fn visible_sprites(
+        &self,
+        gui: &mut Gui,
+        selector: &'static str,
+    ) -> Vec<gpui::MonochromeSprite> {
         let bounds = gui.window.debug_bounds(selector).unwrap();
         let bounds = gui.window.update(|window, _| {
             window.render_to_image().unwrap();
             bounds.scale(window.scale_factor())
         });
-        let mut tiles: Vec<_> = self
-            .sprites
+        self.sprites
             .borrow()
             .iter()
-            .filter_map(|sprite| {
+            .filter(|sprite| {
                 let center = sprite.bounds.center();
-                (bounds.contains(&center) && sprite.content_mask.bounds.contains(&center))
-                    .then_some(sprite.tile.tile_id.0)
+                bounds.contains(&center) && sprite.content_mask.bounds.contains(&center)
             })
+            .cloned()
+            .collect()
+    }
+
+    fn tiles(&self, gui: &mut Gui, selector: &'static str) -> Vec<u32> {
+        let mut tiles: Vec<_> = self
+            .visible_sprites(gui, selector)
+            .into_iter()
+            .map(|sprite| sprite.tile.tile_id.0)
             .collect();
         assert!(!tiles.is_empty(), "{selector} has no painted tiles");
         tiles.sort_unstable();

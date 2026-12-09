@@ -102,6 +102,7 @@ impl Session {
             git: None,
             agent_place: None,
             agent_program: None,
+            agent_session_id: None,
             agent: None,
             pid: pid as u32,
             created_unix_ms,

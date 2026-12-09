@@ -100,6 +100,13 @@ impl<T> ParsedFile<T> {
 }
 
 impl ConversationFile {
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Claude(path) => path.file_stem()?.to_str(),
+            Self::Codex { thread_id, .. } => thread_id.as_deref()?.to_str(),
+        }
+    }
+
     fn path(&self) -> &Path {
         match self {
             Self::Claude(path) | Self::Codex { path, .. } => path,

@@ -299,13 +299,13 @@ pub(super) fn tab_title(
             .flex()
             .items_center()
             .gap(SESSION_LABEL_GAP)
-            .child(div().flex().min_w_0().child(truncated_label(label)))
             .child(
                 div()
                     .debug_selector(agent_selector)
                     .flex_shrink_0()
                     .child(icon(agent_icon(agent), size + px(1.), program_color)),
-            ),
+            )
+            .child(div().flex().min_w_0().child(truncated_label(label))),
         None => session_labels(label, program, program_color, size, sizing),
     }
 }

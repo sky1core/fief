@@ -338,6 +338,7 @@ impl Session {
         changed |= emulator.statuses.store_in(&mut info);
         changed |= info.process.take().is_some();
         changed |= info.agent_program.take().is_some();
+        changed |= info.agent_session_id.take().is_some();
         changed |= info.agent.take().is_some();
         changed |= info.agent_place.take().is_some();
         lock(&self.conversation).take();

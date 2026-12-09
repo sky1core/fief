@@ -52,7 +52,7 @@ impl CacheTools {
         &self.home
     }
 
-    pub(super) fn command(&self, name: &str, cwd: &Path) -> Option<Command> {
+    pub(crate) fn command(&self, name: &str, cwd: &Path) -> Option<Command> {
         let executable = self
             .search_path
             .iter()
@@ -107,7 +107,7 @@ impl CacheTools {
     }
 }
 
-pub(super) struct CommandOutput {
+pub(crate) struct CommandOutput {
     pub stdout: Vec<u8>,
     pub error: Option<io::Error>,
 }
@@ -118,7 +118,7 @@ impl CommandOutput {
     }
 }
 
-pub(super) fn run(command: &mut Command, timeout: Duration) -> io::Result<CommandOutput> {
+pub(crate) fn run(command: &mut Command, timeout: Duration) -> io::Result<CommandOutput> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     let mut child = command

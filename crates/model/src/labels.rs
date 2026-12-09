@@ -53,11 +53,26 @@ pub fn sidebar_location(info: &SessionInfo) -> (Option<&Path>, Option<&GitInfo>)
     }
 }
 
-pub fn sidebar_group_labels(info: &SessionInfo, home: &Path) -> (String, Option<String>) {
+pub fn sidebar_group_label(info: &SessionInfo, home: &Path) -> String {
     match sidebar_location(info) {
-        (Some(_), Some(git)) => (git.repo.clone(), Some(git_head_label(&git.head))),
-        (cwd, _) => (tab_folder_label(cwd, home), None),
+        (Some(_), Some(git)) => git.repo.clone(),
+        (cwd, _) => tab_folder_label(cwd, home),
     }
+}
+
+pub fn sidebar_branch_git(info: &SessionInfo) -> Option<&GitInfo> {
+    let (cwd, git) = sidebar_location(info);
+    cwd?;
+    let git = git?;
+    if info.agent_program.is_some()
+        && let Some(edited) = info
+            .agent_place
+            .as_ref()
+            .and_then(|place| place.edited_git.as_ref())
+    {
+        return Some(edited);
+    }
+    Some(git)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -285,33 +300,39 @@ pub fn quit_program_label(entry: &QuitProgram, home: &Path) -> String {
     format!("{} ({cwd})", entry.program)
 }
 
-pub fn session_row_labels<'a>(
-    info: &'a SessionInfo,
-    name: Option<&'a str>,
-) -> (&'a str, Option<String>) {
-    let title = name.or(info.process.as_deref()).unwrap_or(&info.shell);
-    if info.agent_program.is_some() {
-        return (
-            title,
-            reported_program_title(info)
-                .filter(|secondary| {
-                    *secondary != title && Some(*secondary) != info.process.as_deref()
-                })
-                .map(str::to_owned),
-        );
-    }
-    let program = name
-        .and(info.process.as_deref())
-        .filter(|program| *program != title);
-    let program_title = program_title(info).filter(|secondary| secondary != title);
-    let secondary = match (program, program_title) {
-        (Some(program), Some(secondary)) if program != secondary => {
-            Some(format!("{program} · {secondary}"))
+pub fn sidebar_tooltip_text(
+    info: &SessionInfo,
+    tab: Option<&crate::workspace::tabs::Tab>,
+    home: &Path,
+    pr_number: Option<u64>,
+) -> String {
+    let name = tab.and_then(|tab| tab.name.as_deref());
+    let program = info.process.as_deref().unwrap_or(&info.shell);
+    let title =
+        program_title(info).filter(|title| title != program && Some(title.as_str()) != name);
+    let status = badge(info);
+    let (cwd, _) = sidebar_location(info);
+    let path = cwd.map(|path| tilde_path(path, home));
+    let branch = sidebar_branch_git(info).map(|git| {
+        let branch = git_head_label(&git.head);
+        match pr_number {
+            Some(number) => format!("{branch} #{number}"),
+            None => branch,
         }
-        (Some(program), _) => Some(program.to_owned()),
-        (None, secondary) => secondary,
-    };
-    (title, secondary)
+    });
+    [
+        name,
+        (Some(program) != name).then_some(program),
+        title.as_deref(),
+        status.label.as_deref(),
+        path.as_deref(),
+        branch.as_deref(),
+        tab.is_none().then_some("No tab"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 #[cfg(test)]
@@ -366,6 +387,7 @@ mod tests {
             git: None,
             agent_place: None,
             agent_program: None,
+            agent_session_id: None,
             agent: None,
             pid: 1,
             created_unix_ms: 0,
@@ -380,33 +402,80 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_group_labels_use_the_repository_and_head_or_the_tab_folder() {
+    fn sidebar_headers_only_show_the_repository_or_folder_name() {
         let mut info = session();
         let home = Path::new("/home/user");
-        assert_eq!(
-            sidebar_group_labels(&info, home),
-            ("Unknown folder".into(), None)
-        );
+        assert_eq!(sidebar_group_label(&info, home), "Unknown folder");
 
         info.cwd = Some(home.into());
-        assert_eq!(sidebar_group_labels(&info, home), ("~".into(), None));
+        assert_eq!(sidebar_group_label(&info, home), "~");
+        assert!(sidebar_branch_git(&info).is_none());
 
         info.cwd = Some(home.join("web/src"));
         info.git = Some(GitInfo {
             root: "/project".into(),
+            repository: "/project/.git".into(),
             repo: "web".into(),
             worktree: None,
             head: GitHead::Branch("feature/ui".into()),
         });
+        assert_eq!(sidebar_group_label(&info, home), "web");
         assert_eq!(
-            sidebar_group_labels(&info, home),
-            ("web".into(), Some("feature/ui".into()))
+            sidebar_branch_git(&info).unwrap().head,
+            GitHead::Branch("feature/ui".into())
         );
 
         info.git.as_mut().unwrap().head = GitHead::Detached("123abcd".into());
+        assert_eq!(sidebar_group_label(&info, home), "web");
+        let git = sidebar_branch_git(&info).unwrap();
+        assert_eq!(git_head_label(&git.head), "@123abcd");
+        assert!(crate::pull_requests::PullRequestKey::for_git(git).is_none());
+    }
+
+    #[test]
+    fn sidebar_tooltip_preserves_the_tab_program_status_path_and_edited_branch() {
+        use crate::workspace::Workspace;
+        use fief_core::protocol::{AgentPlace, AgentProgram};
+
+        let git = |root: &str, branch: &str| GitInfo {
+            root: root.into(),
+            repository: "/fixture-home/project/.git".into(),
+            repo: "project".into(),
+            worktree: None,
+            head: GitHead::Branch(branch.into()),
+        };
+        let mut info = session();
+        info.agent_program = Some(AgentProgram::Claude);
+        info.agent_place = Some(AgentPlace {
+            cwd: "/fixture-home/project/src".into(),
+            git: Some(git("/fixture-home/project", "main")),
+            edited_git: Some(git("/fixture-home/linked", "feature/ui")),
+        });
+        info.process = Some("claude2".into());
+        info.title = Some("Update sidebar".into());
+        info.status = Some(ProgramStatus {
+            state: ProgramState::Working,
+            kind: None,
+            app: None,
+            title: None,
+            message: None,
+            progress: Some(42),
+            seen: false,
+        });
+        let mut workspace = Workspace::new("/fixture-home/project".into());
+        workspace.rename_tab(workspace.focused_tab().unwrap().id(), "Custom tab");
+        let home = Path::new("/fixture-home");
         assert_eq!(
-            sidebar_group_labels(&info, home),
-            ("web".into(), Some("@123abcd".into()))
+            sidebar_tooltip_text(&info, workspace.focused_tab(), home, Some(4321)),
+            "Custom tab\nclaude2\nUpdate sidebar\nWorking 42%\n~/project/src\nfeature/ui #4321"
+        );
+        assert_eq!(
+            sidebar_tooltip_text(&info, None, home, None),
+            "claude2\nUpdate sidebar\nWorking 42%\n~/project/src\nfeature/ui\nNo tab"
+        );
+        assert_eq!(
+            sidebar_branch_git(&info).unwrap().root,
+            Path::new("/fixture-home/linked")
         );
     }
 

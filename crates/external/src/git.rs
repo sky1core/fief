@@ -76,8 +76,13 @@ impl GitHeads {
             }
             None => (name(&root)?, None),
         };
+        let repository = match common_dir {
+            Some(common) => common,
+            None => git_dir.canonicalize().ok()?,
+        };
         Some(GitInfo {
             root,
+            repository,
             repo,
             worktree,
             head,
@@ -242,17 +247,24 @@ mod tests {
             "main/deep/folder",
         ]
         .map(|cwd| GitHeads::default().read_git_info(&temp.join(cwd)));
+        let canonical = temp.canonicalize().unwrap();
         fs::remove_dir_all(&temp).unwrap();
         let expected = [
-            ("main", None, "main"),
-            ("main", Some("linked"), "linked"),
-            ("project.git", Some("linked-bare"), "linked-bare"),
-            ("sub", None, "main/sub"),
-            ("main", None, "main"),
+            ("main", None, "main", "main/.git"),
+            ("main", Some("linked"), "linked", "main/.git"),
+            (
+                "project.git",
+                Some("linked-bare"),
+                "linked-bare",
+                "project.git",
+            ),
+            ("sub", None, "main/sub", "main/.git/modules/sub"),
+            ("main", None, "main", "main/.git"),
         ]
-        .map(|(repo, worktree, root)| {
+        .map(|(repo, worktree, root, repository)| {
             Some(GitInfo {
                 root: temp.join(root),
+                repository: canonical.join(repository),
                 repo: repo.into(),
                 worktree: worktree.map(str::to_owned),
                 head: GitHead::Branch("main".into()),

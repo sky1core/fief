@@ -50,6 +50,7 @@ impl Root {
             panes: HashMap::new(),
             shown_sessions: HashMap::new(),
             sidebar: crate::sidebar::Sidebar::new(cx),
+            pull_requests: Default::default(),
             status_line: RootRegionView::new(RootRegion::StatusLine, cx),
             host_sessions: HostSessions::new(
                 cx.global::<SettingsGlobal>().0.keep_awake_while_working,
@@ -122,6 +123,7 @@ impl Root {
         let activation = cx.observe_window_activation(window, |root, window, cx| {
             if window.is_window_active() {
                 root.mark_focused_seen(window);
+                root.refresh_sidebar_pull_requests(cx);
             } else {
                 root.close_context_menu(window, cx);
             }

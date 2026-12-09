@@ -31,11 +31,13 @@ impl RootRegionView {
                 if !root.read(cx).is_window_visible() {
                     return;
                 }
+                if let RootRegion::TabBar(id) | RootRegion::PaneControls(id) = view.region
+                    && (!root.read(cx).panes.contains_key(&id)
+                        || !root.read(cx).pane_is_visible(id))
+                {
+                    return;
+                }
                 if let RootRegion::TabBar(id) = view.region {
-                    if !root.read(cx).panes.contains_key(&id) || !root.read(cx).pane_is_visible(id)
-                    {
-                        return;
-                    }
                     view.tabs.sync(&root, id, cx);
                 }
                 cx.notify();
@@ -61,6 +63,9 @@ impl Render for RootRegionView {
                         root.render_tab_bar(root.pane(id), self.tabs.clone(), cx)
                             .into_any_element()
                     }
+                    RootRegion::PaneControls(id) => {
+                        root.render_pane_controls(id, cx).into_any_element()
+                    }
                     RootRegion::TabList => root.tab_list_pane().map_or_else(
                         || div().into_any_element(),
                         |id| root.render_tab_list(id, cx).into_any_element(),
@@ -81,7 +86,9 @@ impl Render for Root {
         let render_sidebar = self.should_render_sidebar();
         SpinnerClock::retain_views(window, cx, |region, _| match region {
             RootRegion::Sidebar => render_sidebar,
-            RootRegion::TabBar(id) => self.panes.contains_key(&id) && self.pane_is_visible(id),
+            RootRegion::TabBar(id) | RootRegion::PaneControls(id) => {
+                self.panes.contains_key(&id) && self.pane_is_visible(id)
+            }
             RootRegion::TabList => self.tab_list_pane().is_some(),
             RootRegion::StatusLine => false,
         });

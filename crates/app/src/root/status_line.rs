@@ -134,7 +134,7 @@ impl Root {
                 location_minimum += gap;
             }
             location_minimum += minimum;
-            status_item(symbol, label, theme).min_w(minimum)
+            status_item(symbol, truncated_label(label), theme).min_w(minimum)
         };
         let mut location = div()
             .flex()
@@ -163,10 +163,13 @@ impl Root {
                     .flex_shrink_0(),
             );
         }
-        let program = session.and_then(|info| info.agent_program.zip(info.process.as_deref()));
+        let program = session.and_then(|info| {
+            let icon = info.agent_program.map_or(Icon::Shell, agent_icon);
+            Some((icon, info.process.as_deref()?))
+        });
         MeasuredLabel::sync(&mut labels.program, program.map(|(_, name)| name), window);
         let agent = session.and_then(|info| info.agent.as_ref());
-        let has_agent = agent.is_some() || program.is_some();
+        let has_program_details = agent.is_some() || program.is_some();
         let last_response_unix_ms = agent.and_then(|agent| agent.last_response_unix_ms);
         let model = agent.and_then(|a| a.model.as_deref());
         if labels.model.as_ref().map(|label| label.text.as_str()) != model {
@@ -187,11 +190,11 @@ impl Root {
             labels.context = context_input
                 .map(|(tokens, size)| MeasuredLabel::new(context_label(tokens, size), window));
         }
-        let program = program.map(|(agent, _)| agent).zip(labels.program.as_ref());
+        let program = program.map(|(icon, _)| icon).zip(labels.program.as_ref());
         let model = labels.model.as_ref();
         let effort = labels.effort.as_ref();
         let context = labels.context.as_ref();
-        let agent_width = [
+        let program_details_width = [
             program.map(|(_, label)| label.width + icon_and_gap),
             model.map(|label| label.width + icon_and_gap),
             effort.map(|label| label.width),
@@ -209,9 +212,10 @@ impl Root {
             });
         let chrome_width = padding * 2. + gap * 2. + px(ICON_BUTTON_SIZE) + floating_width;
         let response = if let Some(unix_ms) = last_response_unix_ms {
-            let available_width = window.viewport_size().width - chrome_width - agent_width - gap;
+            let available_width =
+                window.viewport_size().width - chrome_width - program_details_width - gap;
             self.render_last_response(unix_ms, available_width, icon_and_gap, tooltips, window, cx)
-                .map(|(item, width)| (item, agent_width + gap + width))
+                .map(|(item, width)| (item, program_details_width + gap + width))
         } else {
             self.last_response = None;
             None
@@ -228,10 +232,10 @@ impl Root {
         let disk_space = disk_space
             .zip(labels.disk.as_ref())
             .filter(|(_, label)| {
-                let agent_width = if has_agent {
+                let program_details_width = if has_program_details {
                     response
                         .as_ref()
-                        .map_or(agent_width, |(_, width)| *width)
+                        .map_or(program_details_width, |(_, width)| *width)
                         .max(gap)
                 } else {
                     px(0.)
@@ -239,7 +243,7 @@ impl Root {
                 let required = chrome_width
                     + gap
                     + location_minimum
-                    + agent_width
+                    + program_details_width
                     + (label.width + padding * 2.).max(px(ICON_BUTTON_SIZE));
                 required <= window.viewport_size().width
             })
@@ -266,22 +270,26 @@ impl Root {
                         window.dispatch_action(Box::new(ReviewCaches), cx);
                     })
             });
-        let agent = has_agent.then(|| {
+        let program_details = has_program_details.then(|| {
             div()
                 .flex()
                 .min_w_0()
                 .items_center()
                 .gap(gap)
-                .when_some(program, |group, (agent, program)| {
+                .when_some(program, |group, (icon, program)| {
+                    let program = program.text.replace('\n', " ");
+                    let name = div()
+                        .debug_selector(|| format!("status-program-name-{program}"))
+                        .child(program);
                     group.child(
-                        status_item(agent_icon(agent), program.text.clone(), theme)
+                        status_item(icon, name, theme)
                             .debug_selector(|| "status-program".into())
                             .flex_shrink_0(),
                     )
                 })
                 .when_some(model, |group, model| {
                     group.child(
-                        status_item(Icon::Bot, model.text.clone(), theme)
+                        status_item(Icon::Bot, truncated_label(model.text.clone()), theme)
                             .debug_selector(|| "status-model".into())
                             .min_w_0(),
                     )
@@ -296,7 +304,8 @@ impl Root {
                 })
                 .when_some(context, |group, context| {
                     group.child(
-                        status_item(Icon::Gauge, context.text.clone(), theme).flex_shrink_0(),
+                        status_item(Icon::Gauge, truncated_label(context.text.clone()), theme)
+                            .flex_shrink_0(),
                     )
                 })
                 .children(response.map(|(item, _)| item))
@@ -341,7 +350,7 @@ impl Root {
                     .items_center()
                     .gap(gap)
                     .child(location)
-                    .children(agent),
+                    .children(program_details),
             )
             .children(disk_space)
             .child(
@@ -417,14 +426,18 @@ impl Root {
         if width > available_width {
             return None;
         }
-        let item = status_item(Icon::Clock, response.elapsed.clone(), theme(cx))
-            .id("status-last-response")
-            .debug_selector(|| "status-last-response".into())
-            .flex_shrink_0()
-            .when(tooltips && response.tooltip.is_some(), |item| {
-                let root = cx.weak_entity();
-                item.tooltip(move |_, cx| cx.new(|_| LastResponseTooltip(root.clone())).into())
-            });
+        let item = status_item(
+            Icon::Clock,
+            truncated_label(response.elapsed.clone()),
+            theme(cx),
+        )
+        .id("status-last-response")
+        .debug_selector(|| "status-last-response".into())
+        .flex_shrink_0()
+        .when(tooltips && response.tooltip.is_some(), |item| {
+            let root = cx.weak_entity();
+            item.tooltip(move |_, cx| cx.new(|_| LastResponseTooltip(root.clone())).into())
+        });
         Some((item, width))
     }
 }
@@ -469,11 +482,11 @@ fn status_text_width(window: &Window, text: &str) -> Pixels {
     })
 }
 
-fn status_item(symbol: Icon, label: String, theme: &Theme) -> Div {
+fn status_item(symbol: Icon, label: impl IntoElement, theme: &Theme) -> Div {
     div()
         .flex()
         .items_center()
         .gap(STATUS_ICON_GAP)
         .child(icon(symbol, STATUS_ICON_SIZE, theme.text_muted))
-        .child(truncated_label(label))
+        .child(label)
 }

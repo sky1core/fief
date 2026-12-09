@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LINK_BYTES: usize = 4096;
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
@@ -294,6 +294,7 @@ pub struct SessionInfo {
     pub agent_place: Option<AgentPlace>,
     pub agent: Option<AgentStatus>,
     pub agent_program: Option<AgentProgram>,
+    pub agent_session_id: Option<String>,
     pub pid: u32,
     pub created_unix_ms: u64,
     pub title: Option<String>,
@@ -315,6 +316,7 @@ pub struct AgentPlace {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitInfo {
     pub root: PathBuf,
+    pub repository: PathBuf,
     pub repo: String,
     pub worktree: Option<String>,
     pub head: GitHead,

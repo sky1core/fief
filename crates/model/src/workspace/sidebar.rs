@@ -1,6 +1,6 @@
 use super::{Workspace, tabs::Tab};
 use crate::labels::{Badge, shown_badge_status, sidebar_location, status_badge};
-use fief_core::protocol::{GitHead, ProgramState, SessionId, SessionInfo};
+use fief_core::protocol::{ProgramState, SessionId, SessionInfo};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -14,7 +14,9 @@ pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum SidebarGroupKey<'a> {
-    Worktree(Cow<'a, Path>),
+    #[serde(rename = "Worktree")]
+    LegacyWorktree(Cow<'a, Path>),
+    Repository(Cow<'a, Path>),
     Folder(Cow<'a, Path>),
     Unknown,
 }
@@ -22,23 +24,18 @@ pub enum SidebarGroupKey<'a> {
 impl<'a> SidebarGroupKey<'a> {
     fn for_session(info: &'a SessionInfo) -> Self {
         match sidebar_location(info) {
-            (Some(_), Some(git)) => Self::Worktree(Cow::Borrowed(&git.root)),
+            (Some(_), Some(git)) => Self::Repository(Cow::Borrowed(&git.repository)),
             (Some(cwd), None) => Self::Folder(Cow::Borrowed(cwd)),
             (None, _) => Self::Unknown,
         }
     }
 
-    pub fn edited_head<'info>(&self, info: &'info SessionInfo) -> Option<&'info GitHead> {
-        let edited = info.agent_place.as_ref()?.edited_git.as_ref()?;
-        match self {
-            Self::Worktree(root) if root.as_ref() == edited.root => None,
-            _ => Some(&edited.head),
-        }
-    }
-
     pub fn to_owned_key(&self) -> SidebarGroupKey<'static> {
         match self {
-            Self::Worktree(path) => SidebarGroupKey::Worktree(Cow::Owned(path.to_path_buf())),
+            Self::LegacyWorktree(path) => {
+                SidebarGroupKey::LegacyWorktree(Cow::Owned(path.to_path_buf()))
+            }
+            Self::Repository(path) => SidebarGroupKey::Repository(Cow::Owned(path.to_path_buf())),
             Self::Folder(path) => SidebarGroupKey::Folder(Cow::Owned(path.to_path_buf())),
             Self::Unknown => SidebarGroupKey::Unknown,
         }
@@ -46,7 +43,7 @@ impl<'a> SidebarGroupKey<'a> {
 
     pub fn path(&self) -> Option<&Path> {
         match self {
-            Self::Worktree(path) | Self::Folder(path) => Some(path),
+            Self::LegacyWorktree(path) | Self::Repository(path) | Self::Folder(path) => Some(path),
             Self::Unknown => None,
         }
     }
@@ -124,6 +121,21 @@ pub struct SidebarGroup<'a> {
 }
 
 impl SidebarGroup<'_> {
+    pub fn display_path(&self) -> Option<&Path> {
+        let SidebarGroupKey::Repository(git_dir) = &self.key else {
+            return self.key.path();
+        };
+        if git_dir.file_name() == Some(".git".as_ref()) {
+            return git_dir.parent();
+        }
+        let main_worktree = self
+            .entries
+            .iter()
+            .filter_map(|entry| sidebar_location(entry.info).1)
+            .find(|git| git.worktree.is_none());
+        Some(main_worktree.map_or(git_dir.as_ref(), |git| git.root.as_path()))
+    }
+
     pub fn summary_badge(&self) -> Option<Badge> {
         self.entries
             .iter()
@@ -275,7 +287,9 @@ fn move_relative<T>(
 mod tests {
     use super::*;
     use crate::workspace::{persistence::decode, restore::Restore, tabs::TabState};
-    use fief_core::protocol::{AgentPlace, AgentProgram, ExitInfo, GitInfo, ProgramStatus};
+    use fief_core::protocol::{
+        AgentPlace, AgentProgram, ExitInfo, GitHead, GitInfo, ProgramStatus,
+    };
 
     fn session(id: &str, cwd: Option<&str>, root: Option<&str>) -> SessionInfo {
         SessionInfo {
@@ -283,6 +297,7 @@ mod tests {
             cwd: cwd.map(Into::into),
             git: root.map(|root| GitInfo {
                 root: root.into(),
+                repository: Path::new(root).join(".git"),
                 repo: "project".into(),
                 worktree: None,
                 head: GitHead::Branch("main".into()),
@@ -290,6 +305,7 @@ mod tests {
             agent: None,
             agent_place: None,
             agent_program: None,
+            agent_session_id: None,
             pid: 0,
             created_unix_ms: 0,
             title: None,
@@ -377,12 +393,14 @@ mod tests {
     }
 
     #[test]
-    fn sessions_share_a_worktree_or_folder_and_unknown_folders_share_one_group() {
+    fn sessions_share_a_repository_or_folder_and_unknown_folders_share_one_group() {
         let workspace = workspace(&["repo", "folder", "unknown", "linked", "nested"]);
+        let mut linked = session("linked", Some("/linked/nested"), Some("/linked"));
+        linked.git.as_mut().unwrap().repository = "/repo/.git".into();
         let sessions = session_map([
             session("repo", Some("/repo"), Some("/repo")),
             session("nested", Some("/repo/nested"), Some("/repo")),
-            session("linked", Some("/linked/nested"), Some("/linked")),
+            linked,
             session("folder", Some("/folder"), None),
             session("same-folder", Some("/folder"), None),
             session("unknown", None, None),
@@ -392,11 +410,17 @@ mod tests {
         assert_eq!(
             rows(&workspace, &sessions),
             [
-                vec!["repo", "nested"],
+                vec!["repo", "linked", "nested"],
                 vec!["folder", "same-folder"],
                 vec!["unknown", "also-unknown"],
-                vec!["linked"],
             ]
+        );
+        assert_eq!(
+            groups
+                .iter()
+                .map(SidebarGroup::display_path)
+                .collect::<Vec<_>>(),
+            [Some(Path::new("/repo")), Some(Path::new("/folder")), None]
         );
         assert_eq!(
             groups
@@ -404,12 +428,51 @@ mod tests {
                 .map(|group| group.key)
                 .collect::<Vec<_>>(),
             [
-                SidebarGroupKey::Worktree(Cow::Borrowed(Path::new("/repo"))),
+                SidebarGroupKey::Repository(Cow::Borrowed(Path::new("/repo/.git"))),
                 SidebarGroupKey::Folder(Cow::Borrowed(Path::new("/folder"))),
                 SidebarGroupKey::Unknown,
-                SidebarGroupKey::Worktree(Cow::Borrowed(Path::new("/linked"))),
             ]
         );
+    }
+
+    #[test]
+    fn repository_headers_show_the_main_worktree_or_the_bare_repository() {
+        let workspace = workspace(&["linked-sub", "sub", "bare"]);
+        let mut sub = session("sub", Some("/main/sub"), Some("/main/sub"));
+        sub.git.as_mut().unwrap().repository = "/main/.git/modules/sub".into();
+        let mut linked_sub = session("linked-sub", Some("/sub-linked"), Some("/sub-linked"));
+        linked_sub.git = Some(GitInfo {
+            worktree: Some("sub-linked".into()),
+            ..sub.git.clone().unwrap()
+        });
+        let mut bare = session("bare", Some("/linked"), Some("/linked"));
+        bare.git = Some(GitInfo {
+            repository: "/project.git".into(),
+            worktree: Some("linked".into()),
+            ..bare.git.unwrap()
+        });
+        let sessions = session_map([linked_sub, sub, bare]);
+        assert_eq!(
+            workspace
+                .sidebar_groups(&sessions)
+                .iter()
+                .map(SidebarGroup::display_path)
+                .collect::<Vec<_>>(),
+            [
+                Some(Path::new("/main/sub")),
+                Some(Path::new("/project.git"))
+            ]
+        );
+    }
+
+    #[test]
+    fn loads_layouts_with_old_worktree_collapse_keys() {
+        let workspace = workspace(&["repo"]);
+        let mut layout = serde_json::to_value(&workspace).unwrap();
+        layout["sidebar"]["collapsed"] = serde_json::json!([{"Worktree": "/repo"}]);
+        let restored = decode(&serde_json::to_vec(&layout).unwrap()).unwrap();
+        let sessions = session_map([session("repo", Some("/repo"), Some("/repo"))]);
+        assert!(!restored.sidebar_groups(&sessions)[0].collapsed);
     }
 
     #[test]

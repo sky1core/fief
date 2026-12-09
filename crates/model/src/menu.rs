@@ -3,33 +3,52 @@ use crate::workspace::{
     tabs::{PaneId, TabId},
 };
 
-#[derive(Clone, Copy)]
+use fief_core::protocol::SessionId;
+
+#[derive(Clone)]
 pub enum ContextMenuTarget {
     Pane(PaneId),
     Tab(PaneId, TabId),
+    Session(SessionId),
 }
 
 impl ContextMenuTarget {
-    pub fn pane(self) -> PaneId {
+    pub fn pane(&self) -> Option<PaneId> {
         match self {
-            Self::Pane(pane) | Self::Tab(pane, _) => pane,
+            Self::Pane(pane) | Self::Tab(pane, _) => Some(*pane),
+            Self::Session(_) => None,
         }
     }
 
-    pub fn kind(self, workspace: &Workspace) -> TargetKind {
+    pub fn session<'a>(&'a self, workspace: &'a Workspace) -> Option<&'a SessionId> {
+        match self {
+            Self::Pane(_) => None,
+            Self::Tab(pane, tab) => workspace
+                .pane(*pane)?
+                .tabs()
+                .iter()
+                .find(|entry| entry.id() == *tab)
+                .map(|entry| &entry.session),
+            Self::Session(session) => Some(session),
+        }
+    }
+
+    pub fn kind(&self, workspace: &Workspace, has_session_id: bool) -> TargetKind {
         match self {
             Self::Pane(pane) => TargetKind::Pane {
-                can_split: !workspace.is_floating(pane),
+                can_split: !workspace.is_floating(*pane),
             },
-            Self::Tab(..) => TargetKind::Tab,
+            Self::Tab(..) => TargetKind::Tab { has_session_id },
+            Self::Session(_) => TargetKind::Session { has_session_id },
         }
     }
 
-    pub fn exists(self, workspace: &Workspace) -> bool {
-        workspace.pane(self.pane()).is_some_and(|pane| match self {
-            Self::Pane(_) => true,
-            Self::Tab(_, tab) => pane.tabs().iter().any(|entry| entry.id() == tab),
-        })
+    pub fn exists(&self, workspace: &Workspace, has_session_id: bool) -> bool {
+        match self {
+            Self::Pane(pane) => workspace.pane(*pane).is_some(),
+            Self::Tab(..) => self.session(workspace).is_some(),
+            Self::Session(_) => has_session_id,
+        }
     }
 }
 
@@ -53,12 +72,14 @@ impl ClipboardKind {
 #[derive(Clone, Copy)]
 pub enum TargetKind {
     Pane { can_split: bool },
-    Tab,
+    Tab { has_session_id: bool },
+    Session { has_session_id: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Copy,
+    CopySessionId,
     Paste,
     SelectAll,
     Find,
@@ -95,6 +116,7 @@ pub fn menu_items(
         command,
         enabled,
     };
+    let copy_id = || item("Copy Session ID", CopySessionId, true);
     match target {
         TargetKind::Pane { can_split } => vec![
             item("Copy", Copy, attached),
@@ -111,12 +133,21 @@ pub fn menu_items(
             item("Close Tab", CloseTab, true),
             item("Close Pane", ClosePane, true),
         ],
-        TargetKind::Tab => vec![
-            item("Rename Tab…", RenameTab, true),
-            item("Close Tab", CloseTab, true),
-            item("Close Other Tabs", CloseOtherTabs, tab_count > 1),
-            item("Close Pane", ClosePane, true),
-        ],
+        TargetKind::Tab { has_session_id } => {
+            let mut items = vec![item("Rename Tab…", RenameTab, true)];
+            if has_session_id {
+                items.push(copy_id());
+            }
+            items.extend([
+                item("Close Tab", CloseTab, true),
+                item("Close Other Tabs", CloseOtherTabs, tab_count > 1),
+                item("Close Pane", ClosePane, true),
+            ]);
+            items
+        }
+        TargetKind::Session { has_session_id } => {
+            has_session_id.then(copy_id).into_iter().collect()
+        }
     }
 }
 
@@ -226,11 +257,27 @@ mod tests {
         use Command::*;
 
         assert_eq!(
-            enabled(menu_items(TargetKind::Tab, false, false, false, 1)),
+            enabled(menu_items(
+                TargetKind::Tab {
+                    has_session_id: false
+                },
+                false,
+                false,
+                false,
+                1
+            )),
             [RenameTab, CloseTab, ClosePane],
         );
         assert_eq!(
-            enabled(menu_items(TargetKind::Tab, false, false, false, 2)),
+            enabled(menu_items(
+                TargetKind::Tab {
+                    has_session_id: false
+                },
+                false,
+                false,
+                false,
+                2
+            )),
             [RenameTab, CloseTab, CloseOtherTabs, ClosePane],
         );
     }

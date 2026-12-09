@@ -7,6 +7,7 @@ pub use files::{
     CacheRemovalError, DirectoryCache, DirectoryCleanup, DirectoryKind, DirectoryUsage,
     GoBuildCache, RunningCachePrograms, rust_caches, xcode_caches,
 };
+pub(crate) use tools::run;
 pub use tools::{CacheTools, GoCaches};
 
 use crate::timestamp::parse_rfc3339;

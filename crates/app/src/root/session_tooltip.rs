@@ -2,7 +2,10 @@ use super::Root;
 use crate::widgets::{home_dir, tooltip_body};
 use fief_core::protocol::SessionId;
 use fief_model::{
-    labels::{badge, program_title, session_row_labels, session_tooltip_text, sidebar_location},
+    labels::{
+        badge, program_title, session_tooltip_text, sidebar_branch_git, sidebar_tooltip_text,
+    },
+    pull_requests::PullRequestKey,
     workspace::tabs::{TabId, TabState},
 };
 use gpui::{AnyView, App, AppContext, Context, IntoElement, Render, WeakEntity, Window, div};
@@ -62,21 +65,14 @@ impl SessionTooltip {
             }
             SessionTooltipTarget::SidebarRow(session) => {
                 let info = root.session_info(session)?;
-                let name = root
+                let tab = root
                     .workspace
                     .tabs()
-                    .find(|(_, tab)| &tab.session == session)
-                    .and_then(|(_, tab)| tab.name.as_deref());
-                let (title, _) = session_row_labels(info, name);
-                let status = badge(info);
-                let (cwd, git) = sidebar_location(info);
-                Some(session_tooltip_text(
-                    cwd,
-                    home,
-                    git.map(|git| &git.head),
-                    Some(title),
-                    status.label.as_deref(),
-                ))
+                    .find_map(|(_, tab)| (&tab.session == session).then_some(tab));
+                let pr_number = sidebar_branch_git(info)
+                    .and_then(PullRequestKey::for_git)
+                    .and_then(|key| root.sidebar_pull_request(&key));
+                Some(sidebar_tooltip_text(info, tab, home, pr_number))
             }
         }
     }

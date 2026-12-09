@@ -139,6 +139,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !target.exists(
+            &self.workspace,
+            self.context_menu_session_id(&target).is_some(),
+        ) {
+            return;
+        }
         let clipboard = match target {
             ContextMenuTarget::Pane(_) => match cx
                 .read_from_clipboard()
@@ -149,7 +155,7 @@ impl Root {
                 Some(ClipboardPaste::Image) => ClipboardKind::Image,
                 None => ClipboardKind::Empty,
             },
-            ContextMenuTarget::Tab(..) => ClipboardKind::Empty,
+            ContextMenuTarget::Tab(..) | ContextMenuTarget::Session(_) => ClipboardKind::Empty,
         };
         self.open_menu(MenuTarget::Context(target), position, clipboard, window, cx);
     }
@@ -254,7 +260,10 @@ impl Root {
             .context_menu
             .as_ref()
             .is_some_and(|menu| match &menu.target {
-                MenuTarget::Context(target) => !target.exists(&self.workspace),
+                MenuTarget::Context(target) => !target.exists(
+                    &self.workspace,
+                    self.context_menu_session_id(target).is_some(),
+                ),
                 MenuTarget::TabList(pane) | MenuTarget::Link { pane, .. } => {
                     self.workspace.pane(*pane).is_none() || !self.workspace.pane_visible(*pane)
                 }
@@ -264,15 +273,30 @@ impl Root {
         }
     }
 
+    fn context_menu_session_id(&self, target: &ContextMenuTarget) -> Option<&str> {
+        self.session_info(target.session(&self.workspace)?)?
+            .agent_session_id
+            .as_deref()
+    }
+
     fn run_menu_command(
         &mut self,
-        target: ContextMenuTarget,
+        target: &ContextMenuTarget,
         command: Command,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = target.pane();
+        if command == Command::CopySessionId {
+            if let Some(id) = self.context_menu_session_id(target) {
+                cx.write_to_clipboard(ClipboardItem::new_string(id.to_owned()));
+            }
+            return;
+        }
+        let Some(pane) = target.pane() else {
+            return;
+        };
         match command {
+            Command::CopySessionId => unreachable!(),
             Command::Copy => self.panes[&pane].terminal.update(cx, |pane, _| pane.copy()),
             Command::Paste => self.paste_into_pane(pane, cx),
             Command::SelectAll => self.panes[&pane]
@@ -287,7 +311,7 @@ impl Root {
             Command::SplitDown => self.split(Some(pane), Axis::Vertical, window, cx),
             Command::RenameTab => {
                 if let ContextMenuTarget::Tab(_, tab) = target {
-                    self.start_tab_rename(tab, window, cx);
+                    self.start_tab_rename(*tab, window, cx);
                 }
             }
             Command::CloseTab => {
@@ -297,13 +321,14 @@ impl Root {
                         .pane(pane)
                         .expect("menu target exists")
                         .active_id(),
-                    ContextMenuTarget::Tab(_, tab) => tab,
+                    ContextMenuTarget::Tab(_, tab) => *tab,
+                    ContextMenuTarget::Session(_) => unreachable!(),
                 };
                 self.request_close_tab(pane, tab, window, cx);
             }
             Command::CloseOtherTabs => {
                 if let ContextMenuTarget::Tab(_, tab) = target {
-                    self.request_close_pane_tabs(pane, Some(tab), window, cx);
+                    self.request_close_pane_tabs(pane, Some(*tab), window, cx);
                 }
             }
             Command::ClosePane => self.request_close_pane_tabs(pane, None, window, cx),
@@ -522,23 +547,21 @@ impl Root {
     ) -> impl Iterator<Item = gpui::AnyElement> {
         let theme = theme(cx);
         let pane = target.pane();
-        let terminal = self.panes[&pane].terminal.read(cx);
-        let kind = target.kind(&self.workspace);
+        let terminal = pane
+            .and_then(|pane| self.panes.get(&pane))
+            .map(|view| view.terminal.read(cx));
+        let has_session_id = self.context_menu_session_id(&target).is_some();
         let has_foreground_program = terminal
-            .input_target()
+            .and_then(|terminal| terminal.input_target())
             .and_then(|session| self.session_info(session))
             .is_some_and(|info| info.process.is_some());
-        let can_paste = clipboard.can_paste(has_foreground_program);
         let items = menu_items(
-            kind,
-            terminal.input_target().is_some(),
-            can_paste,
-            terminal.on_alternate_screen(),
-            self.workspace
-                .pane(pane)
-                .expect("menu target exists")
-                .tabs()
-                .len(),
+            target.kind(&self.workspace, has_session_id),
+            terminal.is_some_and(|terminal| terminal.input_target().is_some()),
+            clipboard.can_paste(has_foreground_program),
+            terminal.is_some_and(|terminal| terminal.on_alternate_screen()),
+            pane.and_then(|pane| self.workspace.pane(pane))
+                .map_or(0, |pane| pane.tabs().len()),
         );
         items.into_iter().map(move |item| match item {
             Item::Separator => div()
@@ -552,11 +575,12 @@ impl Root {
                 enabled,
             } => menu_row(label, enabled, theme)
                 .when(enabled, |row| {
+                    let target = target.clone();
                     row.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                         if root.context_menu_open() {
                             cx.stop_propagation();
                             root.close_context_menu(window, cx);
-                            root.run_menu_command(target, command, window, cx);
+                            root.run_menu_command(&target, command, window, cx);
                         }
                     }))
                 })

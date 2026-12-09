@@ -7,6 +7,7 @@ pub mod keep_awake;
 pub mod labels;
 pub mod menu;
 pub mod notify;
+pub mod pull_requests;
 pub mod quit;
 pub mod recent_folders;
 pub mod screen;

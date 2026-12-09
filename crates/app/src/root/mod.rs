@@ -12,6 +12,7 @@ mod layout;
 mod notifications;
 mod pane_lifecycle;
 mod persistence;
+mod pull_requests;
 mod quit;
 mod rename;
 mod render;
@@ -45,6 +46,7 @@ use std::{collections::HashMap, rc::Rc};
 pub(super) enum RootRegion {
     Sidebar,
     TabBar(PaneId),
+    PaneControls(PaneId),
     TabList,
     StatusLine,
 }
@@ -56,6 +58,7 @@ pub(super) struct Root {
     panes: HashMap<PaneId, PaneView>,
     shown_sessions: HashMap<SessionId, PaneId>,
     sidebar: Entity<crate::sidebar::Sidebar>,
+    pull_requests: fief_model::pull_requests::PullRequestCache,
     status_line: Entity<render::RootRegionView>,
     host_sessions: HostSessions,
     notifications: Notifications,
@@ -83,6 +86,7 @@ struct PaneView {
     terminal: Entity<TerminalPane>,
     shown_session: Option<SessionId>,
     tab_bar: Entity<render::RootRegionView>,
+    controls: Entity<render::RootRegionView>,
     tab_scroll: ScrollHandle,
     reveal_active_tab: bool,
     find: FindSlot,

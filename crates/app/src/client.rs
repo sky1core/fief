@@ -683,6 +683,7 @@ mod tests {
             git: None,
             agent_place: None,
             agent_program: None,
+            agent_session_id: None,
             agent: None,
             pid: 42,
             created_unix_ms: 0,
