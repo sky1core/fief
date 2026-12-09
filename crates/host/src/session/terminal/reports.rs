@@ -339,6 +339,8 @@ impl Session {
         changed |= info.process.take().is_some();
         changed |= info.agent_program.take().is_some();
         changed |= info.agent.take().is_some();
+        changed |= info.agent_place.take().is_some();
+        lock(&self.conversation).take();
         changed
     }
 }

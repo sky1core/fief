@@ -1,3 +1,9 @@
+mod incremental;
+mod place;
+
+pub(crate) use incremental::IncrementalLines;
+pub use place::ConversationPlaceReader;
+
 use crate::{
     claude::parse_claude,
     codex::{parse_codex_records, session_start_cwd},

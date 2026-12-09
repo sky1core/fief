@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 tempfile = "3"
 libc.workspace = true
+memchr = "2"
 fief-core.workspace = true
 percent-encoding = "2.3"
 rustix = { version = "1", features = ["fs"] }

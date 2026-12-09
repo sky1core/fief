@@ -2,7 +2,7 @@ use super::Root;
 use crate::widgets::{home_dir, tooltip_body};
 use fief_core::protocol::SessionId;
 use fief_model::{
-    labels::{badge, program_title, session_row_labels, session_tooltip_text},
+    labels::{badge, program_title, session_row_labels, session_tooltip_text, sidebar_location},
     workspace::tabs::{TabId, TabState},
 };
 use gpui::{AnyView, App, AppContext, Context, IntoElement, Render, WeakEntity, Window, div};
@@ -69,10 +69,11 @@ impl SessionTooltip {
                     .and_then(|(_, tab)| tab.name.as_deref());
                 let (title, _) = session_row_labels(info, name);
                 let status = badge(info);
+                let (cwd, git) = sidebar_location(info);
                 Some(session_tooltip_text(
-                    info.cwd.as_deref(),
+                    cwd,
                     home,
-                    info.git.as_ref().map(|git| &git.head),
+                    git.map(|git| &git.head),
                     Some(title),
                     status.label.as_deref(),
                 ))

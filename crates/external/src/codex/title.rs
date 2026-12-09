@@ -14,6 +14,10 @@ const PREFIX_LEN: usize = 29;
 pub struct TitleThreadId<'a>(&'a str);
 
 impl<'a> TitleThreadId<'a> {
+    pub fn full(id: &'a str) -> Option<Self> {
+        (id.len() == FULL_ID_LEN && is_uuid_shape(id.as_bytes())).then_some(Self(id))
+    }
+
     pub fn parse(title: &'a str) -> Option<Self> {
         let bytes = title.as_bytes();
         let mut found = None;
@@ -74,13 +78,25 @@ fn is_uuid_shape(bytes: &[u8]) -> bool {
 #[derive(Default)]
 pub struct TitleRollouts(Option<Lookup>);
 
+pub enum TitleRolloutLookup {
+    Absent,
+    Unconfirmed,
+    Found(Rollout),
+}
+
 struct Lookup {
     home: PathBuf,
     prefix: String,
     process: (i32, SystemTime),
     first_julian_day: i32,
     days: BTreeMap<Date, DayRollouts>,
-    selected: Option<Option<Candidate>>,
+    selected: Option<Selection>,
+}
+
+enum Selection {
+    Absent,
+    Ambiguous,
+    File(Candidate),
 }
 
 struct DayRollouts {
@@ -103,6 +119,50 @@ impl TitleRollouts {
         process: (i32, SystemTime),
         headers: &mut RolloutHeaderCache,
     ) -> Option<Rollout> {
+        match self.refresh(home, thread, process)?.selection() {
+            Selection::File(candidate) => candidate.read(headers),
+            Selection::Absent | Selection::Ambiguous => None,
+        }
+    }
+
+    pub fn lookup(
+        &mut self,
+        home: PathBuf,
+        thread: TitleThreadId<'_>,
+        process: (i32, SystemTime),
+        headers: &mut RolloutHeaderCache,
+    ) -> TitleRolloutLookup {
+        let Some(lookup) = self.refresh(home, thread, process) else {
+            return TitleRolloutLookup::Unconfirmed;
+        };
+        loop {
+            let candidate = match lookup.selection() {
+                Selection::Absent => return TitleRolloutLookup::Absent,
+                Selection::Ambiguous => return TitleRolloutLookup::Unconfirmed,
+                Selection::File(candidate) => candidate,
+            };
+            if let Some(rollout) = candidate.read(headers) {
+                return TitleRolloutLookup::Found(rollout);
+            }
+            if !fs::symlink_metadata(&candidate.path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            {
+                return TitleRolloutLookup::Unconfirmed;
+            }
+            let missing = candidate.path.clone();
+            for day in lookup.days.values_mut() {
+                day.candidates.retain(|candidate| candidate.path != missing);
+            }
+            lookup.selected = None;
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        home: PathBuf,
+        thread: TitleThreadId<'_>,
+        process: (i32, SystemTime),
+    ) -> Option<&mut Lookup> {
         let today = OffsetDateTime::now_utc().date();
         if self.0.as_ref().is_none_or(|lookup| {
             lookup.home != home || lookup.prefix != thread.0 || lookup.process != process
@@ -119,12 +179,14 @@ impl TitleRollouts {
         }
         let lookup = self.0.as_mut()?;
         lookup.refresh_recent_days(today).ok()?;
-        if lookup.selected.is_none() {
-            lookup.selected = Some(lookup.unique_candidate().cloned());
-        }
-        let candidate = lookup.selected.as_ref()?.as_ref()?;
-        let rollout = headers.read(&candidate.path, |_| true)?;
-        (rollout.id.as_deref() == Some(candidate.thread_id.as_ref())).then_some(rollout)
+        Some(lookup)
+    }
+}
+
+impl Candidate {
+    fn read(&self, headers: &mut RolloutHeaderCache) -> Option<Rollout> {
+        let rollout = headers.read(&self.path, |_| true)?;
+        (rollout.id.as_deref() == Some(self.thread_id.as_ref())).then_some(rollout)
     }
 }
 
@@ -225,19 +287,26 @@ impl Lookup {
         Ok(())
     }
 
-    fn unique_candidate(&self) -> Option<&Candidate> {
-        let mut candidates = self.days.values().flat_map(|day| &day.candidates);
-        let mut newest = candidates.next()?;
-        for candidate in candidates {
-            if candidate.thread_id != newest.thread_id {
-                return None;
-            }
-            if candidate.order > newest.order {
-                newest = candidate;
-            }
-        }
-        Some(newest)
+    fn selection(&mut self) -> &Selection {
+        self.selected
+            .get_or_insert_with(|| select_candidate(&self.days))
     }
+}
+
+fn select_candidate(days: &BTreeMap<Date, DayRollouts>) -> Selection {
+    let mut candidates = days.values().flat_map(|day| &day.candidates);
+    let Some(mut newest) = candidates.next() else {
+        return Selection::Absent;
+    };
+    for candidate in candidates {
+        if candidate.thread_id != newest.thread_id {
+            return Selection::Ambiguous;
+        }
+        if candidate.order > newest.order {
+            newest = candidate;
+        }
+    }
+    Selection::File(newest.clone())
 }
 
 fn directory_entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {

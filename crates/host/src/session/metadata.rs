@@ -3,7 +3,7 @@ use super::{
     restore::{line_editor_mode, shell_line_editor},
 };
 use crate::{lock, pty};
-use fief_core::protocol::{AgentProgram, QuitProgram, Resume, SessionInfo};
+use fief_core::protocol::{AgentPlace, AgentProgram, GitInfo, QuitProgram, Resume, SessionInfo};
 #[cfg(target_os = "macos")]
 use fief_external::conversation::ConversationReader;
 #[cfg(target_os = "linux")]
@@ -12,9 +12,9 @@ use fief_external::linux_process as process;
 use fief_external::macos_process as process;
 use fief_external::{
     codex,
-    conversation::{ConversationFile, FileVersion},
+    conversation::{ConversationFile, ConversationPlaceReader, FileVersion},
     foreground::{self, Foreground, RestoreLine, ShellGroupCommand},
-    git::GitHeads,
+    git::{GitHeads, worktree_for_file},
     process_terminal::{InputMode, ProcessTerminal, device_input_mode, pty_device},
     shell_integration::RunningCommand,
 };
@@ -24,7 +24,7 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 pub(super) const PRIVATE_PROGRAM_LABEL: &str = "Running command";
@@ -246,10 +246,29 @@ fn recorded_codex_picker(resume: &Resume) -> Option<Resume> {
     })
 }
 
+fn shown_edit(
+    group: Option<&GitInfo>,
+    edited: impl IntoIterator<Item = GitInfo>,
+) -> Option<GitInfo> {
+    let mut same = None;
+    for git in edited {
+        if group.is_none_or(|group| group.root != git.root) {
+            return Some(git);
+        }
+        same.get_or_insert(git);
+    }
+    same
+}
+
 pub(super) struct ConversationRead {
-    file: Arc<ConversationFile>,
+    linked: Arc<LinkedConversation>,
     observed: Option<FileVersion>,
     last_read: Option<FileVersion>,
+}
+
+struct LinkedConversation {
+    file: ConversationFile,
+    place: Mutex<ConversationPlaceReader>,
 }
 
 #[derive(Default)]
@@ -258,9 +277,7 @@ pub(super) struct ForegroundProbe {
     #[cfg(target_os = "macos")]
     cache: foreground::ForegroundCache,
     #[cfg(target_os = "macos")]
-    codex_headers: codex::RolloutHeaderCache,
-    #[cfg(target_os = "macos")]
-    codex_title_rollouts: codex::TitleRollouts,
+    codex_claims: crate::codex_claims::CodexClaims,
 }
 
 impl ForegroundProbe {
@@ -282,12 +299,12 @@ fn update_foreground(
     file: Option<ConversationFile>,
 ) -> (bool, bool) {
     let cwd_changed = info.cwd != cwd;
-    let linked_changed = conversation.as_ref().map(|read| read.file.as_ref()) != file.as_ref();
+    let linked_changed = conversation.as_ref().map(|read| &read.linked.file) != file.as_ref();
     let info_changed = cwd_changed
         || info.process != process
         || info.agent_program != agent_program
         || info.resume != resume
-        || (linked_changed && info.agent.is_some());
+        || (linked_changed && (info.agent.is_some() || info.agent_place.is_some()));
     let changed = info_changed || linked_changed;
     if changed {
         if cwd_changed {
@@ -295,11 +312,15 @@ fn update_foreground(
         }
         if linked_changed {
             *conversation = file.map(|file| ConversationRead {
-                file: Arc::new(file),
+                linked: Arc::new(LinkedConversation {
+                    file,
+                    place: Mutex::default(),
+                }),
                 observed: None,
                 last_read: None,
             });
             info.agent = None;
+            info.agent_place = None;
         }
         info.cwd = cwd;
         info.process = process;
@@ -358,58 +379,92 @@ impl Session {
         }
     }
 
-    pub(crate) fn refresh_git(&self, heads: &mut GitHeads) -> bool {
-        let cwd = {
-            let info = lock(&self.info);
-            if info.exit.is_some() {
-                return false;
-            }
-            info.cwd.clone()
-        };
-        let git = cwd.as_deref().and_then(|cwd| heads.read_git_info(cwd));
-        let mut info = lock(&self.info);
-        if info.exit.is_none() && info.cwd == cwd && info.git != git {
-            info.git = git;
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn refresh_agent_status(&self, output_requested: bool) -> bool {
-        let (file, sampled) = {
+    pub(crate) fn refresh_git(&self, heads: &mut GitHeads, all_git: bool) -> bool {
+        let (cwd, linked) = {
             let info = lock(&self.info);
             if info.exit.is_some() {
                 return false;
             }
             let conversation = lock(&self.conversation);
-            let Some(read) = conversation.as_ref() else {
-                return false;
-            };
-            (read.file.clone(), read.observed)
+            (
+                all_git.then(|| info.cwd.clone()).flatten(),
+                conversation.as_ref().map(|read| read.linked.clone()),
+            )
         };
-        let observed = match (file.as_ref(), sampled) {
-            (ConversationFile::Codex { .. }, None) => return false,
+        let git = cwd.as_deref().and_then(|cwd| heads.read_git_info(cwd));
+        let agent_place = linked.as_ref().and_then(|linked| {
+            let place = lock(&linked.place);
+            let (cwd, edited_worktrees) = place.paths()?;
+            let git = heads.read_git_info(cwd);
+            let edited_git = shown_edit(
+                git.as_ref(),
+                edited_worktrees
+                    .iter()
+                    .filter_map(|root| heads.read_git_info(root).filter(|git| &git.root == root)),
+            );
+            Some(AgentPlace {
+                cwd: cwd.to_owned(),
+                git,
+                edited_git,
+            })
+        });
+        let mut info = lock(&self.info);
+        if info.exit.is_some() {
+            return false;
+        }
+        let mut changed = false;
+        if all_git && info.cwd == cwd && info.git != git {
+            info.git = git;
+            changed = true;
+        }
+        if info.agent_place != agent_place
+            && let Some(linked) = &linked
+            && lock(&self.conversation)
+                .as_ref()
+                .is_some_and(|read| Arc::ptr_eq(&read.linked, linked))
+        {
+            info.agent_place = agent_place;
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn refresh_agent_status(&self, output_requested: bool) -> (bool, bool) {
+        let (linked, sampled) = {
+            let info = lock(&self.info);
+            if info.exit.is_some() {
+                return (false, false);
+            }
+            let conversation = lock(&self.conversation);
+            let Some(read) = conversation.as_ref() else {
+                return (false, false);
+            };
+            (read.linked.clone(), read.observed)
+        };
+        let observed = match (&linked.file, sampled) {
+            (ConversationFile::Codex { .. }, None) => return (false, false),
             (ConversationFile::Claude(_), _) if output_requested => None,
             (_, sampled) => sampled,
         };
         let Some((version, status)) = lock(&self.transcript)
-            .read(&file, observed)
+            .read(&linked.file, observed)
             .map(|(version, details)| (version, details.status.clone()))
         else {
-            return false;
+            return (false, false);
         };
+        let place_changed = lock(&linked.place).read(&linked.file, version, worktree_for_file);
         let status = (status != Default::default()).then_some(status);
         let mut info = lock(&self.info);
         if info.exit.is_none()
             && let Some(read) = lock(&self.conversation).as_mut()
-            && Arc::ptr_eq(&read.file, &file)
+            && Arc::ptr_eq(&read.linked, &linked)
         {
-            read.last_read = Some(version);
+            read.last_read = place_changed.map(|_| version);
             let changed = info.agent != status;
             info.agent = status;
-            return changed;
+            return (changed, place_changed.unwrap_or(false));
         }
-        false
+        (false, false)
     }
 
     pub(crate) fn has_running_program(&self) -> bool {
@@ -631,8 +686,7 @@ impl Session {
                         crate::codex_claims::select(
                             rollout,
                             title.as_ref().map(|(title, time)| (title.as_str(), *time)),
-                            &mut probe.codex_title_rollouts,
-                            &mut probe.codex_headers,
+                            &mut probe.codex_claims,
                         )
                     },
                     codex_cwd: &mut |rollout| {
@@ -894,6 +948,102 @@ mod tests {
                 (true, true)
             );
             assert_eq!(info.agent_program, expected);
+        }
+    }
+
+    #[test]
+    fn a_patch_over_several_worktrees_shows_one_that_differs_from_the_group() {
+        let git = |root: &str| GitInfo {
+            root: root.into(),
+            repo: root.trim_start_matches('/').into(),
+            worktree: None,
+            head: GitHead::Branch("main".into()),
+        };
+        let group = git("/a-group");
+        let both = || [git("/a-group"), git("/b-other")];
+        assert_eq!(shown_edit(Some(&group), both()), Some(git("/b-other")));
+        assert_eq!(
+            shown_edit(Some(&group), [git("/a-group")]),
+            Some(group.clone())
+        );
+        assert_eq!(shown_edit(None, both()), Some(git("/a-group")));
+        assert_eq!(shown_edit(Some(&group), []), None);
+    }
+
+    #[test]
+    fn agent_place_keeps_the_last_git_edit_and_clears_when_unlinked() {
+        use fief_core::protocol::{GridSize, SessionId};
+        use std::{io::Write, os::unix::net::UnixStream};
+
+        let scratch = Scratch::new();
+        let repo = scratch.0.join("repo");
+        let edited = scratch.0.join("edited");
+        for (path, branch) in [(&repo, "main"), (&edited, "edit")] {
+            let git = path.join(".git");
+            fs::create_dir_all(&git).unwrap();
+            fs::write(git.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+        }
+        let path = scratch.0.join("conversation.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let edit = |path: PathBuf| {
+            format!(r#"{{"cwd":{repo:?},"toolUseResult":{{"filePath":{path:?}}}}}"#)
+        };
+        writeln!(file, "{}", edit(edited.join("file.rs"))).unwrap();
+        writeln!(file, "{}", edit(scratch.0.join("outside.txt"))).unwrap();
+
+        let (stop, _stopped) = UnixStream::pair().unwrap();
+        let session = crate::session::tests::session(
+            SessionId("place".into()),
+            0,
+            None,
+            stop,
+            GridSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+        );
+        let shell = scratch.0.join("shell");
+        let set_foreground = |program: Option<AgentProgram>, file| {
+            update_foreground(
+                &mut lock(&session.info),
+                &mut lock(&session.conversation),
+                Some(shell.clone()),
+                program.map(|_| "claude".to_owned()),
+                program,
+                None,
+                file,
+            )
+        };
+        let mut heads = GitHeads::default();
+        let claude = Some(AgentProgram::Claude);
+        let confirmed = || Some(ConversationFile::Claude(path.clone()));
+
+        for unlinked_program in [claude, None] {
+            assert!(set_foreground(claude, confirmed()).0);
+            assert!(session.refresh_agent_status(true).1);
+            assert!(session.refresh_git(&mut heads, true));
+            let info = session.info();
+            let place = info.agent_place.unwrap();
+            assert_eq!(info.cwd.as_deref(), Some(shell.as_path()));
+            assert_eq!(place.cwd, repo);
+            assert_eq!(place.git.unwrap().head, GitHead::Branch("main".into()));
+            assert_eq!(place.edited_git.unwrap().root, edited);
+
+            writeln!(file, "{}", edit(scratch.0.join("another.txt"))).unwrap();
+            assert!(!session.refresh_agent_status(true).1);
+            fs::write(edited.join(".git/HEAD"), "ref: refs/heads/renamed\n").unwrap();
+            heads.begin_round();
+            session.refresh_git(&mut heads, true);
+            assert_eq!(
+                session.info().agent_place.unwrap().edited_git.unwrap().head,
+                GitHead::Branch("renamed".into())
+            );
+
+            assert!(set_foreground(unlinked_program, None).1);
+            assert_eq!(session.info().agent_place, None);
+            assert!(!session.refresh_agent_status(true).1);
         }
     }
 

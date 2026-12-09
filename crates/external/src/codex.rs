@@ -27,13 +27,25 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
+mod cwd;
+mod edits;
+#[cfg(target_os = "macos")]
+mod names;
+#[cfg(target_os = "macos")]
 mod shared;
 #[cfg(target_os = "macos")]
 mod title;
 #[cfg(target_os = "macos")]
+pub use cwd::RolloutCwd;
+pub(crate) use edits::edited_paths;
+#[cfg(target_os = "macos")]
+pub use names::{
+    DefaultTitle, SessionIndexVersion, ThreadLabels, may_show_project, session_index_path,
+};
+#[cfg(target_os = "macos")]
 pub use shared::{RolloutHeaderCache, RolloutProbe};
 #[cfg(target_os = "macos")]
-pub use title::{TitleRollouts, TitleThreadId};
+pub use title::{TitleRolloutLookup, TitleRollouts, TitleThreadId};
 
 pub const PICKER_COMMAND: &str = "codex resume";
 
@@ -341,6 +353,16 @@ fn parse_session_meta_line(line: &[u8]) -> Option<SessionMeta> {
 
     let entry: Entry = serde_json::from_slice(line).ok()?;
     Some(entry.payload)
+}
+
+pub(crate) fn cwd_update(line: &[u8]) -> Option<Option<PathBuf>> {
+    if memchr::memmem::find(line, b"turn_context").is_none()
+        && memchr::memmem::find(line, b"thread_settings_applied").is_none()
+    {
+        return None;
+    }
+    let record: TranscriptLine<'_> = serde_json::from_str(std::str::from_utf8(line).ok()?).ok()?;
+    parse_cwd_update(&record.kind, record.payload)
 }
 
 pub(crate) fn session_start_cwd(line: &[u8]) -> Option<PathBuf> {

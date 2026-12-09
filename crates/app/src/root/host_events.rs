@@ -177,6 +177,7 @@ impl Root {
         }
         previous.cwd != info.cwd
             || previous.git != info.git
+            || previous.agent_place != info.agent_place
             || previous.agent_program != info.agent_program
             || previous.process != info.process
             || previous.shell != info.shell

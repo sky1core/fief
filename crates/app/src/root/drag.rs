@@ -14,7 +14,7 @@ use crate::{
 use fief_model::workspace::{
     DIVIDER_THICKNESS,
     floating::FloatingFrame,
-    split::{Axis, Direction, DividerDrag, Node, NodePath},
+    split::{Axis, Direction, DividerDrag, Node, NodePath, SidebarResize},
     tabs::{PaneId, TabId},
 };
 use gpui::{
@@ -31,10 +31,16 @@ struct FloatingDrag {
     edge: Option<ResizeEdge>,
 }
 
+struct SidebarDrag {
+    start_x: Pixels,
+    resize: SidebarResize,
+}
+
 #[derive(Default)]
 pub(super) struct DragState {
     drag: Option<DividerDrag>,
     floating_drag: Option<FloatingDrag>,
+    sidebar_drag: Option<SidebarDrag>,
     split_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     floating_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     body_size: Rc<Cell<Size<Pixels>>>,
@@ -42,7 +48,8 @@ pub(super) struct DragState {
 
 impl Root {
     pub(super) fn move_divider(&mut self, direction: Direction, cx: &mut Context<Self>) {
-        let ended_drag = self.dragging.drag.take().is_some();
+        let ended_drag =
+            self.dragging.drag.take().is_some() | self.dragging.sidebar_drag.take().is_some();
         let moved = self.workspace.focused().is_some_and(|id| {
             self.workspace.move_divider(id, direction, |_, axis| {
                 let size = model_size(self.dragging.split_bounds.get()?.size);
@@ -100,7 +107,36 @@ impl Root {
         cx.stop_propagation();
     }
 
-    fn on_drag_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_drag_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dragging.sidebar_drag.is_some() {
+            let visible = self.should_render_sidebar();
+            let drag = self
+                .dragging
+                .sidebar_drag
+                .as_mut()
+                .expect("sidebar drag exists");
+            if visible && event.pressed_button == Some(MouseButton::Left) {
+                let delta = event.position.x - drag.start_x;
+                match self.workspace.resize_sidebar(
+                    &mut drag.resize,
+                    delta.into(),
+                    window.viewport_size().width.into(),
+                ) {
+                    Some(true) => cx.notify(),
+                    Some(false) => {}
+                    None => self.on_drag_end(cx),
+                }
+                cx.stop_propagation();
+            } else {
+                self.on_drag_end(cx);
+            }
+            return;
+        }
         if let Some(drag) = &self.dragging.floating_drag {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.on_drag_end(cx);
@@ -140,12 +176,50 @@ impl Root {
     fn on_drag_end(&mut self, cx: &mut Context<Self>) {
         let floating = self.dragging.floating_drag.take().is_some();
         let divider = self.dragging.drag.take().is_some();
-        if floating || divider {
+        let sidebar = self.dragging.sidebar_drag.take().is_some();
+        if floating || divider || sidebar {
             self.save_later(cx);
         }
-        if divider {
+        if divider || sidebar {
             cx.notify();
         }
+    }
+
+    pub(super) fn render_sidebar_resize_edge(&self, cx: &Context<Self>) -> impl IntoElement {
+        let id = "sidebar-resize-edge";
+        let dragging = self.dragging.sidebar_drag.is_some();
+        div()
+            .id(id)
+            .debug_selector(|| id.into())
+            .group(id)
+            .absolute()
+            .right_0()
+            .top_0()
+            .bottom_0()
+            .w(px(DIVIDER_THICKNESS))
+            .flex()
+            .justify_end()
+            .cursor_col_resize()
+            .child(
+                div()
+                    .h_full()
+                    .w(px(2.))
+                    .bg(hsla(theme(cx).accent))
+                    .when(!dragging, |line| {
+                        line.opacity(0.).group_hover(id, |style| style.opacity(1.))
+                    }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|root, event: &MouseDownEvent, _, cx| {
+                    root.dragging.sidebar_drag = Some(SidebarDrag {
+                        start_x: event.position.x,
+                        resize: root.workspace.begin_sidebar_resize(),
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
     }
 
     pub(crate) fn start_floating_drag(

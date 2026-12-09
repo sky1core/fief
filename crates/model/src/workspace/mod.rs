@@ -18,7 +18,7 @@ use self::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-const WORKSPACE_VERSION: u32 = 4;
+const WORKSPACE_VERSION: u32 = 5;
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 32.0;
@@ -62,6 +62,7 @@ pub struct Workspace {
     focused: Option<PaneId>,
     font_size: f32,
     pub sidebar_visible: bool,
+    sidebar_width: f32,
     #[serde(default)]
     sidebar: sidebar::Sidebar,
     next_pane: u64,
@@ -79,6 +80,7 @@ impl Workspace {
             focused: None,
             font_size: DEFAULT_FONT_SIZE,
             sidebar_visible: true,
+            sidebar_width: sidebar::DEFAULT_SIDEBAR_WIDTH,
             sidebar: sidebar::Sidebar::default(),
             next_pane: 1,
             next_tab: 1,
@@ -182,6 +184,7 @@ mod tests {
             id: id.clone(),
             cwd: None,
             git: None,
+            agent_place: None,
             agent_program: None,
             agent: None,
             pid: 1,

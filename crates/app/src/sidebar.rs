@@ -13,9 +13,10 @@ use fief_core::{
     theme::Theme,
 };
 use fief_model::{
-    labels::{Badge, badge, session_row_labels, sidebar_group_labels},
+    labels::{Badge, badge, git_head_label, session_row_labels, sidebar_group_labels},
     workspace::sidebar::{
-        SidebarDropSide, SidebarEntry, SidebarGroup, SidebarGroupKey, SidebarItem,
+        DEFAULT_SIDEBAR_WIDTH, SidebarDropSide, SidebarEntry, SidebarGroup, SidebarGroupKey,
+        SidebarItem,
     },
 };
 use gpui::{
@@ -29,7 +30,6 @@ use std::{
     rc::Rc,
 };
 
-pub(super) const SIDEBAR_WIDTH: f32 = 240.;
 const ROW_HEIGHT: f32 = 28.;
 
 trait SidebarDrag: Clone + 'static {
@@ -74,7 +74,7 @@ impl Render for SidebarPreview {
         let preview = div()
             .px_2()
             .py_1()
-            .max_w(px(SIDEBAR_WIDTH))
+            .max_w(px(DEFAULT_SIDEBAR_WIDTH))
             .rounded(px(6.))
             .border_1()
             .border_color(hsla(theme.accent))
@@ -121,8 +121,11 @@ pub(super) fn sidebar_branch_label(
     branch: &str,
     text: StyledText,
 ) -> gpui::Div {
+    branch_text(text).debug_selector(|| format!("sidebar-branch-{first_session}-{branch}"))
+}
+
+fn branch_text(text: StyledText) -> gpui::Div {
     div()
-        .debug_selector(|| format!("sidebar-branch-{first_session}-{branch}"))
         .flex_1()
         .min_w_0()
         .overflow_hidden()
@@ -140,13 +143,13 @@ fn sidebar_badge(state: &Badge, selector: &'static str, theme: &Theme) -> Option
             .debug_selector(|| format!("{selector}-{label}"))
             .flex()
             .items_center()
-            .flex_shrink_0()
+            .min_w_0()
             .gap_1()
             .whitespace_nowrap()
             .text_size(px(12.))
             .text_color(color)
             .children(mark)
-            .child(label),
+            .child(truncated_label(label)),
     )
 }
 
@@ -155,6 +158,7 @@ struct SessionRow {
     drag: SessionDrag,
     title: String,
     secondary: Option<String>,
+    edited_branch: Option<String>,
     agent: Option<AgentProgram>,
     running: bool,
     named: bool,
@@ -175,6 +179,7 @@ impl SessionRow {
             },
             title: title.to_owned(),
             secondary,
+            edited_branch: key.edited_head(info).map(git_head_label),
             agent: info.agent_program,
             running: info.process.is_some(),
             named: name.is_some(),
@@ -201,6 +206,34 @@ impl SessionRow {
         let select = id.clone();
         let element_id = SharedString::from(format!("session-{id}"));
         let preview = SharedString::from(self.title.clone());
+        let labels = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .overflow_hidden()
+            .when(self.agent.is_none() || self.named, |labels| {
+                labels.child(
+                    div()
+                        .flex()
+                        .max_w_full()
+                        .flex_shrink_0()
+                        .text_color(hsla(title_color))
+                        .when(self.running, |label| label.font_weight(FontWeight::MEDIUM))
+                        .child(truncated_label(self.title.clone())),
+                )
+            })
+            .when_some(self.secondary.clone(), |labels, secondary| {
+                labels.child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(hsla(theme.text_muted))
+                        .child(truncated_label(secondary)),
+                )
+            });
         div()
             .id(element_id.clone())
             .debug_selector(|| element_id.to_string())
@@ -235,34 +268,17 @@ impl SessionRow {
                         .child(icon(glyph, px(16.), theme.text_secondary))
                 },
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .max_w_full()
-                            .flex_shrink_0()
-                            .text_color(hsla(title_color))
-                            .when(self.running, |label| label.font_weight(FontWeight::MEDIUM))
-                            .child(truncated_label(self.title.clone())),
-                    )
-                    .when_some(self.secondary.clone(), |labels, secondary| {
-                        labels.child(
-                            div()
-                                .flex()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .text_color(hsla(theme.text_muted))
-                                .child(truncated_label(secondary)),
-                        )
-                    }),
-            )
+            .child(labels)
+            .when_some(self.edited_branch.as_ref(), |row, branch| {
+                row.child(
+                    branch_text(StyledText::new(branch.clone()))
+                        .debug_selector(|| format!("sidebar-edited-branch-{id}-{branch}"))
+                        .flex_initial()
+                        .max_w(relative(0.4))
+                        .text_size(px(12.))
+                        .text_color(hsla(theme.text_muted)),
+                )
+            })
             .children(sidebar_badge(&self.badge, "sidebar-status", theme))
             .when(!self.has_tab, |row| {
                 row.child(
@@ -618,9 +634,7 @@ impl Render for Sidebar {
             })
             .children(sections.into_iter().flatten());
         div()
-            .w(px(SIDEBAR_WIDTH))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .flex()
             .flex_col()
             .pt_2()

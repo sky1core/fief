@@ -149,7 +149,20 @@ impl Render for Root {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .when(render_sidebar, |row| row.child(self.sidebar.clone()))
+                    .when(render_sidebar, |row| {
+                        let width = self
+                            .workspace
+                            .sidebar_width(window.viewport_size().width.into());
+                        row.child(
+                            div()
+                                .relative()
+                                .w(px(width))
+                                .h_full()
+                                .flex_shrink_0()
+                                .child(self.sidebar.clone())
+                                .child(self.render_sidebar_resize_edge(cx)),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()

@@ -127,6 +127,7 @@ mod tests {
             id: SessionId(id.into()),
             cwd: None,
             git: None,
+            agent_place: None,
             agent_program: None,
             agent: None,
             pid: 1,

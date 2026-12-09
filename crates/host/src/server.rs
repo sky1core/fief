@@ -352,14 +352,21 @@ impl Host {
                 .filter_map(|request| request.session.upgrade())
                 .collect()
         };
-        if pending.all_git {
+        let mut status_heads = GitHeads::default();
+        let heads = if pending.all_git {
             heads.begin_round();
-        }
+            heads
+        } else {
+            &mut status_heads
+        };
         for session in sessions {
-            let git_changed = pending.all_git && session.refresh_git(heads);
-            let agent_changed = pending
+            let (agent_changed, place_changed) = pending
                 .agent_status_request(&session)
-                .is_some_and(|output_requested| session.refresh_agent_status(output_requested));
+                .map_or((false, false), |output_requested| {
+                    session.refresh_agent_status(output_requested)
+                });
+            let git_changed =
+                (pending.all_git || place_changed) && session.refresh_git(heads, pending.all_git);
             if agent_changed || git_changed {
                 self.session_changed(&session);
             }

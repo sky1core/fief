@@ -176,6 +176,7 @@ mod tests {
             id: SessionId("tab".into()),
             cwd: None,
             git: None,
+            agent_place: None,
             agent_program: None,
             agent: None,
             pid: 0,

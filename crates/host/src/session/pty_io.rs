@@ -298,6 +298,7 @@ impl Session {
         info.process = None;
         info.agent_program = None;
         info.agent = None;
+        info.agent_place = None;
         (group, info)
     }
 

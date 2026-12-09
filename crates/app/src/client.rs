@@ -681,6 +681,7 @@ mod tests {
             id: protocol::SessionId("old-session".into()),
             cwd: Some("/latest".into()),
             git: None,
+            agent_place: None,
             agent_program: None,
             agent: None,
             pid: 42,

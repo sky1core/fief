@@ -2,6 +2,7 @@ use super::{
     DIVIDER_THICKNESS, ICON_BUTTON_SIZE, PANE_BORDER_WIDTH, PANE_CONTROL_COUNT, TAB_BAR_GAP,
     TAB_BAR_PADDING, Workspace,
     restore::Restore,
+    sidebar::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH},
     tabs::{Pane, PaneId, Tab, TabState, new_session_id},
 };
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,7 @@ const FIND_BAR_MIN_PANE_WIDTH: f32 = PANE_BORDER_WIDTH * 2.0
     + FIND_NOT_FOUND_LABEL_WIDTH
     + ICON_BUTTON_SIZE * FIND_BAR_BUTTON_COUNT
     + FIND_BAR_GAP * FIND_BAR_GAP_COUNT;
-const MIN_PANE_WIDTH: f32 = TAB_BAR_MIN_PANE_WIDTH.max(FIND_BAR_MIN_PANE_WIDTH);
+pub const MIN_PANE_WIDTH: f32 = TAB_BAR_MIN_PANE_WIDTH.max(FIND_BAR_MIN_PANE_WIDTH);
 const MIN_PANE_HEIGHT: f32 = 120.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +321,12 @@ pub struct DividerDrag {
     previous_ratios: Vec<f32>,
 }
 
+pub struct SidebarResize {
+    initial_width: f32,
+    layout: Option<SplitLayout>,
+    previous_ratios: Vec<f32>,
+}
+
 impl DividerDrag {
     pub fn path(&self) -> &[bool] {
         &self.path
@@ -391,6 +398,79 @@ impl NodeLayout {
 }
 
 impl Workspace {
+    pub fn sidebar_width(&self, window_width: f32) -> f32 {
+        self.sidebar_width.min(sidebar_window_limit(window_width))
+    }
+
+    pub fn begin_sidebar_resize(&self) -> SidebarResize {
+        SidebarResize {
+            initial_width: self.sidebar_width,
+            layout: match (&self.root, self.zoomed()) {
+                (Some(Node::Split(split)), None) => Some(SplitLayout::capture(split)),
+                _ => None,
+            },
+            previous_ratios: Vec::new(),
+        }
+    }
+
+    pub fn resize_sidebar(
+        &mut self,
+        drag: &mut SidebarResize,
+        delta: f32,
+        window_width: f32,
+    ) -> Option<bool> {
+        if delta.is_nan() || !window_width.is_finite() || window_width <= 0.0 {
+            return Some(false);
+        }
+        let limit = sidebar_window_limit(window_width);
+        let start = drag.initial_width.min(limit);
+        let minimum = MIN_SIDEBAR_WIDTH.min(limit);
+        let mut width = (start + delta).clamp(minimum, limit);
+        let mut panes_changed = false;
+        let zoomed = self.zoomed().is_some();
+        match (&drag.layout, &mut self.root, zoomed) {
+            (Some(layout), Some(root @ Node::Split(_)), false) => {
+                let Node::Split(split) = root else {
+                    unreachable!()
+                };
+                if !layout.matches(split) {
+                    return None;
+                }
+                drag.previous_ratios.clear();
+                layout.restore_ratios(split, &mut drag.previous_ratios);
+                let start_extent = window_width - start;
+                let mut child_minimums = Vec::new();
+                let minimum_extent =
+                    root.minimum_resize_extent(Axis::Horizontal, start_extent, &mut child_minimums);
+                width = width.min((window_width - minimum_extent).max(start));
+                if width != start {
+                    root.resize_from_edge(
+                        Axis::Horizontal,
+                        true,
+                        start_extent,
+                        window_width - width,
+                        &mut child_minimums,
+                        None,
+                    );
+                }
+                let Node::Split(split) = root else {
+                    unreachable!()
+                };
+                panes_changed = split.ratios_changed(&mut drag.previous_ratios.iter().copied());
+            }
+            (None, Some(Node::Split(_)), false) | (Some(_), _, _) => return None,
+            (None, _, _) => {}
+        }
+        let width = if width == start {
+            drag.initial_width
+        } else {
+            width
+        };
+        let sidebar_changed = width != self.sidebar_width;
+        self.sidebar_width = width;
+        Some(sidebar_changed || panes_changed)
+    }
+
     pub(super) fn close_pane(&mut self, target: PaneId) -> Option<Pane> {
         if self.is_floating(target) {
             return Some(self.remove_floating());
@@ -577,6 +657,10 @@ impl Workspace {
         let delta = if direction.is_before() { -0.05 } else { 0.05 };
         self.move_divider_to(&path, offset + (ratio + delta) * extent, root_extent)
     }
+}
+
+fn sidebar_window_limit(window_width: f32) -> f32 {
+    (window_width - MIN_PANE_WIDTH).clamp(0.0, MAX_SIDEBAR_WIDTH)
 }
 
 impl Node {
@@ -866,6 +950,79 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::sidebar::DEFAULT_SIDEBAR_WIDTH;
+
+    #[test]
+    fn sidebar_width_respects_both_limits_and_reserves_space_for_the_pane() {
+        let mut workspace = Workspace::new("/tmp/project".into());
+        let mut drag = workspace.begin_sidebar_resize();
+        assert_eq!(workspace.sidebar_width(1200.0), DEFAULT_SIDEBAR_WIDTH);
+        assert_eq!(
+            workspace.resize_sidebar(&mut drag, -500.0, 1200.0),
+            Some(true)
+        );
+        assert_eq!(workspace.sidebar_width(1200.0), MIN_SIDEBAR_WIDTH);
+        assert_eq!(
+            workspace.resize_sidebar(&mut drag, 500.0, 1200.0),
+            Some(true)
+        );
+        assert_eq!(workspace.sidebar_width(1200.0), MAX_SIDEBAR_WIDTH);
+
+        let window = MIN_PANE_WIDTH + MIN_SIDEBAR_WIDTH + 16.0;
+        assert_eq!(window - workspace.sidebar_width(window), MIN_PANE_WIDTH);
+        let mut drag = workspace.begin_sidebar_resize();
+        assert_eq!(
+            workspace.resize_sidebar(&mut drag, 500.0, window),
+            Some(false)
+        );
+        assert_eq!(workspace.sidebar_width(1200.0), MAX_SIDEBAR_WIDTH);
+        assert_eq!(
+            workspace.resize_sidebar(&mut drag, -8.0, window),
+            Some(true)
+        );
+        assert_eq!(
+            window - workspace.sidebar_width(window),
+            MIN_PANE_WIDTH + 8.0
+        );
+        assert_eq!(
+            workspace.sidebar_width(window),
+            workspace.sidebar_width(1200.0)
+        );
+    }
+
+    #[test]
+    fn sidebar_drag_resizes_panes_from_the_edge_and_preserves_their_minimum_widths() {
+        let mut workspace = Workspace::new("/tmp/project".into());
+        workspace
+            .split(PaneId(1), Axis::Horizontal, "/tmp/project".into())
+            .unwrap();
+        let window = DEFAULT_SIDEBAR_WIDTH + 640.0;
+        let mut drag = workspace.begin_sidebar_resize();
+        let widths = |workspace: &Workspace| {
+            let Some(Node::Split(split)) = workspace.root() else {
+                panic!("expected a split");
+            };
+            child_extents(window - workspace.sidebar_width(window), split.ratio())
+        };
+        let before = widths(&workspace);
+        assert_eq!(
+            workspace.resize_sidebar(&mut drag, 20.0, window),
+            Some(true)
+        );
+        assert_eq!(widths(&workspace), (before.0 - 20.0, before.1));
+        assert_eq!(
+            workspace.resize_sidebar(&mut drag, 500.0, window),
+            Some(true)
+        );
+        let (left, right) = widths(&workspace);
+        assert!(left >= MIN_PANE_WIDTH && right >= MIN_PANE_WIDTH);
+        assert!(
+            window - workspace.sidebar_width(window)
+                <= 2.0 * MIN_PANE_WIDTH + DIVIDER_THICKNESS + 0.001
+        );
+        assert_eq!(workspace.resize_sidebar(&mut drag, 0.0, window), Some(true));
+        assert_eq!(widths(&workspace), before);
+    }
 
     fn pane_widths(workspace: &Workspace, extent: f32) -> Vec<f32> {
         pane_sizes(workspace, Axis::Horizontal, extent)

@@ -2,6 +2,7 @@ use super::{
     MAX_FONT_SIZE, MIN_FONT_SIZE, WORKSPACE_VERSION, WindowFrame, Workspace,
     focus::ZoomedPane,
     restore::Restore,
+    sidebar::{DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH},
     split::{Axis, Node},
     tabs::{Pane, PaneId, Tab, TabId, TabState, new_session_id},
 };
@@ -54,6 +55,7 @@ impl LegacyWorkspace {
             focused: self.focused,
             font_size: self.font_size,
             sidebar_visible: self.sidebar_visible,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar: Default::default(),
             next_pane: self.next_pane,
             next_tab,
@@ -202,11 +204,13 @@ fn deserialize_layout<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T
 
 fn decode_layout(bytes: &[u8], version: u32) -> Result<Workspace, String> {
     let parse_error = |error: serde_json::Error| error.to_string();
-    let mut workspace: Workspace = if version >= 3 {
+    let mut workspace: Workspace = if version == WORKSPACE_VERSION {
         deserialize_layout(bytes).map_err(parse_error)?
     } else {
         let mut layout: Value = deserialize_layout(bytes).map_err(parse_error)?;
-        if let Some(root) = layout.get_mut("root") {
+        if version < 3
+            && let Some(root) = layout.get_mut("root")
+        {
             migrate_resume_folders(root, version);
         }
         if version == 1 {
@@ -214,12 +218,13 @@ fn decode_layout(bytes: &[u8], version: u32) -> Result<Workspace, String> {
                 .map_err(parse_error)?
                 .migrate()
         } else {
+            layout["sidebar_width"] = DEFAULT_SIDEBAR_WIDTH.into();
             serde_json::from_value(layout).map_err(parse_error)?
         }
     };
     workspace.version = WORKSPACE_VERSION;
     workspace.validate()?;
-    if version < WORKSPACE_VERSION {
+    if version < 4 {
         workspace.for_each_tab_mut(|tab| {
             if let Some(restore) = tab.restore.as_mut() {
                 restore.unconfirm_codex();
@@ -292,6 +297,9 @@ impl Workspace {
                 "font size {} is outside {MIN_FONT_SIZE}..={MAX_FONT_SIZE}",
                 self.font_size
             ));
+        }
+        if !(MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&self.sidebar_width) {
+            return Err(format!("invalid sidebar width {}", self.sidebar_width));
         }
         let panes = self.panes();
         let mut ids: Vec<u64> = panes.iter().map(|pane| pane.id().0).collect();
@@ -416,7 +424,7 @@ mod tests {
         let split =
             format!(r#"{{"Split":{{"axis":"Horizontal","ratio":0.5,"first":{pane},"second":"#);
         let layout = format!(
-            r#"{{"version":{WORKSPACE_VERSION},"focused":1,"font_size":13,"sidebar_visible":false,"next_pane":2,"next_tab":2,"root":{}{pane}{}}}"#,
+            r#"{{"version":{WORKSPACE_VERSION},"focused":1,"font_size":13,"sidebar_visible":false,"sidebar_width":240,"next_pane":2,"next_tab":2,"root":{}{pane}{}}}"#,
             split.repeat(8192),
             "}}".repeat(8192),
         );
@@ -559,6 +567,48 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn sidebar_width_round_trips_with_the_layout() {
+        let mut workspace = Workspace::new("/tmp/project".into());
+        let mut drag = workspace.begin_sidebar_resize();
+        assert_eq!(
+            workspace.resize_sidebar(&mut drag, 70.0, 1200.0),
+            Some(true)
+        );
+        let restored = decode(&serde_json::to_vec(&workspace).unwrap()).unwrap();
+        assert_eq!(restored.sidebar_width(1200.0), 310.0);
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(workspace).unwrap()
+        );
+    }
+
+    #[test]
+    fn version_four_layouts_migrate_to_a_required_sidebar_width() {
+        let mut layout = serde_json::to_value(Workspace::new("/tmp/project".into())).unwrap();
+        layout["version"] = 4.into();
+        layout.as_object_mut().unwrap().remove("sidebar_width");
+        layout["root"]["Pane"]["tabs"][0]["restore"]["resume"] = serde_json::json!({
+            "line": "codex resume B --model M", "submit": true, "cwd": "/tmp/project",
+            "program_name": null
+        });
+        let restored = decode(&serde_json::to_vec(&layout).unwrap()).unwrap();
+        let mut current = serde_json::to_value(restored).unwrap();
+        assert_eq!(current["sidebar_width"], 240.0);
+        assert_eq!(current["version"], WORKSPACE_VERSION);
+        assert_eq!(current["root"], layout["root"]);
+        let mut invalid = current.clone();
+        invalid["sidebar_width"] = 0.into();
+        assert!(
+            decode(&serde_json::to_vec(&invalid).unwrap())
+                .unwrap_err()
+                .contains("invalid sidebar width")
+        );
+        current.as_object_mut().unwrap().remove("sidebar_width");
+        let error = decode(&serde_json::to_vec(&current).unwrap()).unwrap_err();
+        assert!(error.contains("missing field `sidebar_width`"), "{error}");
     }
 
     #[test]

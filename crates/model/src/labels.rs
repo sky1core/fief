@@ -1,6 +1,6 @@
 use crate::geometry::pixel_min;
 use fief_core::protocol::{
-    BlockKind, ExitInfo, GitHead, ProgramState, ProgramStatus, QuitProgram, SessionInfo,
+    BlockKind, ExitInfo, GitHead, GitInfo, ProgramState, ProgramStatus, QuitProgram, SessionInfo,
 };
 use std::{
     collections::HashSet,
@@ -46,8 +46,15 @@ pub fn git_head_label(head: &GitHead) -> String {
     }
 }
 
+pub fn sidebar_location(info: &SessionInfo) -> (Option<&Path>, Option<&GitInfo>) {
+    match &info.agent_place {
+        Some(place) => (Some(&place.cwd), place.git.as_ref()),
+        None => (info.cwd.as_deref(), info.git.as_ref()),
+    }
+}
+
 pub fn sidebar_group_labels(info: &SessionInfo, home: &Path) -> (String, Option<String>) {
-    match (info.cwd.as_deref(), &info.git) {
+    match sidebar_location(info) {
         (Some(_), Some(git)) => (git.repo.clone(), Some(git_head_label(&git.head))),
         (cwd, _) => (tab_folder_label(cwd, home), None),
     }
@@ -141,12 +148,17 @@ pub(crate) fn status_badge(status: &ProgramStatus) -> Badge {
 }
 
 pub fn program_title(info: &SessionInfo) -> Option<String> {
-    let status = info.status.as_ref();
-    status
-        .and_then(|status| status.title.clone())
-        .or_else(|| info.title.clone().filter(|title| !title.is_empty()))
+    reported_program_title(info)
+        .map(str::to_owned)
         .or_else(|| info.process.clone())
-        .or_else(|| status.and_then(|status| status.app.clone()))
+        .or_else(|| info.status.as_ref().and_then(|status| status.app.clone()))
+}
+
+fn reported_program_title(info: &SessionInfo) -> Option<&str> {
+    info.status
+        .as_ref()
+        .and_then(|status| status.title.as_deref())
+        .or_else(|| info.title.as_deref().filter(|title| !title.is_empty()))
 }
 
 pub fn label_widths(primary: f32, secondary: f32, available: f32, gap: f32) -> (f32, f32) {
@@ -278,6 +290,16 @@ pub fn session_row_labels<'a>(
     name: Option<&'a str>,
 ) -> (&'a str, Option<String>) {
     let title = name.or(info.process.as_deref()).unwrap_or(&info.shell);
+    if info.agent_program.is_some() {
+        return (
+            title,
+            reported_program_title(info)
+                .filter(|secondary| {
+                    *secondary != title && Some(*secondary) != info.process.as_deref()
+                })
+                .map(str::to_owned),
+        );
+    }
     let program = name
         .and(info.process.as_deref())
         .filter(|program| *program != title);
@@ -342,6 +364,7 @@ mod tests {
             id: SessionId("session".into()),
             cwd: None,
             git: None,
+            agent_place: None,
             agent_program: None,
             agent: None,
             pid: 1,

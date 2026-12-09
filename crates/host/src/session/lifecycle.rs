@@ -100,6 +100,7 @@ impl Session {
             id: id.clone(),
             cwd,
             git: None,
+            agent_place: None,
             agent_program: None,
             agent: None,
             pid: pid as u32,

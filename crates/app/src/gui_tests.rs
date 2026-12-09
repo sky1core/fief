@@ -18,12 +18,12 @@ use crate::{
 };
 use fief_core::{
     protocol::{
-        AgentProgram, AgentStatus, BlockKind, Cell as TerminalCell, CellSide, ClientMessage,
-        Cursor, CursorShape, FindStep, Frame, FrameLine, GitHead, GitInfo, GridSize, HostMessage,
-        Hyperlink, LineWrap, MAX_LINK_BYTES, ProgramState, ProgramStatus, QuitProgram, RefreshRate,
-        RefreshRates, Resume, RunningProgram, ScrollRequest, SelectAction, SelectionKind,
-        SelectionSpan, SessionId, SessionInfo, Style, TerminalMode as Mode, ViewPoint,
-        read_host_message, write_frame,
+        AgentPlace, AgentProgram, AgentStatus, BlockKind, Cell as TerminalCell, CellSide,
+        ClientMessage, Cursor, CursorShape, FindStep, Frame, FrameLine, GitHead, GitInfo, GridSize,
+        HostMessage, Hyperlink, LineWrap, MAX_LINK_BYTES, ProgramState, ProgramStatus, QuitProgram,
+        RefreshRate, RefreshRates, Resume, RunningProgram, ScrollRequest, SelectAction,
+        SelectionKind, SelectionSpan, SessionId, SessionInfo, Style, TerminalMode as Mode,
+        ViewPoint, read_host_message, write_frame,
     },
     theme::Appearance,
 };
@@ -37,7 +37,9 @@ use fief_model::{
         focus::PaneFocus,
         persistence::load_startup,
         restore::{Restore, RestoreChange},
+        sidebar::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH},
         split::Axis,
+        split::MIN_PANE_WIDTH,
         split::Node,
         tabs::PaneId,
         tabs::TabId,
@@ -562,6 +564,7 @@ fn session(id: &str) -> SessionInfo {
         id: SessionId(id.into()),
         cwd: Some(format!("/gui/{id}").into()),
         git: None,
+        agent_place: None,
         agent_program: None,
         agent: None,
         pid: 42,
@@ -2825,6 +2828,76 @@ fn focused_terminal_routes_text_and_special_keys_in_legacy_and_kitty_modes(
 }
 
 #[gpui::test]
+fn sidebar_edge_drag_resizes_the_pane_and_keeps_its_width_when_toggled(cx: &mut TestAppContext) {
+    let main = session("main");
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    assign_saved_sessions(&mut workspace, &[(TabId(1), &main.id)]);
+    state.store_layout(&workspace);
+    let mut gui = Gui::open(cx, state, true);
+    gui.feed(HostMessage::Sessions(vec![main.clone()]));
+    let initial_grid = gui.attachment(&main.id);
+    let list = gui.bounds("sidebar-sessions");
+    let pane = gui.bounds("pane-body-1");
+    let handle = gui.bounds("sidebar-resize-edge");
+    assert_eq!(handle.size.width, px(DIVIDER_THICKNESS));
+    let start = handle.center();
+    let end = start + point(px(70.), px(0.));
+    gui.window
+        .simulate_mouse_move(start, None, Modifiers::none());
+    gui.window
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    gui.window
+        .simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    let resized = gui.bounds("sidebar-sessions");
+    assert_eq!(resized.size.width, list.size.width + px(70.));
+    assert_eq!(
+        gui.bounds("pane-body-1").size.width,
+        pane.size.width - px(70.)
+    );
+    let requests = gui.requests();
+    assert!(matches!(
+        requests.as_slice(),
+        [ClientMessage::Resize { session, size }] if *session == main.id && size.cols < initial_grid.cols
+    ));
+    gui.window
+        .simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    gui.refresh();
+    assert_eq!(gui.requests(), []);
+    gui.advance_clock(SAVE_DELAY);
+    assert_eq!(gui.state.load_layout().sidebar_width(1200.), 310.);
+
+    gui.click("status-sidebar");
+    assert!(gui.window.debug_bounds("sidebar-resize-edge").is_none());
+    assert!(gui.bounds("pane-body-1").size.width > pane.size.width);
+    gui.click("status-sidebar");
+    assert_eq!(gui.bounds("sidebar-sessions"), resized);
+
+    for (delta, width) in [(-250., MIN_SIDEBAR_WIDTH), (600., MAX_SIDEBAR_WIDTH)] {
+        let start = gui.bounds("sidebar-resize-edge").center();
+        gui.drag(start, start + point(px(delta), px(0.)));
+        assert_eq!(gui.bounds("sidebar-resize-edge").right(), px(width));
+    }
+    gui.window.simulate_resize(size(px(480.), px(720.)));
+    gui.refresh();
+    assert_eq!(
+        gui.bounds("sidebar-resize-edge").right(),
+        px(480. - MIN_PANE_WIDTH)
+    );
+    assert_eq!(
+        gui.bounds("pane-body-1").size.width,
+        px(MIN_PANE_WIDTH) - 2. * crate::geometry::PANE_BORDER
+    );
+    gui.window.simulate_resize(size(px(1200.), px(720.)));
+    gui.refresh();
+    assert_eq!(
+        gui.bounds("sidebar-resize-edge").right(),
+        px(MAX_SIDEBAR_WIDTH)
+    );
+}
+
+#[gpui::test]
 fn status_line_controls_toggle_sidebar_and_floating_pane(cx: &mut TestAppContext) {
     let mut gui = Gui::with_tabs(cx, &[session("main")]);
     gui.bounds("sidebar-sessions");
@@ -3024,11 +3097,21 @@ fn floating_pane_blocks_clicks_on_covered_sidebar_rows(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn floating_pane_bounds_stay_the_same_when_the_sidebar_is_toggled(cx: &mut TestAppContext) {
+fn floating_pane_bounds_stay_the_same_when_the_sidebar_is_resized_or_toggled(
+    cx: &mut TestAppContext,
+) {
     let mut gui = Gui::with_tabs(cx, &[session("main")]);
     gui.bounds("sidebar-sessions");
     gui.click("status-floating");
     let frame = gui.bounds("floating-pane");
+
+    let edge = gui.bounds("sidebar-resize-edge");
+    gui.drag(edge.center(), edge.center() + point(px(70.), px(0.)));
+    assert_eq!(
+        gui.bounds("sidebar-resize-edge").right(),
+        edge.right() + px(70.)
+    );
+    assert_eq!(gui.bounds("floating-pane"), frame);
 
     gui.click("status-sidebar");
     assert!(gui.window.debug_bounds("sidebar-sessions").is_none());
@@ -4246,6 +4329,165 @@ fn sidebar_group_headers_precede_their_rows_and_fit_long_labels(cx: &mut TestApp
     assert!((status.center().y - close.center().y).abs() <= px(1.));
     assert!(title.right() <= status.left());
     assert!(status.right() <= close.left());
+}
+
+#[gpui::test]
+fn sidebar_shows_agent_icons_and_conversation_titles_in_place_of_program_names(
+    cx: &mut TestAppContext,
+) {
+    let mut editor = session("editor");
+    editor.process = Some("vim".into());
+    let mut claude = session("claude");
+    claude.process = Some("claude".into());
+    claude.agent_program = Some(AgentProgram::Claude);
+    claude.title = Some("Review changes".into());
+    let mut codex = session("codex");
+    codex.process = Some("codex".into());
+    codex.agent_program = Some(AgentProgram::Codex);
+    codex.title = Some("Run tests".into());
+    let main = session("main");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
+    gui.feed(HostMessage::Sessions(vec![main, editor, claude, codex]));
+    for (row, icon, title, program) in [
+        (
+            "session-claude",
+            "sidebar-agent-claude-claude",
+            "label-Review changes",
+            "label-claude",
+        ),
+        (
+            "session-codex",
+            "sidebar-agent-codex-codex",
+            "label-Run tests",
+            "label-codex",
+        ),
+    ] {
+        let row = gui.bounds(row);
+        assert!(gui.bounds(icon).is_contained_within(&row));
+        assert!(gui.bounds(title).is_contained_within(&row));
+        assert!(gui.window.debug_bounds(program).is_none());
+    }
+    let editor = gui.bounds("session-editor");
+    assert!(editor.contains(&gui.bounds("label-vim").center()));
+}
+
+#[gpui::test]
+fn narrow_sidebar_shortens_the_status_and_keeps_the_close_button_in_the_row(
+    cx: &mut TestAppContext,
+) {
+    let mut codex = session("codex");
+    codex.process = Some("codex".into());
+    codex.agent_program = Some(AgentProgram::Codex);
+    codex.status = Some(ProgramStatus {
+        state: ProgramState::Blocked,
+        kind: Some(BlockKind::Permission),
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let main = session("main");
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&main));
+    gui.feed(HostMessage::Sessions(vec![main, codex]));
+    let status = "sidebar-status-Needs approval";
+    let full_status = gui.bounds(status).size.width;
+    let start = gui.bounds("sidebar-resize-edge").center();
+    gui.drag(start, start + point(px(-600.), px(0.)));
+    assert_eq!(
+        gui.bounds("sidebar-resize-edge").right(),
+        px(MIN_SIDEBAR_WIDTH)
+    );
+    let row = gui.bounds("session-codex");
+    for part in [status, "sidebar-no-tab-codex", "close-session-codex"] {
+        assert!(gui.bounds(part).is_contained_within(&row), "{part}");
+    }
+    assert!(gui.bounds(status).size.width < full_status);
+}
+
+#[gpui::test]
+fn sidebar_shows_the_other_edited_worktree_branch_and_keeps_the_close_button_inside(
+    cx: &mut TestAppContext,
+) {
+    const BRANCH: &str = "feature/update-the-project-dashboard-for-mobile";
+    let mut codex = session("codex");
+    codex.git = Some(GitInfo {
+        root: "/gui/codex".into(),
+        repo: "shell-project".into(),
+        worktree: None,
+        head: GitHead::Branch("shell-branch".into()),
+    });
+    codex.process = Some("codex".into());
+    codex.agent_program = Some(AgentProgram::Codex);
+    codex.title = Some("Review the dashboard and run the integration tests".into());
+    let recorded_git = GitInfo {
+        root: "/gui/recorded".into(),
+        repo: "agent-project".into(),
+        worktree: None,
+        head: GitHead::Branch("main".into()),
+    };
+    codex.agent_place = Some(AgentPlace {
+        cwd: "/gui/recorded/src".into(),
+        git: Some(recorded_git.clone()),
+        edited_git: Some(GitInfo {
+            root: "/gui/edited".into(),
+            head: GitHead::Branch(BRANCH.into()),
+            ..recorded_git.clone()
+        }),
+    });
+    codex.status = Some(ProgramStatus {
+        state: ProgramState::Blocked,
+        kind: Some(BlockKind::Permission),
+        app: None,
+        title: None,
+        message: None,
+        progress: None,
+        seen: false,
+    });
+    let mut gui = Gui::with_tabs(cx, std::slice::from_ref(&codex));
+    let header = gui.bounds("sidebar-group-codex");
+    assert!(
+        gui.bounds("sidebar-location-codex-agent-project")
+            .is_contained_within(&header)
+    );
+    assert!(
+        gui.bounds("sidebar-branch-codex-main")
+            .is_contained_within(&header)
+    );
+    let selector = "sidebar-edited-branch-codex-feature/update-the-project-dashboard-for-mobile";
+    let branch = gui.bounds(selector);
+
+    let start = gui.bounds("sidebar-resize-edge").center();
+    gui.drag(start, start + point(px(-600.), px(0.)));
+    assert_eq!(
+        gui.bounds("sidebar-resize-edge").right(),
+        px(MIN_SIDEBAR_WIDTH)
+    );
+    let row = gui.bounds("session-codex");
+    let narrow_branch = gui.bounds(selector);
+    let close = gui.bounds("close-session-codex");
+    let status = gui.bounds("sidebar-status-Needs approval");
+    assert!(narrow_branch.size.width > px(0.) && narrow_branch.size.width < branch.size.width);
+    assert!(narrow_branch.right() <= status.left());
+    assert!(status.right() <= close.left());
+    assert!(close.is_contained_within(&row));
+
+    gui.window
+        .simulate_mouse_move(row.center(), None, Modifiers::none());
+    gui.refresh();
+    gui.advance_clock(Duration::from_millis(500));
+    assert!(gui.bounds("tooltip-line-/gui/recorded/src").top() > row.center().y);
+    assert!(gui.bounds("tooltip-line-main").top() > row.center().y);
+
+    let place = codex.agent_place.as_mut().unwrap();
+    place.edited_git = Some(recorded_git);
+    gui.feed(HostMessage::SessionChanged(Box::new(codex)));
+    assert!(gui.window.debug_bounds(selector).is_none());
+    assert!(
+        gui.window
+            .debug_bounds("sidebar-edited-branch-codex-main")
+            .is_none()
+    );
 }
 
 #[gpui::test]
@@ -7824,6 +8066,65 @@ fn keyboard_divider_movement_ends_an_active_mouse_drag(cx: &mut TestAppContext) 
         .simulate_mouse_move(from, MouseButton::Left, modifiers);
     gui.refresh();
     assert_eq!(pane_bounds(&mut gui), after_key);
+
+    gui.window
+        .simulate_mouse_up(from, MouseButton::Left, modifiers);
+}
+
+#[gpui::test]
+fn keyboard_divider_movement_ends_an_active_sidebar_drag(cx: &mut TestAppContext) {
+    let state = StateDir::new();
+    let mut workspace = state.load_layout();
+    let top = workspace
+        .split(PaneId(1), Axis::Horizontal, START.into())
+        .unwrap();
+    workspace.split(top, Axis::Vertical, START.into()).unwrap();
+    let sessions = [session("left"), session("top"), session("bottom")];
+    assign_saved_sessions(
+        &mut workspace,
+        &[
+            (TabId(1), &sessions[0].id),
+            (TabId(2), &sessions[1].id),
+            (TabId(3), &sessions[2].id),
+        ],
+    );
+    state.store_layout(&workspace);
+
+    let mut gui = Gui::open(cx, state, true);
+    gui.feed(HostMessage::Sessions(sessions.to_vec()));
+    gui.click("tab-3");
+    let bounds = |gui: &mut Gui| {
+        [
+            "sidebar-sessions",
+            "pane-body-1",
+            "pane-body-2",
+            "pane-body-3",
+        ]
+        .map(|selector| gui.bounds(selector))
+    };
+    let [sidebar, ..] = bounds(&mut gui);
+    let from = gui.bounds("sidebar-resize-edge").center();
+    let dragged = from + point(px(40.), px(0.));
+    let modifiers = Modifiers::none();
+    gui.window.simulate_mouse_move(from, None, modifiers);
+    gui.window
+        .simulate_mouse_down(from, MouseButton::Left, modifiers);
+    gui.window
+        .simulate_mouse_move(dragged, MouseButton::Left, modifiers);
+    gui.refresh();
+    let [dragged_sidebar, _, dragged_top, _] = bounds(&mut gui);
+    assert_eq!(dragged_sidebar.size.width, sidebar.size.width + px(40.));
+
+    gui.window.simulate_keystrokes("ctrl-cmd-up");
+    gui.refresh();
+    let after_key = bounds(&mut gui);
+    assert_eq!(after_key[0], dragged_sidebar);
+    assert!(after_key[2].bottom() < dragged_top.bottom() - px(10.));
+
+    gui.window
+        .simulate_mouse_move(from, MouseButton::Left, modifiers);
+    gui.refresh();
+    assert_eq!(bounds(&mut gui), after_key);
 
     gui.window
         .simulate_mouse_up(from, MouseButton::Left, modifiers);

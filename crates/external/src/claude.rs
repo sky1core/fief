@@ -10,14 +10,78 @@ use crate::{
 };
 use fief_core::protocol::AgentStatus;
 use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::{
     ffi::OsString,
     fs,
     io::Read,
-    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+#[derive(Deserialize)]
+pub(crate) struct PlaceRecord<'a> {
+    pub(crate) cwd: Option<PathBuf>,
+    #[serde(borrow, rename = "toolUseResult")]
+    result: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<&'a RawValue>,
+    #[serde(default)]
+    is_error: bool,
+}
+
+impl PlaceRecord<'_> {
+    pub(crate) fn edited_path(&self) -> Option<PathBuf> {
+        #[derive(Deserialize)]
+        struct Edit {
+            #[serde(rename = "filePath")]
+            file_path: Option<PathBuf>,
+            notebook_path: Option<PathBuf>,
+            error: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        struct Message {
+            content: Vec<ToolResult>,
+        }
+
+        #[derive(Deserialize)]
+        struct ToolResult {
+            #[serde(default)]
+            is_error: bool,
+        }
+
+        let edit: Edit = serde_json::from_str(self.result?.get()).ok()?;
+        if self.is_error || edit.error.is_some_and(|error| !error.is_empty()) {
+            return None;
+        }
+        if let Some(message) = self.message
+            && message.get().contains("\"is_error\"")
+            && serde_json::from_str::<Message>(message.get())
+                .ok()?
+                .content
+                .iter()
+                .any(|result| result.is_error)
+        {
+            return None;
+        }
+        let path = match (edit.file_path, edit.notebook_path) {
+            (Some(path), None) | (None, Some(path)) => path,
+            _ => return None,
+        };
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            Some(
+                self.cwd
+                    .as_deref()
+                    .filter(|cwd| cwd.is_absolute())?
+                    .join(path),
+            )
+        }
+    }
+}
 
 pub(crate) fn is_program(name: &str) -> bool {
     name == "claude"

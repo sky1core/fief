@@ -1,12 +1,16 @@
 use super::{Workspace, tabs::Tab};
-use crate::labels::{Badge, shown_badge_status, status_badge};
-use fief_core::protocol::{ProgramState, SessionId, SessionInfo};
+use crate::labels::{Badge, shown_badge_status, sidebar_location, status_badge};
+use fief_core::protocol::{GitHead, ProgramState, SessionId, SessionInfo};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
+
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
+pub const MIN_SIDEBAR_WIDTH: f32 = 216.0;
+pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum SidebarGroupKey<'a> {
@@ -17,10 +21,18 @@ pub enum SidebarGroupKey<'a> {
 
 impl<'a> SidebarGroupKey<'a> {
     fn for_session(info: &'a SessionInfo) -> Self {
-        match (&info.cwd, &info.git) {
+        match sidebar_location(info) {
             (Some(_), Some(git)) => Self::Worktree(Cow::Borrowed(&git.root)),
             (Some(cwd), None) => Self::Folder(Cow::Borrowed(cwd)),
             (None, _) => Self::Unknown,
+        }
+    }
+
+    pub fn edited_head<'info>(&self, info: &'info SessionInfo) -> Option<&'info GitHead> {
+        let edited = info.agent_place.as_ref()?.edited_git.as_ref()?;
+        match self {
+            Self::Worktree(root) if root.as_ref() == edited.root => None,
+            _ => Some(&edited.head),
         }
     }
 
@@ -263,7 +275,7 @@ fn move_relative<T>(
 mod tests {
     use super::*;
     use crate::workspace::{persistence::decode, restore::Restore, tabs::TabState};
-    use fief_core::protocol::{ExitInfo, GitHead, GitInfo, ProgramStatus};
+    use fief_core::protocol::{AgentPlace, AgentProgram, ExitInfo, GitInfo, ProgramStatus};
 
     fn session(id: &str, cwd: Option<&str>, root: Option<&str>) -> SessionInfo {
         SessionInfo {
@@ -276,6 +288,7 @@ mod tests {
                 head: GitHead::Branch("main".into()),
             }),
             agent: None,
+            agent_place: None,
             agent_program: None,
             pid: 0,
             created_unix_ms: 0,
@@ -328,6 +341,39 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn agent_sessions_group_by_the_recorded_folder_when_available() {
+        let workspace = workspace(&["agent", "shell", "recorded"]);
+        let shell = session("shell", Some("/shell/src"), Some("/shell"));
+        let recorded = session("recorded", Some("/recorded/src"), Some("/recorded"));
+        let mut agent = shell.clone();
+        agent.id = SessionId("agent".into());
+        agent.agent_program = Some(AgentProgram::Codex);
+        agent.agent_place = Some(AgentPlace {
+            cwd: "/recorded/src".into(),
+            git: recorded.git.clone(),
+            edited_git: shell.git.clone(),
+        });
+        let grouped = |agent: SessionInfo| {
+            let sessions = session_map([agent, shell.clone(), recorded.clone()]);
+            rows(&workspace, &sessions)
+                .into_iter()
+                .map(|group| group.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            grouped(agent.clone()),
+            [vec!["agent", "recorded"], vec!["shell"]]
+        );
+        agent.agent_place.as_mut().unwrap().git = None;
+        assert_eq!(
+            grouped(agent.clone()),
+            [vec!["agent"], vec!["shell"], vec!["recorded"]]
+        );
+        agent.agent_place = None;
+        assert_eq!(grouped(agent), [vec!["agent", "shell"], vec!["recorded"]]);
     }
 
     #[test]

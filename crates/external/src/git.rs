@@ -85,6 +85,17 @@ impl GitHeads {
     }
 }
 
+pub fn worktree_for_file(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if parent
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Some(read_git_layout(&parent.canonicalize().ok()?)?.root);
+    }
+    Some(read_git_layout(parent)?.root)
+}
+
 pub(crate) struct GitLayout {
     pub(crate) root: PathBuf,
     pub(crate) git_dir: PathBuf,
