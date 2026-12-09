@@ -511,8 +511,6 @@ mod tests {
         );
         assert_eq!(workspace.neighbor(floating, Direction::Left, &[]), None);
         assert!(!workspace.move_divider(floating, Direction::Left, |_, _| Some(1000.0)));
-        assert_eq!(workspace.focus_step(true), None);
-        assert_eq!(workspace.focused(), Some(floating));
         let destination = TabDestination::Beside(floating, Direction::Down);
         for tab in [split_tab, first] {
             assert!(!workspace.can_move_tab(tab, destination));

@@ -1,11 +1,11 @@
 use super::{
     appearance::theme,
-    icons::{Icon, icon},
+    icons::{Icon, agent_icon, icon},
     root::RootRegion,
     working_spinner::{Layer, SpinnerOccluder, WorkingSpinner},
 };
 use crate::theme::hsla;
-use fief_core::protocol::ProgramState;
+use fief_core::protocol::{AgentProgram, ProgramState};
 use fief_core::theme::Theme;
 use fief_model::{
     labels::{Badge, BadgeMark, label_widths, tab_list_label_widths},
@@ -265,7 +265,7 @@ impl RenderOnce for SessionLabelPair {
     }
 }
 
-pub(super) fn session_labels(
+fn session_labels(
     primary: String,
     secondary: Option<String>,
     secondary_color: u32,
@@ -282,6 +282,31 @@ pub(super) fn session_labels(
             sizing,
         }),
         None => labels.child(truncated_label(primary)),
+    }
+}
+
+pub(super) fn tab_title(
+    label: String,
+    program: Option<String>,
+    agent: Option<AgentProgram>,
+    program_color: u32,
+    size: Pixels,
+    sizing: SessionLabelSizing,
+    agent_selector: impl FnOnce() -> String,
+) -> gpui::Div {
+    match agent {
+        Some(agent) => div()
+            .flex()
+            .items_center()
+            .gap(SESSION_LABEL_GAP)
+            .child(div().flex().min_w_0().child(truncated_label(label)))
+            .child(
+                div()
+                    .debug_selector(agent_selector)
+                    .flex_shrink_0()
+                    .child(icon(agent_icon(agent), size + px(1.), program_color)),
+            ),
+        None => session_labels(label, program, program_color, size, sizing),
     }
 }
 

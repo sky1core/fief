@@ -57,14 +57,23 @@ impl Workspace {
 
     pub fn focus_step(&mut self, forward: bool) -> Option<PaneId> {
         let focused = self.focused?;
-        let order = self.split_panes();
-        let current = order.iter().position(|pane| pane.id() == focused)?;
+        let mut order: Vec<PaneId> = match self.zoomed.0 {
+            Some(zoomed) => vec![zoomed],
+            None => self.split_panes().iter().map(|pane| pane.id()).collect(),
+        };
+        order.extend(
+            self.floating
+                .as_ref()
+                .filter(|floating| floating.is_visible())
+                .map(|floating| floating.pane().id()),
+        );
+        let current = order.iter().position(|id| *id == focused)?;
         let next = if forward {
             (current + 1) % order.len()
         } else {
             (current + order.len() - 1) % order.len()
         };
-        let id = order[next].id();
+        let id = order[next];
         self.focus_pane(id);
         Some(id)
     }
@@ -162,6 +171,53 @@ mod tests {
         assert!(workspace.close_tab(pane, tab));
         assert!(workspace.pane(pane).is_none());
         assert_eq!(workspace.zoomed(), None);
+    }
+
+    #[test]
+    fn focus_steps_through_visible_panes_with_the_floating_pane_last() {
+        let mut workspace = Workspace::new("/tmp/a".into());
+        let left = workspace.focused().unwrap();
+        let right = workspace
+            .split(left, Axis::Horizontal, "/tmp/a".into())
+            .unwrap();
+        let below = workspace
+            .split(right, Axis::Vertical, "/tmp/a".into())
+            .unwrap();
+        let area = size(1000.0, 800.0);
+        workspace.toggle_floating(|| "/tmp/float".into(), area);
+        let floating = workspace.focused().unwrap();
+        let mut focus = PaneFocus::default();
+        let mut step = |workspace: &mut Workspace, forward| {
+            let id = workspace.focus_step(forward).unwrap();
+            focus.record(workspace, id);
+            id
+        };
+
+        assert_eq!(step(&mut workspace, true), left);
+        assert_eq!(step(&mut workspace, true), right);
+        assert_eq!(step(&mut workspace, true), below);
+        assert_eq!(step(&mut workspace, true), floating);
+        assert_eq!(step(&mut workspace, false), below);
+        assert_eq!(step(&mut workspace, true), floating);
+
+        workspace.toggle_zoom(floating);
+        assert!(workspace.floating().unwrap().is_maximized());
+        assert_eq!(step(&mut workspace, true), left);
+        assert!(!workspace.floating().unwrap().is_maximized());
+
+        workspace.toggle_zoom(right);
+        assert_eq!(workspace.zoomed(), Some(right));
+        assert_eq!(step(&mut workspace, true), floating);
+        assert_eq!(step(&mut workspace, true), right);
+        assert_eq!(step(&mut workspace, false), floating);
+        assert_eq!(workspace.zoomed(), Some(right));
+
+        workspace.hide_floating();
+        assert_eq!(workspace.focused(), Some(right));
+        assert_eq!(step(&mut workspace, true), right);
+        workspace.toggle_zoom(right);
+        assert_eq!(step(&mut workspace, true), below);
+        assert_eq!(step(&mut workspace, true), left);
     }
 
     #[test]

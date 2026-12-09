@@ -6,7 +6,7 @@ use crate::{
     icons::{Icon, icon},
     input::{self, clipboard_paste},
     platform,
-    widgets::{SessionLabelSizing, badge_mark, home_dir, session_labels},
+    widgets::{SessionLabelSizing, badge_mark, home_dir, tab_title},
     working_spinner::{Layer, SpinnerClock, SpinnerOccluder},
 };
 use fief_model::{
@@ -326,6 +326,7 @@ impl Root {
                 let label = tab_label(cwd, tab.name.as_deref(), home_dir(cx));
                 let info = self.session_info(&tab.session);
                 let program = info.and_then(|info| info.process.clone());
+                let agent = info.and_then(|info| info.agent_program);
                 let mark = info.and_then(|info| {
                     badge_mark(&badge(info), px(14.), theme, RootRegion::TabList, false)
                 });
@@ -351,12 +352,14 @@ impl Root {
                             }),
                     )
                     .child(
-                        session_labels(
+                        tab_title(
                             label,
                             program,
+                            agent,
                             theme.text_secondary,
                             px(13.),
                             SessionLabelSizing::ShareSpace,
+                            || format!("tab-list-agent-{}", tab_id.0),
                         )
                         .min_w_0()
                         .flex_1(),

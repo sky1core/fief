@@ -5,7 +5,7 @@ use super::{
     root::{Root, RootRegion, SessionTooltipTarget},
     widgets::{
         IconButtonStyle, SessionLabelSizing, action_button, badge_mark, button_box, home_dir,
-        icon_button, session_labels, status_color,
+        icon_button, status_color, tab_title,
     },
 };
 use crate::geometry::{
@@ -13,7 +13,10 @@ use crate::geometry::{
 };
 use crate::preferences::start_folder;
 use crate::theme::hsla;
-use fief_core::{protocol::ExitInfo, theme::Theme};
+use fief_core::{
+    protocol::{AgentProgram, ExitInfo},
+    theme::Theme,
+};
 use fief_model::{
     labels::{Badge, badge, tab_label, tilde_path},
     menu::ContextMenuTarget,
@@ -69,6 +72,7 @@ fn tab_background(theme: &Theme, active: bool) -> Hsla {
 struct TabPreview {
     label: String,
     program: Option<String>,
+    agent: Option<AgentProgram>,
 }
 
 impl Render for TabPreview {
@@ -89,12 +93,14 @@ impl Render for TabPreview {
             .text_size(px(13.))
             .text_color(hsla(theme.text))
             .child(
-                session_labels(
+                tab_title(
                     self.label.clone(),
                     self.program.clone(),
+                    self.agent,
                     theme.text_secondary,
                     px(13.),
                     SessionLabelSizing::ProgramFirst,
+                    || "tab-drag-preview-agent".into(),
                 )
                 .min_w_0(),
             );
@@ -135,6 +141,7 @@ struct TabContent {
     focused: bool,
     label: String,
     program: Option<String>,
+    agent: Option<AgentProgram>,
     status: Option<Badge>,
     field: Option<Entity<TextField>>,
     tooltips_shown: bool,
@@ -152,6 +159,7 @@ impl TabContent {
             focused: root.pane_is_focused(pane.id()),
             label: tab_label(cwd, tab.name.as_deref(), home_dir(cx)),
             program: info.and_then(|info| info.process.clone()),
+            agent: info.and_then(|info| info.agent_program),
             status: info.map(badge),
             field: root.tab_name_editor(tab.id()).cloned(),
             tooltips_shown: !root.context_menu_open(),
@@ -170,6 +178,7 @@ impl TabContent {
         let group = SharedString::from(format!("tab-{}", tab_id.0));
         let preview_label = self.label.clone();
         let preview_program = self.program.clone();
+        let agent = self.agent;
         let title_size = px(if compact { 11. } else { 13. });
         let tab = div()
             .id(group.clone())
@@ -196,6 +205,7 @@ impl TabContent {
                     cx.new(|_| TabPreview {
                         label: preview_label.clone(),
                         program: preview_program.clone(),
+                        agent,
                     })
                 })
             })
@@ -233,11 +243,12 @@ impl TabContent {
                     .min_w_0()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(field.clone()),
-                None => session_labels(
-                    self.label.clone(), self.program.clone(),
+                None => tab_title(
+                    self.label.clone(), self.program.clone(), self.agent,
                     if active { theme.text_secondary } else { theme.text_muted },
                     title_size,
                     SessionLabelSizing::ProgramFirst,
+                    || format!("tab-agent-{}", tab_id.0),
                 ).flex_1().min_w_0(),
             })
             .child(

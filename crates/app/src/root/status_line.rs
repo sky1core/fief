@@ -2,7 +2,7 @@ use super::Root;
 use crate::{actions::ReviewCaches, theme::hsla};
 use crate::{
     appearance::theme,
-    icons::{Icon, icon},
+    icons::{Icon, agent_icon, icon},
     widgets::{IconButtonStyle, home_dir, icon_button, tooltip, tooltip_body, truncated_label},
 };
 use fief_core::{
@@ -76,6 +76,7 @@ impl MeasuredLabel {
 pub(super) struct StatusLabels {
     cwd: Option<(PathBuf, String)>,
     branch: Option<(GitHead, String)>,
+    program: Option<MeasuredLabel>,
     model: Option<MeasuredLabel>,
     effort: Option<MeasuredLabel>,
     context_input: Option<(u64, Option<u64>)>,
@@ -162,8 +163,10 @@ impl Root {
                     .flex_shrink_0(),
             );
         }
+        let program = session.and_then(|info| info.agent_program.zip(info.process.as_deref()));
+        MeasuredLabel::sync(&mut labels.program, program.map(|(_, name)| name), window);
         let agent = session.and_then(|info| info.agent.as_ref());
-        let has_agent = agent.is_some();
+        let has_agent = agent.is_some() || program.is_some();
         let last_response_unix_ms = agent.and_then(|agent| agent.last_response_unix_ms);
         let model = agent.and_then(|a| a.model.as_deref());
         if labels.model.as_ref().map(|label| label.text.as_str()) != model {
@@ -184,10 +187,12 @@ impl Root {
             labels.context = context_input
                 .map(|(tokens, size)| MeasuredLabel::new(context_label(tokens, size), window));
         }
+        let program = program.map(|(agent, _)| agent).zip(labels.program.as_ref());
         let model = labels.model.as_ref();
         let effort = labels.effort.as_ref();
         let context = labels.context.as_ref();
         let agent_width = [
+            program.map(|(_, label)| label.width + icon_and_gap),
             model.map(|label| label.width + icon_and_gap),
             effort.map(|label| label.width),
             context.map(|label| label.width + icon_and_gap),
@@ -264,11 +269,22 @@ impl Root {
         let agent = has_agent.then(|| {
             div()
                 .flex()
-                .flex_shrink_0()
+                .min_w_0()
                 .items_center()
                 .gap(gap)
+                .when_some(program, |group, (agent, program)| {
+                    group.child(
+                        status_item(agent_icon(agent), program.text.clone(), theme)
+                            .debug_selector(|| "status-program".into())
+                            .flex_shrink_0(),
+                    )
+                })
                 .when_some(model, |group, model| {
-                    group.child(status_item(Icon::Bot, model.text.clone(), theme).flex_shrink_0())
+                    group.child(
+                        status_item(Icon::Bot, model.text.clone(), theme)
+                            .debug_selector(|| "status-model".into())
+                            .min_w_0(),
+                    )
                 })
                 .when_some(effort, |group, effort| {
                     let effort = effort.text.clone();

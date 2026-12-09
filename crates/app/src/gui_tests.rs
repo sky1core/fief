@@ -2981,6 +2981,39 @@ fn status_line_controls_toggle_sidebar_and_floating_pane(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn pane_focus_keys_include_the_visible_floating_pane_last(cx: &mut TestAppContext) {
+    let first = session("first");
+    let second = session("second");
+    let mut gui = Gui::with_split(cx, &first, &second);
+    gui.click("status-floating");
+    gui.bounds("floating-pane");
+    let focused = |gui: &mut Gui| {
+        gui.window.update(|window, cx| {
+            let root = window.root::<Root>().unwrap().unwrap();
+            [1, 2, 3].into_iter().find(|id| {
+                let pane = root.read(cx).pane_terminal(PaneId(*id)).read(cx);
+                gpui::Focusable::focus_handle(pane, cx).is_focused(window)
+            })
+        })
+    };
+    assert_eq!(focused(&mut gui), Some(3));
+    for (keys, pane) in [("cmd-]", 1), ("cmd-]", 2), ("cmd-]", 3), ("cmd-[", 2)] {
+        gui.window.simulate_keystrokes(keys);
+        gui.refresh();
+        assert_eq!(focused(&mut gui), Some(pane), "after {keys}");
+    }
+
+    gui.click("status-floating");
+    assert!(gui.window.debug_bounds("floating-pane").is_none());
+    gui.window.simulate_keystrokes("cmd-]");
+    gui.refresh();
+    assert_eq!(focused(&mut gui), Some(1));
+    gui.window.simulate_keystrokes("cmd-[");
+    gui.refresh();
+    assert_eq!(focused(&mut gui), Some(2));
+}
+
+#[gpui::test]
 fn floating_tab_bar_controls_share_the_top_row(cx: &mut TestAppContext) {
     let mut gui = Gui::with_tabs(cx, &[session("main")]);
     gui.click("status-floating");
@@ -3182,6 +3215,7 @@ fn tab_list_attention_follows_a_hidden_tab_and_menu_selection_reveals_it(cx: &mu
     let mut sessions = ["one", "two", "three", "four", "five", "six"].map(session);
     sessions[4].cwd = Some("/gui/repo1".into());
     sessions[4].process = Some("claude".into());
+    sessions[4].agent_program = Some(AgentProgram::Claude);
     sessions[5].cwd = Some("/gui/repo1".into());
     sessions[5].process = Some("codex".into());
     let mut gui = Gui::with_tabs(cx, &sessions);
@@ -3232,12 +3266,13 @@ fn tab_list_attention_follows_a_hidden_tab_and_menu_selection_reveals_it(cx: &mu
         previous = bounds.center().y;
     }
     for (item, label) in [
-        ("tab-list-item-5", "label-claude"),
+        ("tab-list-item-5", "tab-list-agent-5"),
         ("tab-list-item-6", "label-codex"),
         ("tab-list-item-6", "label-repo1"),
     ] {
         assert!(gui.bounds(item).contains(&gui.bounds(label).center()));
     }
+    assert!(gui.window.debug_bounds("label-claude").is_none());
     gui.bounds("tab-list-active-1");
     gui.bounds("tab-list-status-6");
     assert!(gui.window.debug_bounds("tab-list-active-6").is_none());
@@ -4137,6 +4172,8 @@ fn status_line_hides_disk_space_to_keep_agent_info_visible(cx: &mut TestAppConte
     let folder = folders.0.join("created-later");
     let mut first = session("first");
     first.cwd = Some(folder.clone());
+    first.process = Some("claude-alt".into());
+    first.agent_program = Some(AgentProgram::Claude);
     first.agent = Some(AgentStatus {
         model: Some("Claude Opus 4.6 Extended".into()),
         effort: Some("high".into()),
@@ -4150,15 +4187,28 @@ fn status_line_hides_disk_space_to_keep_agent_info_visible(cx: &mut TestAppConte
 
     let selectors = [
         "status-sidebar",
-        "label-Claude Opus 4.6 Extended",
+        "status-program",
+        "status-model",
         "label-high",
         "label-525k (53%)",
         "status-floating",
     ];
     let bounds = selectors.map(|selector| gui.bounds(selector));
     assert!(
-        bounds[3].right() <= bounds[4].left() - px(12.),
+        bounds
+            .windows(2)
+            .all(|pair| pair[0].right() <= pair[1].left()),
         "{bounds:?}"
+    );
+    assert!(
+        bounds[4].right() <= bounds[5].left() - px(12.),
+        "{bounds:?}"
+    );
+    assert!(bounds[1].contains(&gui.bounds("label-claude-alt").center()));
+    assert!(
+        gui.window
+            .debug_bounds("label-Claude Opus 4.6 Extended")
+            .is_none()
     );
     assert!(gui.window.debug_bounds("status-disk-space").is_none());
 
@@ -4169,6 +4219,7 @@ fn status_line_hides_disk_space_to_keep_agent_info_visible(cx: &mut TestAppConte
 
     gui.window.simulate_resize(size(px(1200.), px(720.)));
     gui.refresh();
+    gui.bounds("label-Claude Opus 4.6 Extended");
     let disk_space = gui.bounds("status-disk-space");
     assert!(gui.bounds("label-525k (53%)").right() <= disk_space.left());
     assert!(disk_space.right() <= gui.bounds("status-floating").left());
@@ -4369,6 +4420,62 @@ fn sidebar_shows_agent_icons_and_conversation_titles_in_place_of_program_names(
     }
     let editor = gui.bounds("session-editor");
     assert!(editor.contains(&gui.bounds("label-vim").center()));
+}
+
+#[gpui::test]
+fn agent_tabs_draw_the_program_icon_and_the_status_line_names_the_launched_command(
+    cx: &mut TestAppContext,
+) {
+    let mut claude = session("first");
+    claude.process = Some("claude-alt".into());
+    claude.agent_program = Some(AgentProgram::Claude);
+    let mut codex = session("second");
+    codex.process = Some("codex".into());
+    codex.agent_program = Some(AgentProgram::Codex);
+    let mut editor = session("third");
+    editor.process = Some("vim".into());
+    let mut gui = Gui::with_tabs(cx, &[claude, codex, editor]);
+    let status_line = gui.bounds("status-line");
+    for (tab, label, icon, command) in [
+        ("tab-1", "label-first", "tab-agent-1", "label-claude-alt"),
+        ("tab-2", "label-second", "tab-agent-2", "label-codex"),
+    ] {
+        gui.click(tab);
+        let tab = gui.bounds(tab);
+        let label = gui.bounds(label);
+        let icon = gui.bounds(icon);
+        assert!(icon.is_contained_within(&tab));
+        assert!(label.right() <= icon.left());
+        let program = gui.bounds("status-program");
+        let command = gui.bounds(command);
+        assert!(program.is_contained_within(&status_line));
+        assert!(program.contains(&command.center()));
+        assert!(!tab.intersects(&command));
+    }
+    gui.click("tab-3");
+    assert!(
+        gui.bounds("tab-3")
+            .contains(&gui.bounds("label-vim").center())
+    );
+    assert!(gui.window.debug_bounds("tab-agent-3").is_none());
+    assert!(gui.window.debug_bounds("status-program").is_none());
+
+    let from = gui.bounds("tab-1").origin + point(px(4.), px(4.));
+    gui.window
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    gui.window.simulate_mouse_move(
+        from + point(px(40.), px(200.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    gui.refresh();
+    let preview = gui.bounds("tab-drag-preview");
+    assert!(
+        gui.bounds("tab-drag-preview-agent")
+            .is_contained_within(&preview)
+    );
+    assert!(preview.contains(&gui.bounds("label-first").center()));
+    assert!(gui.window.debug_bounds("label-claude-alt").is_none());
 }
 
 #[gpui::test]

@@ -1,3 +1,4 @@
+use fief_core::protocol::AgentProgram;
 use gpui::{AssetSource, Pixels, SharedString, Styled, Svg, svg};
 use std::borrow::Cow;
 
@@ -67,6 +68,13 @@ embedded_icons! {
     Error => "circle-x",
     Bell => "bell",
     Square => "square",
+}
+
+pub(super) fn agent_icon(program: AgentProgram) -> Icon {
+    match program {
+        AgentProgram::Claude => Icon::Claude,
+        AgentProgram::Codex => Icon::Codex,
+    }
 }
 
 pub(super) fn icon(icon: Icon, size: Pixels, color: u32) -> Svg {
