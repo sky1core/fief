@@ -96,6 +96,7 @@ enum PlatformCall {
 struct RecordingPlatform(
     RefCell<Vec<PlatformCall>>,
     #[cfg(target_os = "macos")] Arc<std::sync::Mutex<Vec<PlatformCall>>>,
+    #[cfg(target_os = "macos")] Vec<String>,
 );
 
 impl Platform for RecordingPlatform {
@@ -118,7 +119,7 @@ impl Platform for RecordingPlatform {
 
     #[cfg(target_os = "macos")]
     fn fixed_pitch_families(&self) -> Vec<String> {
-        Vec::new()
+        self.2.clone()
     }
 
     #[cfg(target_os = "macos")]
@@ -4885,7 +4886,7 @@ fn sidebar_without_status_reserves_no_space_for_the_close_button_and_mutes_unass
 }
 
 #[gpui::test]
-fn copies_the_agent_session_id_from_sidebar_and_tab_only_when_known(cx: &mut TestAppContext) {
+fn copies_the_agent_session_id_from_sidebar_tab_and_pane_only_when_known(cx: &mut TestAppContext) {
     const ITEM: &str = "context-menu-Copy Session ID";
     const CLAUDE_ID: &str = "2e8280d4-e4f2-467c-87db-b704871ea088";
     const CODEX_ID: &str = "2a3933ac-95ea-4c01-83bc-dc93ff7e844e";
@@ -4905,15 +4906,16 @@ fn copies_the_agent_session_id_from_sidebar_and_tab_only_when_known(cx: &mut Tes
     assert!(gui.window.debug_bounds(ITEM).is_none());
     gui.window.simulate_keystrokes("escape");
     gui.refresh();
+    let body = gui.bounds("pane-body-1").center();
+    gui.secondary_click(body);
+    gui.bounds("context-menu-Copy");
+    assert!(gui.window.debug_bounds(ITEM).is_none());
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
 
     claude.agent_session_id = Some(CLAUDE_ID.into());
     gui.feed(HostMessage::SessionChanged(Box::new(claude)));
-    for (selector, id) in [
-        ("session-claude", CLAUDE_ID),
-        ("tab-1", CLAUDE_ID),
-        ("session-codex", CODEX_ID),
-        ("tab-2", CODEX_ID),
-    ] {
+    let copy_from = |gui: &mut Gui, selector: &'static str, id: &str| {
         let anchor = gui.bounds(selector).center();
         gui.secondary_click(anchor);
         gui.click(ITEM);
@@ -4922,7 +4924,29 @@ fn copies_the_agent_session_id_from_sidebar_and_tab_only_when_known(cx: &mut Tes
             Some(id.into())
         );
         assert!(gui.window.debug_bounds("context-menu").is_none());
+    };
+    for (selector, id) in [
+        ("session-claude", CLAUDE_ID),
+        ("tab-1", CLAUDE_ID),
+        ("session-codex", CODEX_ID),
+        ("tab-2", CODEX_ID),
+        ("pane-body-1", CLAUDE_ID),
+    ] {
+        copy_from(&mut gui, selector, id);
     }
+    gui.click("tab-2");
+    copy_from(&mut gui, "pane-body-1", CODEX_ID);
+
+    gui.secondary_click(body);
+    gui.bounds(ITEM);
+    codex.agent_session_id = None;
+    gui.feed(HostMessage::SessionChanged(Box::new(codex.clone())));
+    gui.bounds("context-menu-Copy");
+    assert!(gui.window.debug_bounds(ITEM).is_none());
+    gui.window.simulate_keystrokes("escape");
+    gui.refresh();
+    codex.agent_session_id = Some(CODEX_ID.into());
+    gui.feed(HostMessage::SessionChanged(Box::new(codex.clone())));
 
     let row = gui.bounds("session-codex").center();
     gui.window.simulate_mouse_move(row, None, Modifiers::none());
@@ -9034,6 +9058,10 @@ impl PlatformAtlas for PaintTrackingAtlas {
     fn texture_bytes(&self, _: AtlasTextureId) -> usize {
         0
     }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        true
+    }
 }
 
 impl PlatformHeadlessRenderer for QuadCapture {
@@ -9073,6 +9101,10 @@ impl PlatformAtlas for NoSprites {
 
     fn texture_bytes(&self, _: AtlasTextureId) -> usize {
         0
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        false
     }
 }
 
@@ -9936,55 +9968,65 @@ fn system_quit_saves_final_info_and_keeps_the_last_confirmed_unreported_tab(
     );
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn xcode_cache(
+    home: &std::path::Path,
+    project: &str,
+    modified: std::time::SystemTime,
+) -> PathBuf {
+    let cache = home
+        .join("Library/Developer/Xcode/DerivedData")
+        .join(project);
+    fs::create_dir_all(&cache).unwrap();
+    let plist = cache.join("info.plist");
+    let workspace = home
+        .join("projects")
+        .join(project)
+        .join("Project.xcworkspace");
+    fs::write(
+        &plist,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>LastAccessedDate</key><date>2000-01-01T00:00:00Z</date>
+<key>WorkspacePath</key><string>{}</string>
+</dict></plist>"#,
+            workspace
+                .to_str()
+                .unwrap()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+        ),
+    )
+    .unwrap();
+    for path in [&plist, &cache] {
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    cache
+}
+
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_repository(
     cx: &mut TestAppContext,
 ) {
     use fief_external::developer_caches::CacheTools;
-    use std::{fs::FileTimes, time::SystemTime};
-
-    const ARTIFACT: &str = "debug/artifact";
+    use fief_model::cleanup_period::{CleanupPeriod, PeriodUnit};
+    use std::{num::NonZeroU32, time::SystemTime};
 
     let state = StateDir::new();
     let home = state.0.canonicalize().unwrap();
-    let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
-    let make_target = |project: &str| {
-        let project = home.join(project);
-        let target = project.join("target");
-        let profile = target.join("debug");
-        fs::create_dir_all(&profile).unwrap();
-        for (name, contents) in [
-            (
-                "CACHEDIR.TAG",
-                "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
-            ),
-            (".rustc_info.json", "{}"),
-            ("debug/.cargo-lock", ""),
-            ("debug/.cargo-build-lock", ""),
-            (ARTIFACT, "cache"),
-        ] {
-            let path = target.join(name);
-            fs::write(&path, contents).unwrap();
-            fs::File::open(path)
-                .unwrap()
-                .set_times(FileTimes::new().set_accessed(old).set_modified(old))
-                .unwrap();
-        }
-        for dir in [&profile, &target] {
-            fs::File::open(dir).unwrap().set_modified(old).unwrap();
-        }
-        target
-    };
-    let chosen = make_target("a");
-    let other = make_target("b");
-    let recent = make_target("c");
-    fs::File::open(recent.join(".rustc_info.json"))
-        .unwrap()
-        .set_times(FileTimes::new().set_accessed(SystemTime::now()))
-        .unwrap();
-    let project = chosen.parent().unwrap();
+    let now = SystemTime::now();
+    let old = now - Duration::from_secs(3 * 3_600);
+    let chosen = xcode_cache(&home, "a", old);
+    let other = xcode_cache(&home, "b", old);
+    let recent = xcode_cache(&home, "c", now);
+    let project = home.join("projects/a");
     let source = project.join("src");
-    fs::create_dir(&source).unwrap();
+    fs::create_dir_all(&source).unwrap();
     fs::create_dir(project.join(".git")).unwrap();
     let mut session = session("cache-cleanup");
     session.cwd = Some(source);
@@ -9994,11 +10036,11 @@ fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_reposit
     let (connect_host, host) = MemoryHost::pair();
     let main = open_main_window(cx, &state, false, connect_host);
     cx.update(|cx| {
-        cx.global_mut::<SettingsGlobal>()
-            .0
-            .caches
-            .search_folders
-            .push(home.clone());
+        let caches = &mut cx.global_mut::<SettingsGlobal>().0.caches;
+        caches.period = CleanupPeriod {
+            count: NonZeroU32::new(2).unwrap(),
+            unit: PeriodUnit::Hours,
+        };
         crate::developer_caches::initialize(main, CacheTools::new(home, Vec::new()), cx);
     });
     let main_window: AnyWindowHandle = main.into();
@@ -10035,10 +10077,10 @@ fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_reposit
         .pending_prompt()
         .expect("cache deletion confirmation");
     assert_eq!(title, "Delete 1 selected cache item?");
-    assert!(chosen.join(ARTIFACT).is_file());
+    assert!(chosen.join("info.plist").is_file());
     window.simulate_prompt_answer("Cancel");
     frame(&mut window);
-    assert!(chosen.join(ARTIFACT).is_file());
+    assert!(chosen.join("info.plist").is_file());
 
     click(&mut window, "delete-caches");
     let mut inside_cache = session.clone();
@@ -10047,10 +10089,9 @@ fn review_caches_deletes_the_confirmed_old_cache_with_an_open_tab_in_its_reposit
     frame(&mut window);
     window.simulate_prompt_answer("Delete");
     frame(&mut window);
-    assert!(!chosen.join(ARTIFACT).exists());
-    assert!(chosen.join("debug/.cargo-lock").is_file());
-    assert!(other.join(ARTIFACT).is_file());
-    assert!(recent.join(ARTIFACT).is_file());
+    assert!(!chosen.exists());
+    assert!(other.join("info.plist").is_file());
+    assert!(recent.join("info.plist").is_file());
     assert!(window.debug_bounds("cache-row-1").is_none());
     assert!(window.debug_bounds("cache-row-0").is_some());
 }
@@ -10186,9 +10227,9 @@ fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppCont
         settings
     };
     assert!(load().caches.automatic);
-    let weeks = |count| fief_model::trash::TrashPeriod {
+    let weeks = |count| fief_model::cleanup_period::CleanupPeriod {
         count: std::num::NonZeroU32::new(count).unwrap(),
-        unit: fief_model::trash::TrashUnit::Weeks,
+        unit: fief_model::cleanup_period::PeriodUnit::Weeks,
     };
     click(&mut cache, "trash-period-Weeks");
     assert_eq!(load().trash.period, weeks(30));
@@ -10215,6 +10256,68 @@ fn cache_window_edits_the_shared_automatic_cleanup_settings(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn settings_saves_the_cache_count_and_units_and_ignores_invalid_counts(cx: &mut TestAppContext) {
+    use fief_model::cleanup_period::{CleanupPeriod, PeriodUnit};
+    use std::num::NonZeroU32;
+
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    open_main_window(cx, &state, false, connect_host);
+    let handle = open_settings_window(cx);
+    let mut settings = VisualTestContext::from_window(handle, cx);
+    scroll_settings_to_bottom(&mut settings);
+    let frame = |settings: &mut VisualTestContext| {
+        settings.run_until_parked();
+        settings.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    let click = |settings: &mut VisualTestContext, selector| {
+        let point = settings.debug_bounds(selector).unwrap().center();
+        settings.simulate_mouse_move(point, None, Modifiers::none());
+        settings.simulate_click(point, Modifiers::none());
+        frame(settings);
+    };
+    let load = || {
+        let Loaded::Saved(settings) = Settings::load(&state.0.join("settings.json")).unwrap()
+        else {
+            panic!("the cache period should be saved to settings.json");
+        };
+        settings
+    };
+    let period = |count, unit| CleanupPeriod {
+        count: NonZeroU32::new(count).unwrap(),
+        unit,
+    };
+    click(&mut settings, "cache-period-Hours");
+    assert_eq!(load().caches.period, period(7, PeriodUnit::Hours));
+    click(&mut settings, "cache-period-count");
+    settings.simulate_keystrokes("cmd-a backspace");
+    frame(&mut settings);
+    assert_eq!(load().caches.period, period(7, PeriodUnit::Hours));
+    for invalid in ["0", "abc"] {
+        settings.simulate_keystrokes("cmd-a");
+        settings.simulate_input(invalid);
+        frame(&mut settings);
+        assert_eq!(load().caches.period, period(7, PeriodUnit::Hours));
+    }
+    click(&mut settings, "cache-period-Weeks");
+    assert_eq!(load().caches.period, period(7, PeriodUnit::Hours));
+    click(&mut settings, "cache-period-count");
+    settings.simulate_keystrokes("cmd-a");
+    settings.simulate_input("12");
+    frame(&mut settings);
+    assert_eq!(load().caches.period, period(12, PeriodUnit::Weeks));
+    for (selector, unit) in [
+        ("cache-period-Months", PeriodUnit::Months),
+        ("cache-period-Years", PeriodUnit::Years),
+        ("cache-period-Days", PeriodUnit::Days),
+    ] {
+        click(&mut settings, selector);
+        assert_eq!(load().caches.period, period(12, unit));
+    }
+    assert_eq!(load().trash, fief_model::trash::TrashSettings::default());
+}
+
+#[gpui::test]
 fn enabling_automatic_trash_empty_needs_a_valid_period(cx: &mut TestAppContext) {
     let state = StateDir::new();
     let (connect_host, _host) = MemoryHost::pair();
@@ -10238,9 +10341,9 @@ fn enabling_automatic_trash_empty_needs_a_valid_period(cx: &mut TestAppContext) 
 
     let weeks = |count| fief_model::trash::TrashSettings {
         automatic: false,
-        period: fief_model::trash::TrashPeriod {
+        period: fief_model::cleanup_period::CleanupPeriod {
             count: std::num::NonZeroU32::new(count).unwrap(),
-            unit: fief_model::trash::TrashUnit::Weeks,
+            unit: fief_model::cleanup_period::PeriodUnit::Weeks,
         },
     };
     click(&mut settings, "trash-period-Weeks");
@@ -10263,7 +10366,10 @@ fn enabling_automatic_trash_empty_needs_a_valid_period(cx: &mut TestAppContext) 
     assert_eq!(current(&mut settings), saved.trash);
     assert!(saved.trash.automatic);
     assert_eq!(saved.trash.period.count.get(), 12);
-    assert_eq!(saved.trash.period.unit, fief_model::trash::TrashUnit::Weeks);
+    assert_eq!(
+        saved.trash.period.unit,
+        fief_model::cleanup_period::PeriodUnit::Weeks
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -10397,6 +10503,131 @@ fn scroll_settings_to_bottom(settings: &mut VisualTestContext) {
     settings.update(|window, cx| window.simulate_next_frame(cx));
 }
 
+#[gpui::test]
+fn settings_scrollbar_follows_the_scroll_position_and_scrolls_the_settings(
+    cx: &mut TestAppContext,
+) {
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    open_main_window(cx, &state, false, connect_host);
+    let handle = open_settings_window(cx);
+    let mut settings = VisualTestContext::from_window(handle, cx);
+    let none = Modifiers::none();
+    let frame = |settings: &mut VisualTestContext| {
+        settings.run_until_parked();
+        settings.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    let position =
+        |settings: &mut VisualTestContext| settings.debug_bounds("option-as-meta").unwrap().top();
+    frame(&mut settings);
+    let top = position(&mut settings);
+    let bar = settings.debug_bounds("settings-scrollbar").unwrap();
+    let x = bar.center().x;
+
+    scroll_settings_to_bottom(&mut settings);
+    let bottom = position(&mut settings);
+    assert!(bottom < top);
+
+    let above_thumb = point(x, bar.top() + px(2.));
+    settings.simulate_mouse_move(above_thumb, None, none);
+    settings.simulate_click(above_thumb, none);
+    frame(&mut settings);
+    assert_eq!(position(&mut settings), (bottom + bar.size.height).min(top));
+
+    settings.simulate_event(ScrollEvent {
+        position: point(px(10.), px(100.)),
+        delta: ScrollDelta::Lines(point(0., 200.)),
+        modifiers: none,
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    frame(&mut settings);
+    assert_eq!(position(&mut settings), top);
+
+    let on_thumb = point(x, bar.top() + px(2.));
+    settings.simulate_mouse_move(point(x, bar.center().y), None, none);
+    settings.simulate_mouse_move(on_thumb, None, none);
+    settings.simulate_mouse_down(on_thumb, MouseButton::Left, none);
+    settings.simulate_mouse_move(
+        point(px(10.), bar.bottom() + px(50.)),
+        MouseButton::Left,
+        none,
+    );
+    frame(&mut settings);
+    assert_eq!(position(&mut settings), bottom);
+    settings.simulate_mouse_move(point(x, bar.top() - px(50.)), MouseButton::Left, none);
+    frame(&mut settings);
+    assert_eq!(position(&mut settings), top);
+    settings.simulate_mouse_up(point(x, bar.top() - px(50.)), MouseButton::Left, none);
+    settings.simulate_mouse_move(point(x, bar.bottom()), None, none);
+    frame(&mut settings);
+    assert_eq!(position(&mut settings), top);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn font_list_scrollbar_scrolls_the_font_list(cx: &mut TestAppContext) {
+    const FAMILIES: [&str; 12] = [
+        "Helvetica",
+        "Times",
+        "Arial",
+        "Georgia",
+        "Verdana",
+        "Menlo",
+        "Monaco",
+        "Courier",
+        "Courier New",
+        "Andale Mono",
+        "Futura",
+        "Optima",
+    ];
+    let mut cx = TestAppContext::build_with_text_system(
+        cx.dispatcher.clone(),
+        cx.test_function_name(),
+        settings::tests::mac_text_system(),
+    );
+    let state = StateDir::new();
+    let (connect_host, _host) = MemoryHost::pair();
+    open_main_window(&mut cx, &state, false, connect_host);
+    cx.update(|cx| {
+        cx.set_global(AppPlatform(Rc::new(RecordingPlatform(
+            RefCell::default(),
+            Arc::default(),
+            FAMILIES.map(str::to_owned).to_vec(),
+        ))))
+    });
+    let handle = open_settings_window(&mut cx);
+    let mut settings = VisualTestContext::from_window(handle, &cx);
+    let none = Modifiers::none();
+    let frame = |settings: &mut VisualTestContext| {
+        settings.run_until_parked();
+        settings.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    frame(&mut settings);
+    let bar = settings.debug_bounds("font-list-scrollbar").unwrap();
+    let first = settings.debug_bounds("font-family-Helvetica").unwrap();
+    assert!(first.right() <= bar.left());
+    assert!(settings.debug_bounds("font-family-Optima").is_none());
+
+    let on_thumb = point(bar.center().x, bar.top() + px(2.));
+    settings.simulate_mouse_move(on_thumb, None, none);
+    settings.simulate_mouse_down(on_thumb, MouseButton::Left, none);
+    settings.simulate_mouse_move(
+        point(on_thumb.x, bar.bottom() + px(50.)),
+        MouseButton::Left,
+        none,
+    );
+    frame(&mut settings);
+    settings.simulate_mouse_up(
+        point(on_thumb.x, bar.bottom() + px(50.)),
+        MouseButton::Left,
+        none,
+    );
+    assert!(settings.debug_bounds("font-family-Helvetica").is_none());
+    let last = settings.debug_bounds("font-family-Optima").unwrap();
+    assert_eq!(last.bottom(), bar.bottom());
+}
+
 #[cfg(target_os = "macos")]
 fn click_full_disk_access_settings(view: &mut VisualTestContext) {
     view.run_until_parked();
@@ -10488,7 +10719,7 @@ fn trash_is_emptied_only_without_trash_settings_open_and_five_minutes_after_a_ch
     cx.run_until_parked();
     assert_eq!(
         cx.update(|cx| cx.global::<SettingsGlobal>().0.trash.period.unit),
-        fief_model::trash::TrashUnit::Weeks
+        fief_model::cleanup_period::PeriodUnit::Weeks
     );
     close(cx, settings);
     advance(cx, 4 * 60);

@@ -15,6 +15,8 @@ pub mod macos_locale;
 #[cfg(target_os = "macos")]
 pub mod macos_login_session;
 #[cfg(target_os = "macos")]
+pub mod macos_mounts;
+#[cfg(target_os = "macos")]
 pub mod macos_process;
 pub mod notifications;
 pub mod process_terminal;

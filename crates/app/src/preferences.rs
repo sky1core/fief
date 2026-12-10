@@ -1,41 +1,44 @@
-use fief_model::settings::Settings;
+use fief_model::{cleanup_period::CleanupPeriod, settings::Settings};
 use gpui::{App, Global};
 use std::{
     io,
-    num::NonZeroU32,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
 pub(crate) struct SettingsGlobal(
     pub(crate) Settings,
     pub(crate) Option<PathBuf>,
-    Arc<Mutex<u64>>,
-    Arc<AtomicU32>,
+    Arc<Mutex<SettingsRevision>>,
 );
+
+struct SettingsRevision {
+    number: u64,
+    automatic_period: Option<CleanupPeriod>,
+}
 
 impl Global for SettingsGlobal {}
 
 impl SettingsGlobal {
     pub(crate) fn new(settings: Settings, path: Option<PathBuf>) -> Self {
-        let days = automatic_cache_days(&settings);
-        Self(
-            settings,
-            path,
-            Arc::new(Mutex::new(0)),
-            Arc::new(AtomicU32::new(days)),
-        )
+        let revision = SettingsRevision {
+            number: 0,
+            automatic_period: automatic_cache_period(&settings),
+        };
+        Self(settings, path, Arc::new(Mutex::new(revision)))
     }
 
-    pub(crate) fn cache_cleanup_days(
+    pub(crate) fn cache_cleanup_period(
         &self,
-    ) -> impl Fn() -> Option<NonZeroU32> + Clone + Send + use<> {
-        let days = self.3.clone();
-        move || NonZeroU32::new(days.load(Ordering::Relaxed))
+    ) -> impl Fn() -> Option<CleanupPeriod> + Clone + Send + use<> {
+        let revision = self.2.clone();
+        move || {
+            revision
+                .lock()
+                .expect("settings save lock was poisoned")
+                .automatic_period
+        }
     }
 
     pub(crate) fn save_change(&self, change: impl FnOnce(&mut Settings)) -> io::Result<Self> {
@@ -44,10 +47,9 @@ impl SettingsGlobal {
             .lock()
             .map_err(|_| io::Error::other("settings save lock was poisoned"))?;
         let saved = self.0.save_change(self.1.as_deref(), change)?;
-        *revision += 1;
-        self.3
-            .store(automatic_cache_days(&saved), Ordering::Relaxed);
-        Ok(Self(saved, self.1.clone(), self.2.clone(), self.3.clone()))
+        revision.number += 1;
+        revision.automatic_period = automatic_cache_period(&saved);
+        Ok(Self(saved, self.1.clone(), self.2.clone()))
     }
 
     pub(crate) fn record_cache_run(
@@ -58,14 +60,15 @@ impl SettingsGlobal {
         let settings = self.0.clone();
         let path = self.1.clone();
         let revision = self.2.clone();
-        let expected = *revision
+        let expected = revision
             .lock()
-            .map_err(|_| io::Error::other("settings save lock was poisoned"))?;
+            .map_err(|_| io::Error::other("settings save lock was poisoned"))?
+            .number;
         Ok(move || {
             let revision = revision
                 .lock()
                 .map_err(|_| io::Error::other("settings save lock was poisoned"))?;
-            if *revision == expected {
+            if revision.number == expected {
                 settings.save_change(path.as_deref(), |_| {})?;
             }
             Ok(())
@@ -73,12 +76,8 @@ impl SettingsGlobal {
     }
 }
 
-fn automatic_cache_days(settings: &Settings) -> u32 {
-    if settings.caches.automatic {
-        settings.caches.days.get()
-    } else {
-        0
-    }
+fn automatic_cache_period(settings: &Settings) -> Option<CleanupPeriod> {
+    settings.caches.automatic.then_some(settings.caches.period)
 }
 
 pub(super) fn save_change(change: impl FnOnce(&mut Settings), cx: &mut App) -> Result<(), String> {

@@ -22,7 +22,7 @@ impl ContextMenuTarget {
 
     pub fn session<'a>(&'a self, workspace: &'a Workspace) -> Option<&'a SessionId> {
         match self {
-            Self::Pane(_) => None,
+            Self::Pane(pane) => Some(&workspace.pane(*pane)?.active_tab().session),
             Self::Tab(pane, tab) => workspace
                 .pane(*pane)?
                 .tabs()
@@ -37,6 +37,7 @@ impl ContextMenuTarget {
         match self {
             Self::Pane(pane) => TargetKind::Pane {
                 can_split: !workspace.is_floating(*pane),
+                has_session_id,
             },
             Self::Tab(..) => TargetKind::Tab { has_session_id },
             Self::Session(_) => TargetKind::Session { has_session_id },
@@ -71,9 +72,16 @@ impl ClipboardKind {
 
 #[derive(Clone, Copy)]
 pub enum TargetKind {
-    Pane { can_split: bool },
-    Tab { has_session_id: bool },
-    Session { has_session_id: bool },
+    Pane {
+        can_split: bool,
+        has_session_id: bool,
+    },
+    Tab {
+        has_session_id: bool,
+    },
+    Session {
+        has_session_id: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,21 +126,30 @@ pub fn menu_items(
     };
     let copy_id = || item("Copy Session ID", CopySessionId, true);
     match target {
-        TargetKind::Pane { can_split } => vec![
-            item("Copy", Copy, attached),
-            item("Paste", Paste, attached && can_paste),
-            item("Select All", SelectAll, attached),
-            Item::Separator,
-            item("Find…", Find, attached),
-            item("Clear Buffer", ClearBuffer, attached && !alternate_screen),
-            Item::Separator,
-            item("New Tab", NewTab, true),
-            item("Split Right", SplitRight, can_split),
-            item("Split Down", SplitDown, can_split),
-            Item::Separator,
-            item("Close Tab", CloseTab, true),
-            item("Close Pane", ClosePane, true),
-        ],
+        TargetKind::Pane {
+            can_split,
+            has_session_id,
+        } => {
+            let mut items = vec![item("Copy", Copy, attached)];
+            if has_session_id {
+                items.push(copy_id());
+            }
+            items.extend([
+                item("Paste", Paste, attached && can_paste),
+                item("Select All", SelectAll, attached),
+                Item::Separator,
+                item("Find…", Find, attached),
+                item("Clear Buffer", ClearBuffer, attached && !alternate_screen),
+                Item::Separator,
+                item("New Tab", NewTab, true),
+                item("Split Right", SplitRight, can_split),
+                item("Split Down", SplitDown, can_split),
+                Item::Separator,
+                item("Close Tab", CloseTab, true),
+                item("Close Pane", ClosePane, true),
+            ]);
+            items
+        }
         TargetKind::Tab { has_session_id } => {
             let mut items = vec![item("Rename Tab…", RenameTab, true)];
             if has_session_id {
@@ -175,7 +192,10 @@ mod tests {
 
         assert_eq!(
             enabled(menu_items(
-                TargetKind::Pane { can_split: true },
+                TargetKind::Pane {
+                    can_split: true,
+                    has_session_id: false
+                },
                 false,
                 true,
                 false,
@@ -185,7 +205,10 @@ mod tests {
         );
         assert_eq!(
             enabled(menu_items(
-                TargetKind::Pane { can_split: true },
+                TargetKind::Pane {
+                    can_split: true,
+                    has_session_id: false
+                },
                 true,
                 true,
                 false,
@@ -212,7 +235,10 @@ mod tests {
 
         assert_eq!(
             enabled(menu_items(
-                TargetKind::Pane { can_split: true },
+                TargetKind::Pane {
+                    can_split: true,
+                    has_session_id: false
+                },
                 true,
                 true,
                 true,
@@ -228,7 +254,10 @@ mod tests {
     fn pane_menu_allows_copy_with_an_empty_clipboard() {
         assert!(
             enabled(menu_items(
-                TargetKind::Pane { can_split: true },
+                TargetKind::Pane {
+                    can_split: true,
+                    has_session_id: false
+                },
                 true,
                 false,
                 false,
@@ -242,13 +271,54 @@ mod tests {
     fn pane_menu_disables_paste_without_pasteable_clipboard_content() {
         assert!(
             !enabled(menu_items(
-                TargetKind::Pane { can_split: true },
+                TargetKind::Pane {
+                    can_split: true,
+                    has_session_id: false
+                },
                 true,
                 false,
                 false,
                 2
             ))
             .contains(&Command::Paste)
+        );
+    }
+
+    #[test]
+    fn pane_menu_offers_the_session_id_only_when_known() {
+        use Command::*;
+
+        for attached in [false, true] {
+            assert_eq!(
+                enabled(menu_items(
+                    TargetKind::Pane {
+                        can_split: false,
+                        has_session_id: true
+                    },
+                    attached,
+                    false,
+                    false,
+                    1
+                ))[..2],
+                if attached {
+                    [Copy, CopySessionId]
+                } else {
+                    [CopySessionId, NewTab]
+                },
+            );
+        }
+        assert!(
+            !enabled(menu_items(
+                TargetKind::Pane {
+                    can_split: true,
+                    has_session_id: false
+                },
+                true,
+                true,
+                false,
+                1
+            ))
+            .contains(&CopySessionId)
         );
     }
 

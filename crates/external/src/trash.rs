@@ -1,17 +1,15 @@
 use crate::file_deletion::remove_open_directory;
+use crate::macos_mounts::{mount_path, mount_table};
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, openat, renameat_with, statat,
     unlinkat,
 };
 use std::{
-    ffi::{CStr, CString, OsStr},
+    ffi::{CStr, CString},
     fs::File,
     io,
-    mem::{MaybeUninit, size_of},
-    os::{
-        fd::{AsFd, AsRawFd},
-        unix::ffi::OsStrExt,
-    },
+    mem::MaybeUninit,
+    os::fd::{AsFd, AsRawFd},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -108,35 +106,8 @@ pub fn empty_trash(
     report
 }
 
-fn mount_table() -> io::Result<Vec<libc::statfs>> {
-    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    if count < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut capacity = count as usize + 1;
-    loop {
-        let mut mounts = vec![unsafe { std::mem::zeroed::<libc::statfs>() }; capacity];
-        let size =
-            i32::try_from(size_of::<libc::statfs>() * mounts.len()).map_err(io::Error::other)?;
-        let count = unsafe { libc::getfsstat(mounts.as_mut_ptr(), size, libc::MNT_NOWAIT) };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if (count as usize) < mounts.len() {
-            mounts.truncate(count as usize);
-            return Ok(mounts);
-        }
-        capacity *= 2;
-    }
-}
-
 fn is_local(mount: &libc::statfs) -> bool {
     mount.f_flags & libc::MNT_LOCAL as u32 != 0
-}
-
-fn mount_path(mount: &libc::statfs) -> &Path {
-    let name = unsafe { CStr::from_ptr(mount.f_mntonname.as_ptr()) };
-    Path::new(OsStr::from_bytes(name.to_bytes()))
 }
 
 fn mounted_at(folder: &File, mount: Option<&Path>) -> io::Result<bool> {
@@ -334,6 +305,7 @@ fn added_time(added: libc::timespec) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     use std::{
         fs,
         os::unix::fs::{PermissionsExt, symlink},

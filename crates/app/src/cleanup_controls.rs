@@ -7,7 +7,11 @@ use crate::{
     trash_cleanup,
     widgets::action_button,
 };
-use fief_model::trash::{TrashPeriod, TrashSettings, TrashUnit};
+use fief_model::{
+    cleanup_period::{CleanupPeriod, PeriodUnit},
+    settings::Settings,
+    trash::TrashSettings,
+};
 use gpui::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder,
@@ -31,27 +35,64 @@ pub(super) fn automatic_cache_checkbox<T: 'static>(
     )
 }
 
-pub(super) struct TrashControls {
+#[derive(Clone, Copy)]
+pub(super) enum PeriodSetting {
+    Cache,
+    Trash,
+}
+
+impl PeriodSetting {
+    fn read(self, settings: &Settings) -> CleanupPeriod {
+        match self {
+            Self::Cache => settings.caches.period,
+            Self::Trash => settings.trash.period,
+        }
+    }
+
+    fn write(self, settings: &mut Settings, period: CleanupPeriod) {
+        match self {
+            Self::Cache => settings.caches.period = period,
+            Self::Trash => settings.trash.period = period,
+        }
+    }
+
+    fn presentation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Cache => ("cache", "Period of inactivity"),
+            Self::Trash => ("trash", "Period"),
+        }
+    }
+}
+
+pub(super) struct PeriodControls {
+    setting: PeriodSetting,
     count: Entity<TextField>,
-    saved_period: TrashPeriod,
-    unit: TrashUnit,
+    saved_period: CleanupPeriod,
+    unit: PeriodUnit,
     error: Option<String>,
     _count_changes: Subscription,
     _settings_changes: Subscription,
 }
 
-impl TrashControls {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let saved_period = cx.global::<SettingsGlobal>().0.trash.period;
-        let count = cx
-            .new(|cx| TextField::new("Period", &saved_period.count.to_string(), None, window, cx));
+impl PeriodControls {
+    pub(super) fn new(setting: PeriodSetting, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let saved_period = setting.read(&cx.global::<SettingsGlobal>().0);
+        let count = cx.new(|cx| {
+            TextField::new(
+                setting.presentation().1,
+                &saved_period.count.to_string(),
+                None,
+                window,
+                cx,
+            )
+        });
         let count_changes = cx.subscribe(&count, |view, _, event, cx| {
             if matches!(event, TextFieldEvent::Changed) {
                 view.save_period(cx);
             }
         });
         let settings_changes = cx.observe_global::<SettingsGlobal>(|view, cx| {
-            let period = cx.global::<SettingsGlobal>().0.trash.period;
+            let period = view.setting.read(&cx.global::<SettingsGlobal>().0);
             if view.saved_period != period {
                 view.saved_period = period;
                 view.unit = period.unit;
@@ -64,13 +105,8 @@ impl TrashControls {
             }
             cx.notify();
         });
-        #[cfg(target_os = "macos")]
-        cx.observe_global::<trash_cleanup::TrashCleanup>(|_, cx| cx.notify())
-            .detach();
-        trash_cleanup::controls_opened(cx);
-        cx.on_release(|_, cx| trash_cleanup::controls_closed(cx))
-            .detach();
         Self {
+            setting,
             count,
             saved_period,
             unit: saved_period.unit,
@@ -82,24 +118,128 @@ impl TrashControls {
 
     fn save_period(&mut self, cx: &mut Context<Self>) {
         if let Some(period) = self.shown_period(cx)
-            && period != cx.global::<SettingsGlobal>().0.trash.period
+            && period != self.setting.read(&cx.global::<SettingsGlobal>().0)
         {
             self.error =
-                preferences::save_change(|settings| settings.trash.period = period, cx).err();
+                preferences::save_change(|settings| self.setting.write(settings, period), cx).err();
         }
         cx.notify();
     }
 
-    fn shown_period(&self, cx: &App) -> Option<TrashPeriod> {
+    fn shown_period(&self, cx: &App) -> Option<CleanupPeriod> {
         self.count
             .read(cx)
             .text()
             .parse::<NonZeroU32>()
             .ok()
-            .map(|count| TrashPeriod {
+            .map(|count| CleanupPeriod {
                 count,
                 unit: self.unit,
             })
+    }
+}
+
+impl Render for PeriodControls {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx);
+        let period = self.shown_period(cx);
+        let (id, label) = self.setting.presentation();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(label)
+                    .child(
+                        div()
+                            .debug_selector(|| format!("{id}-period-count"))
+                            .w(px(70.))
+                            .child(self.count.clone()),
+                    )
+                    .children(
+                        [
+                            (PeriodUnit::Hours, "Hours"),
+                            (PeriodUnit::Days, "Days"),
+                            (PeriodUnit::Weeks, "Weeks"),
+                            (PeriodUnit::Months, "Months"),
+                            (PeriodUnit::Years, "Years"),
+                        ]
+                        .map(|(unit, label)| {
+                            let selected = unit == self.unit;
+                            div()
+                                .id(format!("{id}-period-{label}"))
+                                .debug_selector(|| format!("{id}-period-{label}"))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(hsla(if selected {
+                                    theme.accent
+                                } else {
+                                    theme.border_strong
+                                }))
+                                .when(selected, |option| option.bg(hsla(theme.accent)))
+                                .text_color(hsla(if selected {
+                                    theme.on_accent
+                                } else {
+                                    theme.text
+                                }))
+                                .child(label)
+                                .when(!selected, |option| {
+                                    option
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(hsla(theme.raised)))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.unit = unit;
+                                            view.save_period(cx);
+                                        }))
+                                })
+                        }),
+                    ),
+            )
+            .children(
+                [
+                    period
+                        .is_none()
+                        .then_some("Enter a whole number of at least 1."),
+                    self.error.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|message| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(hsla(theme.error))
+                        .child(message.to_owned())
+                }),
+            )
+    }
+}
+
+pub(super) struct TrashControls {
+    period: Entity<PeriodControls>,
+    error: Option<String>,
+}
+
+impl TrashControls {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsGlobal>(|_, cx| cx.notify())
+            .detach();
+        #[cfg(target_os = "macos")]
+        cx.observe_global::<trash_cleanup::TrashCleanup>(|_, cx| cx.notify())
+            .detach();
+        trash_cleanup::controls_opened(cx);
+        cx.on_release(|_, cx| trash_cleanup::controls_closed(cx))
+            .detach();
+        Self {
+            period: cx.new(|cx| PeriodControls::new(PeriodSetting::Trash, window, cx)),
+            error: None,
+        }
     }
 }
 
@@ -107,7 +247,6 @@ impl Render for TrashControls {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let settings = cx.global::<SettingsGlobal>().0.trash;
-        let period = self.shown_period(cx);
         let controls = div()
             .flex()
             .flex_col()
@@ -123,7 +262,7 @@ impl Render for TrashControls {
                     let saved = cx.global::<SettingsGlobal>().0.trash;
                     let automatic = !saved.automatic;
                     let period = if automatic {
-                        let Some(period) = view.shown_period(cx) else {
+                        let Some(period) = view.period.read(cx).shown_period(cx) else {
                             return;
                         };
                         period
@@ -154,64 +293,10 @@ impl Render for TrashControls {
                 ),
         );
         controls
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child("Period")
-                    .child(
-                        div()
-                            .debug_selector(|| "trash-period-count".into())
-                            .w(px(70.))
-                            .child(self.count.clone()),
-                    )
-                    .children(
-                        [
-                            (TrashUnit::Hours, "Hours"),
-                            (TrashUnit::Days, "Days"),
-                            (TrashUnit::Weeks, "Weeks"),
-                            (TrashUnit::Months, "Months"),
-                            (TrashUnit::Years, "Years"),
-                        ]
-                        .map(|(unit, label)| {
-                            let selected = unit == self.unit;
-                            div()
-                                .id(label)
-                                .debug_selector(|| format!("trash-period-{label}"))
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(hsla(if selected {
-                                    theme.accent
-                                } else {
-                                    theme.border_strong
-                                }))
-                                .when(selected, |option| option.bg(hsla(theme.accent)))
-                                .text_color(hsla(if selected { theme.on_accent } else { theme.text }))
-                                .child(label)
-                                .when(!selected, |option| {
-                                    option
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(hsla(theme.raised)))
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.unit = unit;
-                                            view.save_period(cx);
-                                        }))
-                                })
-                        }),
-                    ),
-            )
-            .children(
-                [period.is_none().then_some("Enter a whole number of at least 1."), self.error.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(|message| {
-                    div().text_size(px(12.)).text_color(hsla(theme.error)).child(message.to_owned())
-                }),
-            )
+            .child(self.period.clone())
+            .children(self.error.as_ref().map(|error| {
+                div().text_size(px(12.)).text_color(hsla(theme.error)).child(error.clone())
+            }))
             .when(settings.automatic, |controls| {
                 #[cfg(target_os = "macos")]
                 let controls = controls.when(trash_cleanup::full_disk_access_denied(cx), |controls| {

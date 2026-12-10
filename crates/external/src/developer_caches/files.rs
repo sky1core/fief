@@ -3,7 +3,10 @@ use super::{
     tools::{QUERY_TIMEOUT, run, same_file},
 };
 use crate::file_deletion::remove_open_directory;
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Timespec, Timestamps, UTIME_OMIT, openat, statat,
+    unlinkat, utimensat,
+};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, CString, OsStr},
@@ -109,9 +112,10 @@ impl DirectoryCache {
         }
         let directory = open_directory(&self.path).ok()?;
         let metadata = directory.metadata().ok()?;
+        let modified = metadata.modified().ok()?;
         if !same_file(&self.identity, &metadata)
             || self.path.canonicalize().ok()? != self.path
-            || !include(metadata.modified().ok()?)
+            || (access_time_file.is_none() && !include(modified))
             || self.recorded_use.is_some_and(|time| !include(time))
         {
             return None;
@@ -134,10 +138,18 @@ impl DirectoryCache {
                 &mut include,
             )
             .ok()??;
+        if summary.in_use
+            || summary.recently_modified
+            || !include(modified)
+            || summary
+                .last_access_file_change
+                .is_some_and(|time| !include(time))
+        {
+            return None;
+        }
         let last_used = match self.kind {
-            DirectoryKind::GoModules => summary.last_used,
-            DirectoryKind::Rust => summary
-                .last_used
+            DirectoryKind::Rust | DirectoryKind::GoModules => summary
+                .last_access_file_change
                 .map(|time| time.max(summary.last_modified)),
             DirectoryKind::Xcode => self
                 .recorded_use
@@ -168,6 +180,7 @@ impl DirectoryCache {
         usage: &DirectoryUsage,
         mut cleanup: DirectoryCleanup,
         mut include: impl FnMut(SystemTime) -> bool,
+        still_unused: impl FnOnce() -> io::Result<bool>,
     ) -> Result<Option<u64>, CacheRemovalError> {
         let measured = usage.directory.metadata()?;
         if self.kind == DirectoryKind::GoModules || !same_file(&self.identity, &measured) {
@@ -180,7 +193,10 @@ impl DirectoryCache {
             let Some(current) = self.measure(include) else {
                 return Ok(None);
             };
-            if current.bytes == 0 || !cargo_cleanup_still_current(&self.path, &cleanup.cargo)? {
+            if current.bytes == 0
+                || !cargo_cleanup_still_current(&self.path, &cleanup.cargo)?
+                || !still_unused()?
+            {
                 return Ok(None);
             }
             return remove_cargo_artifacts(&mut cleanup.cargo);
@@ -311,7 +327,9 @@ fn rename_exclusive(parent: &File, from: &CString, to: &CString) -> io::Result<(
 struct DirectorySummary {
     bytes: u64,
     last_modified: SystemTime,
-    last_used: Option<SystemTime>,
+    last_access_file_change: Option<SystemTime>,
+    in_use: bool,
+    recently_modified: bool,
     hardlinks: HashSet<(u64, u64)>,
 }
 
@@ -326,7 +344,9 @@ impl DirectorySummary {
         Ok(Self {
             bytes: 0,
             last_modified: metadata.modified()?,
-            last_used: None,
+            last_access_file_change: None,
+            in_use: false,
+            recently_modified: false,
             hardlinks: HashSet::new(),
         })
     }
@@ -368,7 +388,10 @@ impl DirectorySummary {
             }
             let modified = meta.modified()?;
             if !include(modified) {
-                return Ok(None);
+                if options.access_time_file.is_none() {
+                    return Ok(None);
+                }
+                self.recently_modified = true;
             }
             self.last_modified = self.last_modified.max(modified);
             let path = entry.path();
@@ -382,11 +405,18 @@ impl DirectorySummary {
                     .access_time_file
                     .is_some_and(|matches| matches(path.strip_prefix(root).unwrap(), &meta))
                 {
-                    let accessed = meta.accessed()?;
-                    if !include(accessed) {
-                        return Ok(None);
+                    if meta.accessed()? >= modified {
+                        self.in_use = true;
+                        let _ = reset_access_time(&path, &meta);
+                    } else {
+                        let changed = i128::from(meta.ctime()) * 1_000_000_000
+                            + i128::from(meta.ctime_nsec());
+                        let changed = time::OffsetDateTime::from_unix_timestamp_nanos(changed)
+                            .map_err(io::Error::other)?;
+                        self.last_access_file_change = self
+                            .last_access_file_change
+                            .max(Some(SystemTime::from(changed)));
                     }
-                    self.last_used = self.last_used.max(Some(accessed.max(modified)));
                 }
             } else if meta.is_dir() {
                 if self
@@ -403,6 +433,29 @@ impl DirectorySummary {
     }
 }
 
+fn reset_access_time(path: &Path, metadata: &Metadata) -> io::Result<()> {
+    let seconds = metadata
+        .mtime()
+        .checked_sub(1)
+        .ok_or_else(|| io::Error::other("cache access time underflow"))?;
+    utimensat(
+        CWD,
+        path,
+        &Timestamps {
+            last_access: Timespec {
+                tv_sec: seconds,
+                tv_nsec: metadata.mtime_nsec() as _,
+            },
+            last_modification: Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(Into::into)
+}
+
 fn cargo_access_file(path: &Path, metadata: &Metadata) -> bool {
     if metadata.mode() & 0o111 != 0 {
         return true;
@@ -410,7 +463,7 @@ fn cargo_access_file(path: &Path, metadata: &Metadata) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return false;
     };
-    if path == Path::new(".rustc_info.json") {
+    if name == ".rustc_info.json" {
         return true;
     }
     if name.ends_with(".d") && path.components().count() <= 3
@@ -429,16 +482,18 @@ fn cargo_access_file(path: &Path, metadata: &Metadata) -> bool {
 
 #[cfg(target_os = "macos")]
 fn tracks_access_time(path: &Path) -> bool {
-    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    use std::mem::MaybeUninit;
 
     let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     let mut stat = MaybeUninit::<libc::statfs>::uninit();
-    unsafe {
-        libc::statfs(path.as_ptr(), stat.as_mut_ptr()) == 0
-            && stat.assume_init().f_flags & libc::MNT_NOATIME as u32 == 0
+    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
     }
+    let stat = unsafe { stat.assume_init() };
+    let filesystem = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+    filesystem.to_bytes() == b"apfs" && stat.f_flags & libc::MNT_NOATIME as u32 == 0
 }
 
 #[cfg(target_os = "linux")]
@@ -775,16 +830,18 @@ impl RunningCachePrograms {
     }
 }
 
-pub fn rust_caches(home: &Path, roots: &[PathBuf], max_depth: usize, mut visit: impl FnMut(&Path)) {
-    #[cfg(not(target_os = "macos"))]
-    let _ = home;
-    let mut seen = HashSet::new();
+pub fn rust_caches<'a>(
+    roots: impl IntoIterator<Item = &'a Path>,
+    max_depth: usize,
+    may_enter: impl Fn(&Path) -> bool,
+    mut visit: impl FnMut(&Path),
+) {
     fn walk(
-        #[cfg(target_os = "macos")] home: &Path,
         path: &Path,
         remaining: usize,
         device: u64,
         seen: &mut HashSet<PathBuf>,
+        may_enter: &impl Fn(&Path) -> bool,
         visit: &mut impl FnMut(&Path),
     ) {
         if cargo_tag(path) {
@@ -797,120 +854,57 @@ pub fn rust_caches(home: &Path, roots: &[PathBuf], max_depth: usize, mut visit: 
             return;
         }
         if let Ok(entries) = fs::read_dir(path) {
-            #[cfg(target_os = "macos")]
-            let home_relative = path.strip_prefix(home).ok();
             for entry in entries.flatten() {
-                let name = entry.file_name();
-                if !searchable(&name) {
+                if !searchable(&entry.file_name()) {
                     continue;
                 }
-                #[cfg(target_os = "macos")]
-                if protected_home_child(home_relative, &name)
-                    || protected_subtree_child(home_relative, &name)
-                {
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
-                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                let path = entry.path();
+                if may_enter(&path)
                     && entry
                         .metadata()
                         .is_ok_and(|meta| meta.is_dir() && meta.dev() == device)
                 {
-                    walk(
-                        #[cfg(target_os = "macos")]
-                        home,
-                        &entry.path(),
-                        remaining - 1,
-                        device,
-                        seen,
-                        visit,
-                    );
+                    walk(&path, remaining - 1, device, seen, may_enter, visit);
                 }
             }
         }
     }
+
+    let mut seen = HashSet::new();
     for root in roots {
-        #[cfg(target_os = "macos")]
-        if within_protected_subtree(home, root) {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
             continue;
         }
-        if !root
-            .ancestors()
-            .skip(1)
+        let root: PathBuf = root.components().collect();
+        let ancestors = root.ancestors().skip(1).collect::<Vec<_>>();
+        if !ancestors
+            .into_iter()
+            .rev()
             .all(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
         {
             continue;
         }
-        if let Some(root) = directory(root)
+        if let Some(root) = directory(&root)
             && let Ok(metadata) = fs::symlink_metadata(&root)
             && metadata.is_dir()
         {
             walk(
-                #[cfg(target_os = "macos")]
-                home,
                 &root,
                 max_depth,
                 metadata.dev(),
                 &mut seen,
+                &may_enter,
                 &mut visit,
             );
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn protected_home_child(home_relative: Option<&Path>, name: &OsStr) -> bool {
-    home_relative == Some(Path::new(""))
-        && [
-            "Desktop",
-            "Documents",
-            "Downloads",
-            "Library",
-            "Movies",
-            "Music",
-            "Pictures",
-        ]
-        .iter()
-        .any(|folder| name.eq_ignore_ascii_case(OsStr::new(folder)))
-}
-
-#[cfg(target_os = "macos")]
-fn protected_subtree_child(home_relative: Option<&Path>, name: &OsStr) -> bool {
-    const PHOTOS_SUFFIX: &[u8] = b".photoslibrary";
-    name.as_encoded_bytes()
-        .last_chunk::<{ PHOTOS_SUFFIX.len() }>()
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(PHOTOS_SUFFIX))
-        || home_relative.is_some_and(|parent| {
-            let parent = parent.as_os_str();
-            (parent.eq_ignore_ascii_case(OsStr::new("Music"))
-                && (name.eq_ignore_ascii_case(OsStr::new("Music"))
-                    || name.eq_ignore_ascii_case(OsStr::new("iTunes"))))
-                || (parent.eq_ignore_ascii_case(OsStr::new("Movies"))
-                    && name.eq_ignore_ascii_case(OsStr::new("TV")))
-                || (parent.eq_ignore_ascii_case(OsStr::new("Library"))
-                    && (name.eq_ignore_ascii_case(OsStr::new("Containers"))
-                        || name.eq_ignore_ascii_case(OsStr::new("Group Containers"))))
-        })
-}
-
-#[cfg(target_os = "macos")]
-fn within_protected_subtree(home: &Path, root: &Path) -> bool {
-    use std::path::Component;
-
-    let mut parent = PathBuf::new();
-    for component in root.components() {
-        match component {
-            Component::Normal(name)
-                if protected_subtree_child(parent.strip_prefix(home).ok(), name) =>
-            {
-                return true;
-            }
-            Component::ParentDir => {
-                parent.pop();
-            }
-            _ => parent.push(component),
-        }
-    }
-    false
 }
 
 fn searchable(name: &OsStr) -> bool {
@@ -1162,7 +1156,11 @@ mod tests {
         fs::write(path, contents).unwrap();
         File::open(path)
             .unwrap()
-            .set_times(FileTimes::new().set_modified(old).set_accessed(old))
+            .set_times(
+                FileTimes::new()
+                    .set_modified(old)
+                    .set_accessed(old - Duration::from_secs(1)),
+            )
             .unwrap();
     }
 
@@ -1201,66 +1199,19 @@ mod tests {
         .unwrap();
         let mut candidates = Vec::new();
         rust_caches(
-            &root,
-            &[root.clone(), root.join("a"), root.join("linked")],
+            [
+                root.clone(),
+                root.join("a"),
+                root.join("linked"),
+                root.join("linked/."),
+            ]
+            .iter()
+            .map(PathBuf::as_path),
             2,
+            |_| true,
             |path| candidates.push(path.to_owned()),
         );
         assert_eq!(candidates, [root.join("a/target")]);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn rust_scan_keeps_protected_home_folders_and_media_libraries_out_of_search() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().canonicalize().unwrap();
-        let tag = format!("{CARGO_TAG}\n{CARGO_COMMENT}\n");
-        for path in [
-            "Desktop/target",
-            "Documents/z/target",
-            "Downloads/target",
-            "Library/Containers/x/target",
-            "Library/Group Containers/y/target",
-            "Library/z/target",
-            "Movies/TV/target",
-            "Movies/TV/project/target",
-            "Music/x/target",
-            "Music/Music/target",
-            "Music/iTunes/target",
-            "Pictures/Photos Library.photoslibrary/target",
-            "Pictures/project/target",
-            "proj/target",
-        ] {
-            let target = home.join(path);
-            fs::create_dir_all(&target).unwrap();
-            fs::write(target.join("CACHEDIR.TAG"), &tag).unwrap();
-        }
-
-        for (root, expected) in [
-            ("", Some("proj/target")),
-            ("Documents", Some("Documents/z/target")),
-            ("Documents/z", Some("Documents/z/target")),
-            ("Library", Some("Library/z/target")),
-            ("Library/Containers/x", None),
-            ("Library/Group Containers/y", None),
-            ("Music", Some("Music/x/target")),
-            ("Music/Music", None),
-            ("Music/iTunes", None),
-            ("Movies", None),
-            ("Movies/TV/project", None),
-            ("Pictures", Some("Pictures/project/target")),
-            ("Pictures/Photos Library.photoslibrary", None),
-        ] {
-            let mut candidates = Vec::new();
-            rust_caches(&home, &[home.join(root)], 4, |path| {
-                candidates.push(path.to_owned())
-            });
-            assert_eq!(
-                candidates,
-                expected.map(|path| home.join(path)).as_slice(),
-                "{root:?}"
-            );
-        }
     }
 
     #[test]
@@ -1270,7 +1221,6 @@ mod tests {
         let fingerprint = target.join("debug/.fingerprint/unit");
         fs::create_dir_all(&fingerprint).unwrap();
         let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
-        let recent = old + Duration::from_secs(3 * 86_400);
         old_file(
             &target.join("CACHEDIR.TAG"),
             &format!("{CARGO_TAG}\n{CARGO_COMMENT}\n"),
@@ -1287,14 +1237,22 @@ mod tests {
             old_directory(dir, old);
         }
         let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
-        assert_eq!(cache.measure(|_| true).unwrap().last_used, Some(old));
-        let file = File::open(&artifact).unwrap();
-        file.set_times(FileTimes::new().set_accessed(recent))
-            .unwrap();
         let usage = cache.measure(|_| true).unwrap();
         assert_eq!(usage.last_modified, old);
-        assert_eq!(usage.last_used, Some(recent));
-        assert!(cache.measure(|time| time < recent).is_none());
+        assert_eq!(usage.last_used, Some(change_time(&artifact)));
+        assert_eq!(
+            fs::metadata(&artifact).unwrap().accessed().unwrap(),
+            old - Duration::from_secs(1)
+        );
+
+        assert_eq!(fs::read(&artifact).unwrap(), b"fingerprint");
+        assert!(cache.measure(|_| true).is_none());
+        let metadata = fs::metadata(&artifact).unwrap();
+        assert_eq!(metadata.modified().unwrap(), old);
+        assert_eq!(metadata.accessed().unwrap(), old - Duration::from_secs(1));
+        let used = change_time(&artifact);
+        assert_eq!(cache.measure(|_| true).unwrap().last_used, Some(used));
+        assert!(cache.measure(|time| time < used).is_none());
 
         let lock_path = target.join("debug/.cargo-lock");
         old_file(&lock_path, "", old);
@@ -1306,12 +1264,77 @@ mod tests {
         assert!(cache.lock_for_cleanup().is_none());
     }
 
+    fn change_time(path: &Path) -> SystemTime {
+        let metadata = fs::metadata(path).unwrap();
+        SystemTime::UNIX_EPOCH
+            + Duration::new(metadata.ctime() as u64, metadata.ctime_nsec() as u32)
+    }
+
+    #[test]
+    fn equal_access_and_modification_times_reset_nested_rustc_info() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().canonicalize().unwrap().join("target");
+        let info = target.join("rust-analyzer/.rustc_info.json");
+        fs::create_dir_all(info.parent().unwrap()).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        old_file(
+            &target.join("CACHEDIR.TAG"),
+            &format!("{CARGO_TAG}\n{CARGO_COMMENT}\n"),
+            old,
+        );
+        old_file(&info, "{}", old);
+        File::open(&info)
+            .unwrap()
+            .set_times(FileTimes::new().set_accessed(old))
+            .unwrap();
+        let metadata = fs::metadata(&info).unwrap();
+        assert_eq!(metadata.accessed().unwrap(), metadata.modified().unwrap());
+
+        let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
+        assert!(cache.measure(|_| true).is_none());
+        let metadata = fs::metadata(&info).unwrap();
+        assert_eq!(metadata.modified().unwrap(), old);
+        assert_eq!(metadata.accessed().unwrap(), old - Duration::from_secs(1));
+        assert!(cache.measure(|_| true).is_some());
+    }
+
+    #[test]
+    fn rust_measurement_resets_all_read_files_in_one_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().canonicalize().unwrap().join("target");
+        let nested = target.join("rust-analyzer");
+        fs::create_dir_all(&nested).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        old_file(
+            &target.join("CACHEDIR.TAG"),
+            &format!("{CARGO_TAG}\n{CARGO_COMMENT}\n"),
+            old,
+        );
+        let files = [
+            target.join(".rustc_info.json"),
+            nested.join(".rustc_info.json"),
+            nested.join("libunit.so"),
+        ];
+        let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
+        for file in &files {
+            old_file(file, "cached", old);
+            assert_eq!(fs::read(file).unwrap(), b"cached");
+        }
+
+        assert!(cache.measure(|_| true).is_none());
+        for file in &files {
+            let metadata = fs::metadata(file).unwrap();
+            assert_eq!(metadata.modified().unwrap(), old);
+            assert_eq!(metadata.accessed().unwrap(), old - Duration::from_secs(1));
+        }
+        assert!(cache.measure(|_| true).is_some());
+    }
+
     #[test]
     fn recent_access_to_an_executable_keeps_the_rust_cache() {
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().canonicalize().unwrap().join("target");
         let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
-        let recent = old + Duration::from_secs(3 * 86_400);
         for name in [
             "debug/bin",
             "debug/examples/example",
@@ -1336,12 +1359,9 @@ mod tests {
                 old_directory(dir, old);
             }
             let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
-            assert!(cache.measure(|time| time < recent).is_some());
-            let file = File::open(&exe).unwrap();
-            file.set_times(FileTimes::new().set_accessed(recent))
-                .unwrap();
-            assert!(cache.measure(|time| time < recent).is_none(), "{name}");
-            file.set_times(FileTimes::new().set_accessed(old)).unwrap();
+            assert!(cache.measure(|_| true).is_some());
+            assert_eq!(fs::read(&exe).unwrap(), b"executable");
+            assert!(cache.measure(|_| true).is_none(), "{name}");
         }
     }
 
@@ -1378,7 +1398,11 @@ mod tests {
             fs::create_dir(target.join(doc)).unwrap();
             fs::write(target.join(doc).join("index.html"), "documentation").unwrap();
         }
-        fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+        old_file(
+            &target.join(".rustc_info.json"),
+            "{}",
+            SystemTime::now() - Duration::from_secs(1),
+        );
         let outside = target.parent().unwrap().join("keep");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("data"), "outside target").unwrap();
@@ -1388,7 +1412,9 @@ mod tests {
         let cleanup = cache.lock_for_cleanup().unwrap();
         let usage = cache.measure(|_| true).unwrap();
         assert_eq!(
-            cache.remove_tree(&usage, cleanup, |_| true).unwrap(),
+            cache
+                .remove_tree(&usage, cleanup, |_| true, || Ok(true))
+                .unwrap(),
             Some(36)
         );
         for profile in ["debug", "aarch64-apple-darwin/release"] {
@@ -1440,9 +1466,79 @@ mod tests {
         let lock_path = new_profile.join(".cargo-build-lock");
         let lock = File::create(&lock_path).unwrap();
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-        assert_eq!(cache.remove_tree(&usage, cleanup, |_| true).unwrap(), None);
+        assert_eq!(
+            cache
+                .remove_tree(&usage, cleanup, |_| true, || Ok(true))
+                .unwrap(),
+            None
+        );
         assert!(lock_path.is_file());
         assert!(target.join("debug/bin").is_file());
+    }
+
+    #[test]
+    fn rust_cleanup_keeps_artifacts_when_the_final_use_check_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().canonicalize().unwrap().join("target");
+        fs::create_dir_all(target.join("debug")).unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            format!("{CARGO_TAG}\n{CARGO_COMMENT}\n"),
+        )
+        .unwrap();
+        fs::write(target.join("debug/.cargo-lock"), "").unwrap();
+        fs::write(target.join("debug/bin"), "cached").unwrap();
+        let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
+        let cleanup = cache.lock_for_cleanup().unwrap();
+        let usage = cache.measure(|_| true).unwrap();
+        let mut checked = false;
+        let removed = cache.remove_tree(
+            &usage,
+            cleanup,
+            |_| true,
+            || {
+                checked = true;
+                Ok(false)
+            },
+        );
+        assert_eq!(removed.unwrap(), None);
+        assert!(checked);
+        assert!(target.join("debug/bin").is_file());
+    }
+
+    #[test]
+    fn recently_changed_rust_caches_still_reset_read_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().canonicalize().unwrap().join("target");
+        let profile = target.join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let cutoff = SystemTime::now() - Duration::from_secs(86_400);
+        old_file(
+            &target.join("CACHEDIR.TAG"),
+            &format!("{CARGO_TAG}\n{CARGO_COMMENT}\n"),
+            old,
+        );
+        let program = profile.join("app");
+        old_file(&program, "executable", old);
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = DirectoryCache::identify(DirectoryKind::Rust, &target).unwrap();
+        for recent in [&target, &profile] {
+            for dir in [&profile, &target] {
+                old_directory(dir, old);
+            }
+            File::open(recent)
+                .unwrap()
+                .set_modified(SystemTime::now())
+                .unwrap();
+            assert_eq!(fs::read(&program).unwrap(), b"executable");
+            assert!(cache.measure(|time| time < cutoff).is_none());
+            assert_eq!(
+                fs::metadata(&program).unwrap().accessed().unwrap(),
+                old - Duration::from_secs(1),
+                "{recent:?}"
+            );
+        }
     }
 
     #[test]
@@ -1548,15 +1644,9 @@ mod tests {
         let download = root.join("cache/download");
         let versions = download.join("example.org/lib/@v");
         fs::create_dir_all(&versions).unwrap();
-        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let newer = old + Duration::from_secs(86_400);
-        let cutoff = newer + Duration::from_secs(86_400);
-        let unrelated_modified = cutoff - Duration::from_secs(1);
-        let first = versions.join("v1.0.0.mod");
-        let second = versions.join("v1.1.0.mod");
-        for path in [&first, &second] {
-            old_file(path, "module example.org/lib", old);
-        }
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let module = versions.join("v1.0.0.mod");
+        old_file(&module, "module example.org/lib", old);
         let ziphash = versions.join("v1.0.0.ziphash");
         old_file(&ziphash, "h1:hash", old);
         for path in [
@@ -1569,7 +1659,7 @@ mod tests {
             old_file(&path, "ignored for access time", old);
             File::open(&path)
                 .unwrap()
-                .set_times(FileTimes::new().set_accessed(cutoff))
+                .set_times(FileTimes::new().set_accessed(old))
                 .unwrap();
         }
         for dir in [
@@ -1584,40 +1674,33 @@ mod tests {
             old_directory(dir, old);
         }
         let cache = DirectoryCache::identify(DirectoryKind::GoModules, &root).unwrap();
+        let newest_use = || change_time(&module).max(change_time(&ziphash));
+        assert_eq!(
+            cache.measure(|_| true).unwrap().last_used,
+            Some(newest_use())
+        );
+        assert_eq!(fs::read(&module).unwrap(), b"module example.org/lib");
+        assert_eq!(fs::read(&ziphash).unwrap(), b"h1:hash");
+        assert!(cache.measure(|_| true).is_none());
+        for file in [&module, &ziphash] {
+            let metadata = fs::metadata(file).unwrap();
+            assert_eq!(metadata.modified().unwrap(), old);
+            assert_eq!(metadata.accessed().unwrap(), old - Duration::from_secs(1));
+        }
+        assert_eq!(
+            cache.measure(|_| true).unwrap().last_used,
+            Some(newest_use())
+        );
+
+        let modified = newest_use() + Duration::from_secs(1);
         File::open(versions.join("v1.0.0.zip"))
             .unwrap()
-            .set_modified(unrelated_modified)
+            .set_modified(modified)
             .unwrap();
-        let ziphash = File::open(ziphash).unwrap();
-        ziphash
-            .set_times(FileTimes::new().set_accessed(cutoff))
-            .unwrap();
-        assert_eq!(cache.measure(|_| true).unwrap().last_used, Some(cutoff));
-        assert!(cache.measure(|time| time < cutoff).is_none());
-        ziphash
-            .set_times(FileTimes::new().set_accessed(old))
-            .unwrap();
-
-        let first = File::open(first).unwrap();
-        let second = File::open(second).unwrap();
-        first
-            .set_times(FileTimes::new().set_accessed(newer))
-            .unwrap();
-        let usage = cache.measure(|time| time < cutoff).unwrap();
-        assert_eq!(usage.last_modified, unrelated_modified);
-        assert_eq!(usage.last_used, Some(newer));
-
-        second
-            .set_times(FileTimes::new().set_accessed(cutoff))
-            .unwrap();
-        assert_eq!(cache.measure(|_| true).unwrap().last_used, Some(cutoff));
-        assert!(cache.measure(|time| time < cutoff).is_none());
-
-        second
-            .set_times(FileTimes::new().set_accessed(old).set_modified(cutoff))
-            .unwrap();
-        assert_eq!(cache.measure(|_| true).unwrap().last_used, Some(cutoff));
-        assert!(cache.measure(|time| time < cutoff).is_none());
+        let usage = cache.measure(|_| true).unwrap();
+        assert_eq!(usage.last_modified, modified);
+        assert_eq!(usage.last_used, Some(modified));
+        assert!(cache.measure(|time| time < modified).is_none());
     }
 
     #[test]

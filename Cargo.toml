@@ -13,8 +13,8 @@ alacritty_terminal = { git = "https://github.com/alacritty/alacritty.git", rev =
 async-channel = "2.5"
 base64 = "0.22"
 block2 = "0.6"
-gpui = { git = "https://github.com/zed-industries/zed.git", rev = "c486b4eb19163ba5718b8062cf1b2926adb55fec", default-features = false }
-gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "c486b4eb19163ba5718b8062cf1b2926adb55fec", default-features = false }
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false }
 libc = "0.2"
 fief-core = { path = "crates/core" }
 fief-external = { path = "crates/external" }

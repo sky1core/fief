@@ -1,3 +1,4 @@
+pub mod cleanup_period;
 pub mod close;
 pub mod connection;
 pub mod developer_caches;
@@ -11,6 +12,7 @@ pub mod pull_requests;
 pub mod quit;
 pub mod recent_folders;
 pub mod screen;
+pub mod scrollbar;
 pub mod settings;
 pub mod stored;
 pub mod terminal_input;

@@ -12,6 +12,7 @@ mod pane_view;
 mod platform;
 mod preferences;
 mod root;
+mod scrollbar;
 mod settings;
 mod sidebar;
 mod terminal_view;

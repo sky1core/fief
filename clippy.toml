@@ -7,8 +7,8 @@ disallowed-methods = [
     { path = "gpui::Platform::write_credentials_if_not_exists", reason = "Fief does not access the macOS Keychain", allow-invalid = true },
     { path = "gpui::Platform::read_credentials", reason = "Fief does not access the macOS Keychain" },
     { path = "gpui::Platform::delete_credentials", reason = "Fief does not access the macOS Keychain" },
-    { path = "gpui_apple::keychain::write_credentials", reason = "Fief does not access the macOS Keychain" },
-    { path = "gpui_apple::keychain::write_credentials_if_not_exists", reason = "Fief does not access the macOS Keychain" },
-    { path = "gpui_apple::keychain::read_credentials", reason = "Fief does not access the macOS Keychain" },
-    { path = "gpui_apple::keychain::delete_credentials", reason = "Fief does not access the macOS Keychain" },
+    { path = "gpui_platform_apple::keychain::write_credentials", reason = "Fief does not access the macOS Keychain" },
+    { path = "gpui_platform_apple::keychain::write_credentials_if_not_exists", reason = "Fief does not access the macOS Keychain" },
+    { path = "gpui_platform_apple::keychain::read_credentials", reason = "Fief does not access the macOS Keychain" },
+    { path = "gpui_platform_apple::keychain::delete_credentials", reason = "Fief does not access the macOS Keychain" },
 ]

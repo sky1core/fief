@@ -243,8 +243,77 @@ mod tests {
     }
 
     #[test]
+    fn legacy_cache_days_are_converted_and_trash_keeps_its_period_shape() {
+        use crate::cleanup_period::{CleanupPeriod, PeriodUnit};
+        use std::num::NonZeroU32;
+
+        let fixture = SettingsFixture::new(
+            r#"{"start_folder":"/work","caches":{"days":19,"automatic":true,"search_folders":["/project"]},"trash":{"automatic":true,"period":{"count":5,"unit":"weeks"}}}"#,
+        );
+        let path = fixture.path();
+        let Loaded::Saved(settings) = Settings::load(&path).unwrap() else {
+            panic!("legacy cache settings should load");
+        };
+        assert_eq!(
+            settings.caches.period,
+            CleanupPeriod {
+                count: NonZeroU32::new(19).unwrap(),
+                unit: PeriodUnit::Days,
+            }
+        );
+        assert!(settings.caches.automatic);
+        assert_eq!(settings.caches.search_folders, [PathBuf::from("/project")]);
+        assert_eq!(
+            settings.trash.period,
+            CleanupPeriod {
+                count: NonZeroU32::new(5).unwrap(),
+                unit: PeriodUnit::Weeks,
+            }
+        );
+
+        settings.save_change(Some(&path), |_| {}).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(json["caches"].get("days").is_none());
+        assert_eq!(
+            json["caches"]["period"],
+            serde_json::json!({"count":19,"unit":"days"})
+        );
+        assert_eq!(
+            json["trash"],
+            serde_json::json!({
+                "automatic": true,
+                "period": {"count": 5, "unit": "weeks"},
+            })
+        );
+        let Loaded::Saved(reloaded) = Settings::load(&path).unwrap() else {
+            panic!("the new settings should load");
+        };
+        assert_eq!(reloaded, settings);
+    }
+
+    #[test]
+    fn invalid_cache_periods_do_not_fall_back_to_legacy_days_or_defaults() {
+        for caches in [
+            r#"{"period":{"count":0,"unit":"hours"},"days":19}"#,
+            r#"{"period":null,"days":19}"#,
+            r#"{"days":0}"#,
+            r#"{"automatic":true}"#,
+        ] {
+            let fixture =
+                SettingsFixture::new(&format!(r#"{{"start_folder":"/work","caches":{caches}}}"#));
+            assert!(
+                matches!(
+                    Settings::load(&fixture.path()).unwrap(),
+                    Loaded::Invalid { .. }
+                ),
+                "{caches}"
+            );
+        }
+    }
+
+    #[test]
     fn trash_period_round_trips_and_zero_is_rejected() {
-        use crate::trash::{TrashPeriod, TrashUnit};
+        use crate::cleanup_period::{CleanupPeriod, PeriodUnit};
         use std::num::NonZeroU32;
 
         let fixture = SettingsFixture::new(r#"{"start_folder":"/work"}"#);
@@ -252,13 +321,13 @@ mod tests {
         let defaults = Settings::defaults(Path::new("/work"));
         assert!(!defaults.trash.automatic);
         assert_eq!(defaults.trash.period.count.get(), 30);
-        assert_eq!(defaults.trash.period.unit, TrashUnit::Days);
+        assert_eq!(defaults.trash.period.unit, PeriodUnit::Days);
         let saved = defaults
             .save_change(Some(&path), |settings| {
                 settings.trash.automatic = true;
-                settings.trash.period = TrashPeriod {
+                settings.trash.period = CleanupPeriod {
                     count: NonZeroU32::new(5).unwrap(),
-                    unit: TrashUnit::Years,
+                    unit: PeriodUnit::Years,
                 };
             })
             .unwrap();

@@ -182,11 +182,14 @@ async fn delete_candidates(
 ) -> CleanupReport {
     let scan = Arc::new(scan);
     let executor = cx.background_executor();
-    let automatic_days =
-        automatic.then(|| cx.update(|cx| cx.global::<SettingsGlobal>().cache_cleanup_days()));
+    let automatic_period =
+        automatic.then(|| cx.update(|cx| cx.global::<SettingsGlobal>().cache_cleanup_period()));
     let mut report = CleanupReport::default();
     for candidate in candidates {
-        if automatic_days.as_ref().is_some_and(|days| days().is_none()) {
+        if automatic_period
+            .as_ref()
+            .is_some_and(|period| period().is_none())
+        {
             report.skipped += 1;
             continue;
         }
@@ -205,11 +208,11 @@ async fn delete_candidates(
             report.skipped += 1;
             continue;
         };
-        let automatic_days = automatic_days.clone();
+        let automatic_period = automatic_period.clone();
         let result = executor
             .spawn_with_priority(Priority::Low, async move {
-                match automatic_days {
-                    Some(days) => prepared.delete_automatically(days()?, SystemTime::now()),
+                match automatic_period {
+                    Some(period) => prepared.delete_automatically(period()?, SystemTime::now()),
                     None => Some(prepared.delete()),
                 }
             })
@@ -609,15 +612,18 @@ fn last_use(when: Option<SystemTime>) -> String {
     let Some(when) = when else {
         return "Last used unknown".into();
     };
-    let days = SystemTime::now()
+    let seconds = SystemTime::now()
         .duration_since(when)
         .unwrap_or_default()
-        .as_secs()
-        / 86_400;
-    format!(
-        "Last used {days} day{} ago",
-        if days == 1 { "" } else { "s" }
-    )
+        .as_secs();
+    let (count, unit) = match seconds {
+        0..=59 => return "Last used just now".into(),
+        60..=3_599 => (seconds / 60, "minute"),
+        3_600..=86_399 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("Last used {count} {unit}{plural} ago")
 }
 
 fn deleted_summary(report: &CleanupReport) -> String {
@@ -641,42 +647,25 @@ fn automatic_summary(report: &CleanupReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use fief_model::cleanup_period::{CleanupPeriod, PeriodUnit};
+    #[cfg(target_os = "macos")]
     use std::{fs, num::NonZeroU32, time::Duration};
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
-    fn automatic_cleanup_uses_the_days_changed_after_scanning(cx: &mut gpui::TestAppContext) {
+    fn automatic_cleanup_uses_the_period_changed_after_scanning(cx: &mut gpui::TestAppContext) {
         let path = std::env::temp_dir().join(format!("fief-cache-{}", uuid::Uuid::new_v4()));
-        let target = path.join("project/target");
-        let profile = target.join("debug");
-        fs::create_dir_all(&profile).unwrap();
-        let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
-        for (name, contents) in [
-            (
-                "CACHEDIR.TAG",
-                "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
-            ),
-            (".rustc_info.json", "{}"),
-            ("debug/.cargo-lock", ""),
-            ("debug/.cargo-build-lock", ""),
-            ("debug/artifact", "cache"),
-        ] {
-            let file = target.join(name);
-            fs::write(&file, contents).unwrap();
-            fs::File::open(file)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_accessed(old).set_modified(old))
-                .unwrap();
-        }
-        for dir in [&profile, &target] {
-            fs::File::open(dir).unwrap().set_modified(old).unwrap();
-        }
+        fs::create_dir(&path).unwrap();
         let path = path.canonicalize().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+        let cache = crate::gui_tests::xcode_cache(&path, "project", old);
         let mut settings = fief_model::settings::Settings::defaults(&path);
         settings.caches.automatic = true;
         let scan = CacheScan::new(
             CacheTools::new(path.clone(), vec![]),
             settings.caches.clone(),
-            vec![path.join("project")],
+            vec![],
         );
         let candidates = scan.scan(SystemTime::now(), |_| {});
         assert_eq!(candidates.len(), 1);
@@ -684,7 +673,12 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(SettingsGlobal::new(settings, None));
             crate::preferences::save_change(
-                |settings| settings.caches.days = NonZeroU32::new(10).unwrap(),
+                |settings| {
+                    settings.caches.period = CleanupPeriod {
+                        count: NonZeroU32::new(2).unwrap(),
+                        unit: PeriodUnit::Weeks,
+                    }
+                },
                 cx,
             )
             .unwrap();
@@ -696,7 +690,7 @@ mod tests {
         });
         cx.run_until_parked();
         let report = receive.try_recv().unwrap();
-        let retained = profile.join("artifact").is_file();
+        let retained = cache.join("info.plist").is_file();
         fs::remove_dir_all(path).unwrap();
         assert!(retained);
         assert_eq!(report.skipped, 1);

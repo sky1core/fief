@@ -1,14 +1,18 @@
+#[cfg(target_os = "macos")]
+mod rust_search;
+
+use crate::cleanup_period::{CleanupPeriod, PeriodUnit};
 use fief_external::developer_caches::{
     CacheTools, DirectoryCache, DirectoryCleanup, DirectoryKind, DirectoryUsage, DockerCache,
     DockerEngine, GoBuildCache, RunningCachePrograms, rust_caches, xcode_caches,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     io,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -16,18 +20,61 @@ const GO_MTIME_GRANULARITY: Duration = Duration::from_secs(60 * 60);
 const RUST_SEARCH_DEPTH: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(try_from = "StoredCacheSettings")]
 pub struct CacheSettings {
-    pub days: NonZeroU32,
+    pub period: CleanupPeriod,
     pub automatic: bool,
     pub search_folders: Vec<PathBuf>,
     pub last_run: Option<SystemTime>,
 }
 
+#[derive(Deserialize)]
+struct StoredCacheSettings {
+    #[serde(default, deserialize_with = "present")]
+    period: Option<CleanupPeriod>,
+    #[serde(default, deserialize_with = "present")]
+    days: Option<NonZeroU32>,
+    #[serde(default)]
+    automatic: bool,
+    #[serde(default)]
+    search_folders: Vec<PathBuf>,
+    last_run: Option<SystemTime>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<StoredCacheSettings> for CacheSettings {
+    type Error = &'static str;
+
+    fn try_from(saved: StoredCacheSettings) -> Result<Self, Self::Error> {
+        let period = match (saved.period, saved.days) {
+            (Some(period), None) => period,
+            (None, Some(count)) => CleanupPeriod {
+                count,
+                unit: PeriodUnit::Days,
+            },
+            _ => return Err("cache settings must contain exactly one of period or days"),
+        };
+        Ok(Self {
+            period,
+            automatic: saved.automatic,
+            search_folders: saved.search_folders,
+            last_run: saved.last_run,
+        })
+    }
+}
+
 impl Default for CacheSettings {
     fn default() -> Self {
         Self {
-            days: NonZeroU32::new(7).unwrap(),
+            period: CleanupPeriod {
+                count: NonZeroU32::new(7).unwrap(),
+                unit: PeriodUnit::Days,
+            },
             automatic: false,
             search_folders: Vec::new(),
             last_run: None,
@@ -45,14 +92,6 @@ impl CacheSettings {
         });
         Some(DAY.saturating_sub(elapsed))
     }
-
-    fn cutoff(&self, now: SystemTime) -> SystemTime {
-        retention_cutoff(now, self.days)
-    }
-}
-
-fn retention_cutoff(now: SystemTime, days: NonZeroU32) -> SystemTime {
-    now.checked_sub(DAY * days.get()).unwrap_or(UNIX_EPOCH)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,24 +148,13 @@ impl CacheScan {
     }
 
     pub fn scan(&self, now: SystemTime, mut progress: impl FnMut(CacheKind)) -> Vec<Candidate> {
-        let cutoff = self.settings.cutoff(now);
         let mut candidates = Vec::new();
-        let home = self.tools.home();
-        let mut seen_roots = HashSet::new();
-        let extra_roots = self
-            .recent_folders
-            .iter()
-            .chain(&self.settings.search_folders)
-            .map(PathBuf::as_path);
-        let roots = std::iter::once(home)
-            .chain(extra_roots)
-            .filter(|&root| seen_roots.insert(root))
-            .map(Path::to_path_buf)
-            .collect::<Vec<_>>();
-
+        let Some(cutoff) = self.settings.period.cutoff(now) else {
+            return candidates;
+        };
         progress(CacheKind::Rust);
         let mut running = None;
-        rust_caches(home, &roots, RUST_SEARCH_DEPTH, |path| {
+        self.visit_rust_caches(|path| {
             if let Some(candidate) = Self::directory_candidate(DirectoryKind::Rust, path, cutoff)
                 && running
                     .get_or_insert_with(RunningCachePrograms::read)
@@ -139,8 +167,8 @@ impl CacheScan {
 
         progress(CacheKind::GoBuild);
         if let Some(go) = self.tools.go() {
-            let go_cutoff = go_cutoff(cutoff);
             if let Some(build) = go.build
+                && let Some(go_cutoff) = go_cutoff(cutoff)
                 && let Ok(Some((bytes, last_used))) = measure_go_build(&build, go_cutoff)
             {
                 candidates.push(Candidate {
@@ -179,6 +207,40 @@ impl CacheScan {
         candidates
     }
 
+    fn visit_rust_caches(&self, visit: impl FnMut(&Path)) {
+        let home = self.tools.home();
+        let added = &self.settings.search_folders;
+        let mut seen = HashSet::new();
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(mounts) = fief_external::macos_mounts::mount_points() else {
+                return;
+            };
+            let search = rust_search::RustSearch::new(home, mounts);
+            let roots = search
+                .roots(&self.recent_folders, added)
+                .filter(|&path| seen.insert(path));
+            rust_caches(
+                roots,
+                RUST_SEARCH_DEPTH,
+                |path| search.may_descend(path),
+                visit,
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let roots = std::iter::once(home)
+                .chain(
+                    self.recent_folders
+                        .iter()
+                        .chain(added)
+                        .map(PathBuf::as_path),
+                )
+                .filter(|&path| seen.insert(path));
+            rust_caches(roots, RUST_SEARCH_DEPTH, |_| true, visit);
+        }
+    }
+
     fn directory_candidate(
         kind: DirectoryKind,
         path: &Path,
@@ -206,9 +268,9 @@ impl CacheScan {
         candidate: Candidate,
         now: SystemTime,
     ) -> Option<PreparedDeletion> {
-        let mut cutoff = self.settings.cutoff(now);
+        let mut cutoff = self.settings.period.cutoff(now)?;
         if candidate.kind == CacheKind::GoBuild {
-            cutoff = go_cutoff(cutoff);
+            cutoff = go_cutoff(cutoff)?;
         }
         let cutoff = cutoff.min(candidate.cutoff);
         self.prepare_delete_before(candidate, now, cutoff)
@@ -295,12 +357,12 @@ pub struct PreparedDeletion {
 impl PreparedDeletion {
     pub fn delete_automatically(
         mut self,
-        days: NonZeroU32,
+        period: CleanupPeriod,
         now: SystemTime,
     ) -> Option<DeletionResult> {
-        let mut cutoff = retention_cutoff(now, days);
+        let mut cutoff = period.cutoff(now)?;
         if self.kind == CacheKind::GoBuild {
-            cutoff = go_cutoff(cutoff);
+            cutoff = go_cutoff(cutoff)?;
         }
         if cutoff < self.cutoff
             && let DeletionTarget::Directory { cache, usage, .. } = &mut self.target
@@ -328,15 +390,17 @@ impl PreparedDeletion {
                             .map_err(Into::into),
                         _ => Ok(None),
                     },
-                    DirectoryKind::Rust => match RunningCachePrograms::read() {
-                        Ok(programs) if !cache_has_running_program(&programs, &cache.path) => {
-                            cache.remove_tree(&usage, cleanup, |time| time < self.cutoff)
-                        }
-                        Ok(_) => Ok(None),
-                        Err(error) => Err(error.into()),
-                    },
+                    DirectoryKind::Rust => cache.remove_tree(
+                        &usage,
+                        cleanup,
+                        |time| time < self.cutoff,
+                        || {
+                            RunningCachePrograms::read()
+                                .map(|programs| !cache_has_running_program(&programs, &cache.path))
+                        },
+                    ),
                     DirectoryKind::Xcode => {
-                        cache.remove_tree(&usage, cleanup, |time| time < self.cutoff)
+                        cache.remove_tree(&usage, cleanup, |time| time < self.cutoff, || Ok(true))
                     }
                 };
                 match remove {
@@ -396,10 +460,8 @@ fn cache_has_running_program(programs: &RunningCachePrograms, root: &Path) -> bo
     programs.paths().iter().any(|path| path.starts_with(root))
 }
 
-fn go_cutoff(cutoff: SystemTime) -> SystemTime {
-    cutoff
-        .checked_sub(GO_MTIME_GRANULARITY)
-        .unwrap_or(UNIX_EPOCH)
+fn go_cutoff(cutoff: SystemTime) -> Option<SystemTime> {
+    cutoff.checked_sub(GO_MTIME_GRANULARITY)
 }
 
 fn measure_go_build(
@@ -505,7 +567,7 @@ fn docker_last_used(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{env, fs};
+    use std::{env, fs, time::UNIX_EPOCH};
 
     use std::{fs::File, os::unix::fs::PermissionsExt};
 
@@ -550,14 +612,18 @@ mod tests {
         fs::write(path, contents).unwrap();
         File::open(path)
             .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(time).set_accessed(time))
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(time)
+                    .set_accessed(time - Duration::from_secs(1)),
+            )
             .unwrap();
     }
 
     #[test]
     fn rust_scan_finds_home_cache_once_with_or_without_an_explicit_home_root() {
         let temp = TempDirectory::new();
-        let now = SystemTime::now();
+        let now = SystemTime::now() + DAY * 8;
         let target = old_target(&temp.0.join("proj"), now - DAY * 8);
         let mut scan = CacheScan::new(
             CacheTools::new(temp.0.clone(), vec![]),
@@ -580,9 +646,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn rust_scan_finds_cache_in_protected_home_folder_when_project_is_recent() {
+    fn rust_scan_requires_an_added_folder_to_search_documents() {
         let temp = TempDirectory::new();
-        let now = SystemTime::now();
+        let now = SystemTime::now() + DAY * 8;
         let home_target = old_target(&temp.0.join("proj"), now - DAY * 8);
         let project = temp.0.join("Documents/x");
         let protected_target = old_target(&project, now - DAY * 8);
@@ -600,44 +666,78 @@ mod tests {
         };
         let home_location = home_target.display().to_string();
         assert_eq!(locations(&scan), std::slice::from_ref(&home_location));
-        scan.recent_folders.push(project);
+        scan.recent_folders.push(project.clone());
+        assert_eq!(locations(&scan), std::slice::from_ref(&home_location));
+        scan.settings.search_folders.push(project);
         assert_eq!(
             locations(&scan),
             [protected_target.display().to_string(), home_location]
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn rust_age_cutoff_uses_the_newest_cargo_use_or_modification() {
+    fn added_search_folders_still_exclude_media_and_app_data() {
         let temp = TempDirectory::new();
-        let now = SystemTime::now();
-        let cutoff = now - DAY * 7;
-        let target = old_target(&temp.0.join("measurable"), cutoff - DAY);
-        let unknown = old_target(&temp.0.join("unknown"), cutoff - DAY);
+        let home = &temp.0;
+        let now = SystemTime::now() + DAY * 8;
+        for folder in [
+            "Music/Music",
+            "Music/iTunes",
+            "Movies/TV",
+            "Library/Containers",
+            "Library/Group Containers",
+            "Pictures/Photos.photoslibrary",
+        ] {
+            old_target(&home.join(folder).join("project"), now - DAY * 8);
+            let parent = Path::new(folder).parent().unwrap();
+            let project = home.join(folder).join("project");
+            let allowed = old_target(&home.join(parent).join("safe"), now - DAY * 8);
+            let scan = CacheScan::new(
+                CacheTools::new(home.clone(), vec![]),
+                CacheSettings {
+                    search_folders: vec![home.join(parent), project],
+                    ..CacheSettings::default()
+                },
+                vec![],
+            );
+            let mut found = Vec::new();
+            scan.visit_rust_caches(|path| found.push(path.to_owned()));
+            assert_eq!(found, [allowed], "{folder}");
+        }
+    }
+
+    #[test]
+    fn rust_age_cutoff_uses_the_newest_cargo_change_or_modification() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDirectory::new();
+        let old = SystemTime::now() - DAY;
+        let target = old_target(&temp.0.join("measurable"), old);
+        let unknown = old_target(&temp.0.join("unknown"), old);
         fs::remove_file(unknown.join(".rustc_info.json")).unwrap();
-        File::open(unknown)
-            .unwrap()
-            .set_modified(cutoff - DAY)
-            .unwrap();
+        File::open(unknown).unwrap().set_modified(old).unwrap();
         let scan = CacheScan::new(
             CacheTools::new(temp.0.clone(), vec![]),
             CacheSettings::default(),
             vec![temp.0.clone()],
         );
         let artifact = File::open(target.join(".rustc_info.json")).unwrap();
-        assert_eq!(scan.scan(now, |_| {}).len(), 1);
-        artifact
-            .set_times(fs::FileTimes::new().set_accessed(cutoff))
+        let metadata = artifact.metadata().unwrap();
+        let changed =
+            UNIX_EPOCH + Duration::new(metadata.ctime() as u64, metadata.ctime_nsec() as u32);
+        let at_cutoff = changed + DAY * 7;
+        let after_cutoff = at_cutoff + Duration::from_secs(1);
+        assert!(scan.scan(at_cutoff, |_| {}).is_empty());
+        let candidates = scan.scan(after_cutoff, |_| {});
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].last_used, Some(changed));
+
+        File::open(target.join("debug/artifact"))
+            .unwrap()
+            .set_modified(changed + Duration::from_secs(1))
             .unwrap();
-        assert!(scan.scan(now, |_| {}).is_empty());
-        artifact
-            .set_times(
-                fs::FileTimes::new()
-                    .set_accessed(cutoff - DAY)
-                    .set_modified(cutoff),
-            )
-            .unwrap();
-        assert!(scan.scan(now, |_| {}).is_empty());
+        assert!(scan.scan(after_cutoff, |_| {}).is_empty());
     }
 
     #[test]
@@ -654,13 +754,15 @@ mod tests {
         }
 
         let temp = TempDirectory::new();
-        let now = SystemTime::now();
+        let now = SystemTime::now() + DAY * 8;
         let old = now - DAY * 8;
         let target = old_target(&temp.0.join("project"), old);
         let binary = target.join("debug/bin");
         fs::copy(env::current_exe().unwrap(), &binary).unwrap();
         let file = File::open(&binary).unwrap();
-        let old_times = fs::FileTimes::new().set_modified(old).set_accessed(old);
+        let old_times = fs::FileTimes::new()
+            .set_modified(old)
+            .set_accessed(old - Duration::from_secs(1));
         file.set_times(old_times).unwrap();
         File::open(target.join("debug"))
             .unwrap()
@@ -698,14 +800,10 @@ mod tests {
     }
 
     #[test]
-    fn automatic_deletion_rechecks_access_time_against_the_new_retention_after_preparing() {
+    fn automatic_rust_deletion_rechecks_use_time_against_the_new_retention() {
         let temp = TempDirectory::new();
-        let now = SystemTime::now();
+        let now = SystemTime::now() + DAY * 8;
         let target = old_target(&temp.0.join("project"), now - DAY * 12);
-        File::open(target.join(".rustc_info.json"))
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_accessed(now - DAY * 8))
-            .unwrap();
         let scan = CacheScan::new(
             CacheTools::new(temp.0.clone(), vec![]),
             CacheSettings::default(),
@@ -717,14 +815,20 @@ mod tests {
         };
         assert!(
             prepare()
-                .delete_automatically(NonZeroU32::new(10).unwrap(), now)
+                .delete_automatically(
+                    CleanupPeriod {
+                        count: NonZeroU32::new(10).unwrap(),
+                        unit: PeriodUnit::Days
+                    },
+                    now
+                )
                 .is_none()
         );
         assert!(target.exists());
         let mut report = CleanupReport::default();
         report.record(
             prepare()
-                .delete_automatically(NonZeroU32::new(7).unwrap(), now)
+                .delete_automatically(CacheSettings::default().period, now)
                 .unwrap(),
         );
         assert!(report.deleted.contains_key(&CacheKind::Rust));
@@ -807,12 +911,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn go_module_cleanup_rechecks_last_use_before_deletion() {
-        let temp = TempDirectory::new();
-        let now = SystemTime::now();
-        let old = now - DAY * 8;
-        let cutoff = now - DAY * 7;
+    fn old_go_modules(temp: &TempDirectory, old: SystemTime) -> (CacheScan, PathBuf) {
         let modules = temp.0.join("modules");
         let download = modules.join("cache/download");
         let versions = download.join("example.org/lib/@v");
@@ -851,42 +950,109 @@ esac
             CacheSettings::default(),
             vec![],
         );
-        let mut candidates = scan.scan(now, |_| {});
-        assert_eq!(candidates.len(), 1);
-        let candidate = candidates.pop().unwrap();
-        assert_eq!(candidate.kind, CacheKind::GoModules);
-        assert_eq!(candidate.last_used, Some(old));
-        let prepared = scan.prepare_delete(candidate, now).unwrap();
+        (scan, module)
+    }
 
-        File::open(&module)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_accessed(cutoff))
-            .unwrap();
-        assert!(scan.scan(now, |_| {}).is_empty());
-        let mut report = CleanupReport::default();
-        report.record(prepared.delete());
-        assert_eq!(report.skipped, 1);
-        assert!(report.errors.is_empty());
-        assert!(report.deleted.is_empty());
-        assert!(module.exists());
-
+    #[test]
+    fn go_module_cleanup_requires_an_access_file() {
+        let temp = TempDirectory::new();
+        let now = SystemTime::now() + DAY * 8;
+        let old = now - DAY * 9;
+        let (scan, module) = old_go_modules(&temp, old);
+        let versions = module.parent().unwrap();
         let archive = versions.join("v1.0.0.zip");
         fs::rename(&module, &archive).unwrap();
-        File::open(&versions).unwrap().set_modified(old).unwrap();
+        File::open(versions).unwrap().set_modified(old).unwrap();
         assert!(scan.scan(now, |_| {}).is_empty());
 
         fs::rename(&archive, &module).unwrap();
-        File::open(&versions).unwrap().set_modified(old).unwrap();
-        File::open(&module)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_accessed(old))
-            .unwrap();
+        File::open(versions).unwrap().set_modified(old).unwrap();
         let candidate = scan.scan(now, |_| {}).pop().unwrap();
         let bytes = candidate.bytes;
+        let mut report = CleanupReport::default();
         report.record(scan.prepare_delete(candidate, now).unwrap().delete());
         assert_eq!(report.deleted.get(&CacheKind::GoModules), Some(&bytes));
         assert!(report.errors.is_empty());
-        assert!(!modules.exists());
+        assert!(!temp.0.join("modules").exists());
+    }
+
+    fn assert_read_cache_is_not_deleted(kind: CacheKind, automatic: bool) {
+        let temp = TempDirectory::new();
+        let now = SystemTime::now() + DAY * 8;
+        let old = now - DAY * 9;
+        let (scan, access_file) = match kind {
+            CacheKind::Rust => {
+                let target = old_target(&temp.0.join("project"), old);
+                let scan = CacheScan::new(
+                    CacheTools::new(temp.0.clone(), vec![]),
+                    CacheSettings::default(),
+                    vec![],
+                );
+                (scan, target.join(".rustc_info.json"))
+            }
+            CacheKind::GoModules => old_go_modules(&temp, old),
+            _ => unreachable!(),
+        };
+        let candidate = || {
+            let mut candidates = scan.scan(now, |_| {});
+            assert_eq!(candidates.len(), 1);
+            let candidate = candidates.pop().unwrap();
+            assert_eq!(candidate.kind, kind);
+            candidate
+        };
+        let prepare = |candidate| {
+            if automatic {
+                scan.prepare_automatic_delete(candidate, now)
+            } else {
+                scan.prepare_delete(candidate, now)
+            }
+        };
+        let read = || {
+            assert!(!fs::read(&access_file).unwrap().is_empty());
+            let metadata = fs::metadata(&access_file).unwrap();
+            let accessed = metadata.accessed().unwrap();
+            assert!(accessed >= metadata.modified().unwrap());
+            assert!(accessed < scan.settings.period.cutoff(now).unwrap());
+        };
+
+        let prepared = prepare(candidate()).unwrap();
+        read();
+        let mut report = CleanupReport::default();
+        report.record(if automatic {
+            prepared
+                .delete_automatically(scan.settings.period, now)
+                .unwrap()
+        } else {
+            prepared.delete()
+        });
+        assert_eq!(report.skipped, 1);
+        assert!(report.deleted.is_empty());
+        assert!(report.errors.is_empty());
+
+        let listed = candidate();
+        read();
+        assert!(prepare(listed).is_none());
+        assert!(access_file.is_file());
+    }
+
+    #[test]
+    fn manual_rust_cleanup_keeps_a_cache_read_after_listing() {
+        assert_read_cache_is_not_deleted(CacheKind::Rust, false);
+    }
+
+    #[test]
+    fn automatic_rust_cleanup_keeps_a_cache_read_after_listing() {
+        assert_read_cache_is_not_deleted(CacheKind::Rust, true);
+    }
+
+    #[test]
+    fn manual_go_module_cleanup_keeps_a_cache_read_after_listing() {
+        assert_read_cache_is_not_deleted(CacheKind::GoModules, false);
+    }
+
+    #[test]
+    fn automatic_go_module_cleanup_keeps_a_cache_read_after_listing() {
+        assert_read_cache_is_not_deleted(CacheKind::GoModules, true);
     }
 
     #[test]
@@ -902,12 +1068,12 @@ esac
         .unwrap();
         let now = SystemTime::now();
         let artifact = shard.join(format!("{}-a", "a".repeat(64)));
-        write_old(&artifact, "stale", now - DAY * 8);
+        write_old(&artifact, "stale", now - GO_MTIME_GRANULARITY * 3);
         let within_margin = shard.join(format!("aa{}-a", "b".repeat(62)));
         write_old(
             &within_margin,
             "near cutoff",
-            now - DAY * 7 - Duration::from_secs(30 * 60),
+            now - GO_MTIME_GRANULARITY - Duration::from_secs(30 * 60),
         );
         let go = temp.0.join("go");
         let metadata = serde_json::json!({"GOCACHE": cache, "GOMODCACHE": ""});
@@ -915,10 +1081,18 @@ esac
         fs::set_permissions(go, fs::Permissions::from_mode(0o700)).unwrap();
         let scan = CacheScan::new(
             CacheTools::new(temp.0.clone(), vec![temp.0.clone()]),
-            CacheSettings::default(),
+            CacheSettings {
+                period: CleanupPeriod {
+                    count: NonZeroU32::MIN,
+                    unit: PeriodUnit::Hours,
+                },
+                ..CacheSettings::default()
+            },
             vec![],
         );
-        let candidate = scan.scan(now, |_| {}).pop().unwrap();
+        let mut candidates = scan.scan(now, |_| {});
+        assert_eq!(candidates.len(), 1);
+        let candidate = candidates.pop().unwrap();
         assert_eq!(candidate.kind, CacheKind::GoBuild);
         assert_eq!(candidate.bytes, 5);
         let mut report = CleanupReport::default();
@@ -1005,7 +1179,7 @@ esac
     fn default_threshold_and_daily_schedule_include_the_boundaries() {
         let now = UNIX_EPOCH + DAY * 20;
         let mut settings = CacheSettings::default();
-        assert_eq!(settings.cutoff(now), now - DAY * 7);
+        assert_eq!(settings.period.cutoff(now), Some(now - DAY * 7));
         assert_eq!(settings.automatic_delay(now), None);
         settings.automatic = true;
         assert_eq!(settings.automatic_delay(now), Some(Duration::ZERO));
@@ -1021,7 +1195,7 @@ esac
             Some(Duration::ZERO)
         );
         assert_eq!(settings.automatic_delay(now - DAY), Some(DAY));
-        settings.days = NonZeroU32::new(1).unwrap();
-        assert_eq!(settings.cutoff(now), now - DAY);
+        settings.period.count = NonZeroU32::MIN;
+        assert_eq!(settings.period.cutoff(now), Some(now - DAY));
     }
 }

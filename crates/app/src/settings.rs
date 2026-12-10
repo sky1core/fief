@@ -2,12 +2,13 @@ use super::{
     actions::CloseWindow,
     appearance::{self, GlobalAppearance, theme},
     icons::{Icon, icon},
+    scrollbar::{SCROLLBAR_WIDTH, ScrollbarState, vertical_scrollbar},
     text_field::{TextField, TextFieldEvent},
     widgets::{action_button, home_dir, tooltip},
 };
 use crate::theme::hsla;
 use crate::{
-    cleanup_controls::{TrashControls, automatic_cache_checkbox},
+    cleanup_controls::{PeriodControls, PeriodSetting, TrashControls, automatic_cache_checkbox},
     preferences::{self, SettingsGlobal},
 };
 use fief_core::{
@@ -24,14 +25,11 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
     Global, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription, TextSystem,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowOptions,
-    div, font, px, size, uniform_list,
+    ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    TextSystem, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowHandle,
+    WindowOptions, div, font, px, size, uniform_list,
 };
-use std::{
-    num::NonZeroU32,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub(crate) fn terminal_font_family<'a>(settings: &'a Settings, text: &TextSystem) -> &'a str {
     settings.font_family(font_is_resolved(&settings.stored_font_family, text))
@@ -155,12 +153,12 @@ struct SettingsView {
     focus: FocusHandle,
     font_families: Vec<SharedString>,
     font_scroll: UniformListScrollHandle,
+    font_scrollbar: ScrollbarState,
+    scrollbar: ScrollbarState,
     scrollback: Entity<TextField>,
     invalid_scrollback: bool,
-    cache_days: Entity<TextField>,
+    cache_period: Entity<PeriodControls>,
     trash: Entity<TrashControls>,
-    invalid_cache_days: bool,
-    _cache_days_subscription: Subscription,
     error: Option<String>,
     _scrollback_subscription: Subscription,
 }
@@ -186,33 +184,27 @@ impl SettingsView {
             font_scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         }
         let lines = settings.scrollback_lines.to_string();
-        let days = settings.caches.days.to_string();
         let scrollback = cx.new(|cx| TextField::new("Scrollback lines", &lines, None, window, cx));
         let subscription = cx.subscribe(&scrollback, |view, field, event, cx| {
             if matches!(event, TextFieldEvent::Changed) {
                 view.change_scrollback(&field, cx);
             }
         });
-        let cache_days = cx.new(|cx| TextField::new("Days of inactivity", &days, None, window, cx));
-        let cache_days_subscription = cx.subscribe(&cache_days, |view, field, event, cx| {
-            if matches!(event, TextFieldEvent::Changed) {
-                view.change_cache_days(&field, cx);
-            }
-        });
         cx.observe_global::<SettingsGlobal>(|_, cx| cx.notify())
             .detach();
         cx.observe_global::<appearance::GlobalAppearance>(|_, cx| cx.notify())
             .detach();
+        let font_scrollbar = ScrollbarState::new(font_scroll.0.borrow().base_handle.clone());
         Self {
             focus: cx.focus_handle(),
             font_families,
+            font_scrollbar,
             font_scroll,
+            scrollbar: ScrollbarState::new(ScrollHandle::new()),
             scrollback,
             invalid_scrollback: false,
-            cache_days,
+            cache_period: cx.new(|cx| PeriodControls::new(PeriodSetting::Cache, window, cx)),
             trash: cx.new(|cx| TrashControls::new(window, cx)),
-            invalid_cache_days: false,
-            _cache_days_subscription: cache_days_subscription,
             error: None,
             _scrollback_subscription: subscription,
         }
@@ -264,16 +256,6 @@ impl SettingsView {
         }
     }
 
-    fn change_cache_days(&mut self, field: &Entity<TextField>, cx: &mut Context<Self>) {
-        if let Ok(days) = field.read(cx).text().parse::<NonZeroU32>() {
-            self.invalid_cache_days = false;
-            self.save_change(|settings| settings.caches.days = days, cx);
-        } else {
-            self.invalid_cache_days = true;
-            cx.notify();
-        }
-    }
-
     fn cache_settings(&self, cx: &Context<Self>) -> impl IntoElement {
         let settings = &cx.global::<SettingsGlobal>().0.caches;
         let theme = theme(cx);
@@ -281,20 +263,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child("Days of inactivity")
-                    .child(div().w(px(104.)).child(self.cache_days.clone())),
-            )
-            .children(self.invalid_cache_days.then(|| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(hsla(theme.error))
-                    .child("Enter a whole number of at least 1.")
-            }))
+            .child(self.cache_period.clone())
             .child(automatic_cache_checkbox(cx, |view, result, cx| {
                 view.error = result.err();
                 cx.notify();
@@ -304,7 +273,7 @@ impl SettingsView {
                     .text_size(px(12.))
                     .text_color(hsla(theme.text_muted))
                     .child(
-                        "Fief searches your home folder, recent folders and additional folders for Rust caches.",
+                        "Fief searches your home folder, recent folders and added folders for Rust caches. Folders such as Documents and Downloads, and other disks, are searched only when you add them here.",
                     ),
             )
             .children(
@@ -491,7 +460,7 @@ impl SettingsView {
 
     fn font_list(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        uniform_list(
+        let list = uniform_list(
             "font-families",
             self.font_families.len(),
             cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
@@ -501,8 +470,10 @@ impl SettingsView {
                     .map(|index| {
                         let family = view.font_families[index].clone();
                         let selected = family.as_ref() == current.as_str();
+                        let selector = format!("font-family-{family}");
                         div()
                             .id(index)
+                            .debug_selector(|| selector)
                             .w_full()
                             .h(px(24.0))
                             .px_2()
@@ -527,11 +498,20 @@ impl SettingsView {
             }),
         )
         .track_scroll(&self.font_scroll)
-        .h(px(170.0))
-        .border_1()
-        .border_color(hsla(theme.border_strong))
-        .rounded(px(6.))
-        .bg(hsla(theme.terminal_background))
+        .size_full()
+        .pr(SCROLLBAR_WIDTH);
+        div()
+            .relative()
+            .h(px(170.0))
+            .border_1()
+            .border_color(hsla(theme.border_strong))
+            .rounded(px(6.))
+            .bg(hsla(theme.terminal_background))
+            .child(list)
+            .child(vertical_scrollbar(
+                &self.font_scrollbar,
+                "font-list-scrollbar",
+            ))
     }
 }
 
@@ -593,21 +573,15 @@ impl Render for SettingsView {
                 .text_color(hsla(theme.text_muted))
                 .child(text)
         };
-        div()
+        let content = div()
             .id("settings")
-            .key_context("Settings")
-            .track_focus(&self.focus)
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .track_scroll(self.scrollbar.handle())
             .size_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_5()
             .p_5()
-            .bg(hsla(theme.chrome))
-            .text_color(hsla(theme.text))
-            .font_family(".SystemUIFont")
-            .text_size(px(13.))
             .child(section("Appearance").child(self.appearance_choices(cx)))
             .child(section("Accent Color").child(self.accent_choices(cx)))
             .child(section("Maximum refresh rate").child(self.refresh_rate_choices(
@@ -720,7 +694,19 @@ impl Render for SettingsView {
                 self.error
                     .clone()
                     .map(|error| div().text_size(px(12.)).text_color(hsla(theme.error)).child(error)),
-            )
+            );
+        div()
+            .key_context("Settings")
+            .track_focus(&self.focus)
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .relative()
+            .size_full()
+            .bg(hsla(theme.chrome))
+            .text_color(hsla(theme.text))
+            .font_family(".SystemUIFont")
+            .text_size(px(13.))
+            .child(content)
+            .child(vertical_scrollbar(&self.scrollbar, "settings-scrollbar"))
     }
 }
 

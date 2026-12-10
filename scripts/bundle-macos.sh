@@ -47,5 +47,5 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 codesign --force --sign - "$app/Contents/MacOS/fief-host"
-codesign --force --sign - "$app"
+codesign --force --sign - --requirements '=designated => identifier "dev.fief.app"' "$app"
 echo "$app"
