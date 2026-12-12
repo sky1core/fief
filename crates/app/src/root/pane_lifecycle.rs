@@ -62,16 +62,19 @@ impl Root {
         .into_any_element()
     }
 
-    pub(crate) fn pane_controls(&self, id: PaneId) -> impl gpui::IntoElement {
+    pub(crate) fn pane_controls(&self, id: PaneId) -> Option<impl gpui::IntoElement> {
         use gpui::Styled;
-        let size = crate::pane_view::pane_controls_size(self.is_floating_pane(id));
-        self.panes[&id].controls.clone().cached(
-            gpui::div()
-                .w(size.width)
-                .h(size.height)
-                .flex_shrink_0()
-                .style()
-                .clone(),
+        let view = self.panes[&id].controls.clone()?;
+        let size = crate::pane_view::pane_controls_size();
+        Some(
+            view.cached(
+                gpui::div()
+                    .w(size.width)
+                    .h(size.height)
+                    .flex_shrink_0()
+                    .style()
+                    .clone(),
+            ),
         )
     }
 
@@ -156,7 +159,8 @@ impl Root {
                 terminal,
                 shown_session: session,
                 tab_bar: RootRegionView::new(RootRegion::TabBar(id), cx),
-                controls: RootRegionView::new(RootRegion::PaneControls(id), cx),
+                controls: (!floating)
+                    .then(|| RootRegionView::new(RootRegion::PaneControls(id), cx)),
                 tab_scroll: ScrollHandle::new(),
                 reveal_active_tab: true,
                 find: FindSlot::default(),

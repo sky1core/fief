@@ -26,6 +26,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[cfg(target_os = "macos")]
+use crate::actions::OpenFiefTrash;
+
 pub(super) const STATUS_LINE_HEIGHT: f32 = 28.;
 const STATUS_FONT_FAMILY: &str = ".SystemUIFont";
 const STATUS_FONT_SIZE: Pixels = px(12.);
@@ -83,6 +86,8 @@ pub(super) struct StatusLabels {
     context: Option<MeasuredLabel>,
     floating: Option<(usize, MeasuredLabel)>,
     disk: Option<MeasuredLabel>,
+    #[cfg(target_os = "macos")]
+    trash: Option<MeasuredLabel>,
 }
 
 struct LastResponseTooltip(WeakEntity<Root>);
@@ -210,7 +215,21 @@ impl Root {
                 (FLOATING_BUTTON_PADDING * 2. + STATUS_ICON_SIZE + padding + label.width)
                     .max(px(ICON_BUTTON_SIZE))
             });
-        let chrome_width = padding * 2. + gap * 2. + px(ICON_BUTTON_SIZE) + floating_width;
+        #[cfg(target_os = "macos")]
+        MeasuredLabel::sync(
+            &mut labels.trash,
+            crate::fief_trash::status(cx).map(|status| status.label.as_str()),
+            window,
+        );
+        #[cfg(target_os = "macos")]
+        let trash_width = labels
+            .trash
+            .as_ref()
+            .map_or(px(0.), |label| label.width + padding * 2. + gap);
+        #[cfg(not(target_os = "macos"))]
+        let trash_width = px(0.);
+        let chrome_width =
+            padding * 2. + gap * 2. + px(ICON_BUTTON_SIZE) + floating_width + trash_width;
         let response = if let Some(unix_ms) = last_response_unix_ms {
             let available_width =
                 window.viewport_size().width - chrome_width - program_details_width - gap;
@@ -315,7 +334,7 @@ impl Root {
             .as_ref()
             .map(|(_, label)| label.text.clone());
         self.status_labels = labels;
-        div()
+        let status = div()
             .debug_selector(|| "status-line".into())
             .w_full()
             .h(px(STATUS_LINE_HEIGHT))
@@ -352,33 +371,56 @@ impl Root {
                     .child(location)
                     .children(program_details),
             )
-            .children(disk_space)
-            .child(
-                icon_button(
-                    theme,
-                    "status-floating".into(),
-                    Icon::PictureInPicture,
-                    IconButtonStyle::Status {
-                        selected: floating_visible,
-                    },
-                    tooltips.then_some("Toggle Floating Pane  ⌥⌘A"),
-                    cx.listener(|root, _: &ClickEvent, window, cx| {
-                        root.toggle_floating_pane_visibility(window, cx)
-                    }),
-                )
-                .when_some(floating_count, |button, count| {
-                    button
-                        .w_auto()
-                        .min_w(px(ICON_BUTTON_SIZE))
-                        .px(FLOATING_BUTTON_PADDING)
-                        .gap(padding)
-                        .child(
-                            div()
-                                .debug_selector(|| format!("label-{count}"))
-                                .child(count),
-                        )
+            .children(disk_space);
+        #[cfg(target_os = "macos")]
+        let status = status.children(crate::fief_trash::status(cx).map(|trash| {
+            div()
+                .id("status-fief-trash")
+                .debug_selector(|| "status-fief-trash".into())
+                .flex_shrink_0()
+                .h(px(ICON_BUTTON_SIZE))
+                .px(padding)
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(hsla(theme.raised)))
+                .active(|style| style.bg(hsla(theme.selected)))
+                .when(tooltips, |label| {
+                    label.tooltip(tooltip(trash.tooltip.clone()))
+                })
+                .child(trash.label.clone())
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(OpenFiefTrash), cx);
+                })
+        }));
+        status.child(
+            icon_button(
+                theme,
+                "status-floating".into(),
+                Icon::PictureInPicture,
+                IconButtonStyle::Status {
+                    selected: floating_visible,
+                },
+                tooltips.then_some("Toggle Floating Pane  ⌥⌘A"),
+                cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.toggle_floating_pane_visibility(window, cx)
                 }),
             )
+            .when_some(floating_count, |button, count| {
+                button
+                    .w_auto()
+                    .min_w(px(ICON_BUTTON_SIZE))
+                    .px(FLOATING_BUTTON_PADDING)
+                    .gap(padding)
+                    .child(
+                        div()
+                            .debug_selector(|| format!("label-{count}"))
+                            .child(count),
+                    )
+            }),
+        )
     }
 
     fn render_last_response(

@@ -9,7 +9,7 @@ use fief_core::protocol::{AgentProgram, ProgramState};
 use fief_core::theme::Theme;
 use fief_model::{
     labels::{Badge, BadgeMark, label_widths, tab_list_label_widths},
-    workspace::ICON_BUTTON_SIZE,
+    workspace::{ICON_BUTTON_SIZE, PANE_CONTROL_BUTTON_SIZE},
 };
 use gpui::{
     AnyElement, AnyView, App, AppContext, Bounds, ClickEvent, Context, Element, ElementId,
@@ -351,6 +351,7 @@ pub(super) enum IconButtonStyle {
     Raised,
     Compact,
     CompactRaised,
+    PaneControl,
     Status { selected: bool },
 }
 
@@ -363,34 +364,28 @@ pub(super) fn icon_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let id = SharedString::from(id);
-    let compact = matches!(
-        style,
-        IconButtonStyle::Compact | IconButtonStyle::CompactRaised
-    );
-    let status = matches!(style, IconButtonStyle::Status { .. });
-    let (target, size, radius) = if compact {
-        (px(18.), px(14.), px(4.))
-    } else {
-        (
-            px(ICON_BUTTON_SIZE),
-            px(if status { 14. } else { 16. }),
-            px(6.),
-        )
+    let (target, size, radius) = match style {
+        IconButtonStyle::Compact | IconButtonStyle::CompactRaised => (18., 14., 4.),
+        IconButtonStyle::PaneControl => (PANE_CONTROL_BUTTON_SIZE, 13., 4.),
+        IconButtonStyle::Status { .. } => (ICON_BUTTON_SIZE, 14., 6.),
+        IconButtonStyle::Chrome | IconButtonStyle::Raised => (ICON_BUTTON_SIZE, 16., 6.),
     };
     let hover = match style {
         IconButtonStyle::Chrome
         | IconButtonStyle::Compact
         | IconButtonStyle::Status { selected: false } => theme.raised,
-        IconButtonStyle::Raised | IconButtonStyle::CompactRaised => theme.selected,
-        IconButtonStyle::Status { selected: true } => theme.selected,
+        IconButtonStyle::Raised
+        | IconButtonStyle::CompactRaised
+        | IconButtonStyle::PaneControl
+        | IconButtonStyle::Status { selected: true } => theme.selected,
     };
     div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
         .group(id.clone())
         .flex_shrink_0()
-        .size(target)
-        .rounded(radius)
+        .size(px(target))
+        .rounded(px(radius))
         .flex()
         .items_center()
         .justify_center()
@@ -398,16 +393,19 @@ pub(super) fn icon_button(
             matches!(style, IconButtonStyle::Status { selected: true }),
             |button| button.bg(hsla(theme.selected)),
         )
+        .when(matches!(style, IconButtonStyle::PaneControl), |button| {
+            button.bg(hsla(theme.terminal_background))
+        })
         .hover(|style| style.bg(hsla(hover)))
         .active(|style| style.bg(hsla(theme.selected)))
         .child(
             icon(
                 symbol,
-                size,
-                if status {
-                    theme.text_muted
-                } else {
-                    theme.text_secondary
+                px(size),
+                match style {
+                    IconButtonStyle::Status { .. } => theme.text_muted,
+                    IconButtonStyle::PaneControl => theme.text,
+                    _ => theme.text_secondary,
                 },
             )
             .group_hover(id, |style| style.text_color(hsla(theme.text))),

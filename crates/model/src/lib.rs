@@ -1,7 +1,9 @@
 pub mod cleanup_period;
+pub mod cli;
 pub mod close;
 pub mod connection;
 pub mod developer_caches;
+pub mod fief_trash;
 pub mod find;
 pub mod geometry;
 pub mod keep_awake;

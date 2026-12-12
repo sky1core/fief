@@ -40,10 +40,6 @@ impl Root {
         self.workspace.is_floating(id)
     }
 
-    pub(crate) fn is_zoomed_pane(&self, id: PaneId) -> bool {
-        self.workspace.zoomed() == Some(id)
-    }
-
     pub(crate) fn floating_pane(&self) -> Option<&FloatingPane> {
         self.workspace.floating()
     }

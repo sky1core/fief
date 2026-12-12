@@ -43,10 +43,8 @@ pub(super) struct IconAssets;
 embedded_icons! {
     Plus => "plus",
     Close => "x",
-    Columns => "columns-2",
-    Rows => "rows-2",
-    Maximize => "maximize-2",
-    Restore => "minimize-2",
+    SplitRight => "split-right",
+    SplitDown => "split-down",
     Minus => "minus",
     ChevronUp => "chevron-up",
     ChevronDown => "chevron-down",

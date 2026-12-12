@@ -260,6 +260,18 @@ fn format_last_response_tooltip(response: &libc::tm, now: &libc::tm) -> String {
     }
 }
 
+pub fn trash_put_time_label(put_at: SystemTime) -> Option<String> {
+    let put = local_time(i128::from(OffsetDateTime::from(put_at).unix_timestamp()))?;
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        put.tm_year + 1900,
+        put.tm_mon + 1,
+        put.tm_mday,
+        put.tm_hour,
+        put.tm_min
+    ))
+}
+
 fn local_time(unix_seconds: i128) -> Option<libc::tm> {
     let seconds = libc::time_t::try_from(unix_seconds).ok()?;
     let mut local = MaybeUninit::<libc::tm>::uninit();

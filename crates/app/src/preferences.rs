@@ -89,6 +89,8 @@ pub(super) fn save_change(change: impl FnOnce(&mut Settings), cx: &mut App) -> R
     let automatic_cache_changed = settings.0.caches.automatic != saved.0.caches.automatic;
     let trash_changed = settings.0.trash != saved.0.trash;
     let trash_enabled = !settings.0.trash.automatic && saved.0.trash.automatic;
+    #[cfg(target_os = "macos")]
+    let fief_trash_changed = settings.0.fief_trash != saved.0.fief_trash;
     cx.set_global(saved);
     if appearance_changed {
         crate::appearance::apply(cx);
@@ -98,6 +100,10 @@ pub(super) fn save_change(change: impl FnOnce(&mut Settings), cx: &mut App) -> R
     }
     if trash_changed {
         crate::trash_cleanup::settings_changed(trash_enabled, cx);
+    }
+    #[cfg(target_os = "macos")]
+    if fief_trash_changed {
+        crate::fief_trash::settings_changed(cx);
     }
     Ok(())
 }

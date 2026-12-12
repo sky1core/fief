@@ -86,7 +86,7 @@ struct PaneView {
     terminal: Entity<TerminalPane>,
     shown_session: Option<SessionId>,
     tab_bar: Entity<render::RootRegionView>,
-    controls: Entity<render::RootRegionView>,
+    controls: Option<Entity<render::RootRegionView>>,
     tab_scroll: ScrollHandle,
     reveal_active_tab: bool,
     find: FindSlot,

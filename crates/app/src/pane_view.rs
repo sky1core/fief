@@ -12,7 +12,7 @@ use crate::geometry::{
     FLOATING_INNER_RADIUS, FLOATING_RADIUS, FLOATING_RESIZE_EDGE, PANE_BORDER, TAB_BAR_HEIGHT,
 };
 use crate::preferences::start_folder;
-use crate::theme::{hsla, popover_shadow};
+use crate::theme::hsla;
 use fief_core::{
     protocol::{AgentProgram, ExitInfo},
     theme::Theme,
@@ -21,7 +21,8 @@ use fief_model::{
     labels::{Badge, badge, tab_label, tilde_path},
     menu::ContextMenuTarget,
     workspace::{
-        ICON_BUTTON_SIZE, PANE_CONTROL_COUNT, TAB_BAR_GAP, TAB_BAR_PADDING, TAB_MIN_WIDTH,
+        ICON_BUTTON_SIZE, PANE_CONTROL_BUTTON_SIZE, PANE_CONTROL_COUNT, PANE_CONTROL_GAP,
+        PANE_OVERLAY_INSET, TAB_BAR_GAP, TAB_BAR_PADDING, TAB_MIN_WIDTH,
         drop_target::TabBarDrop,
         drop_target::pane_drop_side,
         split::Axis,
@@ -401,124 +402,49 @@ impl TabButtons {
     }
 }
 
-const PANE_CONTROLS_PADDING: f32 = 4.0;
-const PANE_CONTROLS_GAP: f32 = 4.0;
-const PANE_CONTROLS_BORDER: f32 = 1.0;
-const FLOATING_CONTROL_COUNT: usize = 2;
-
-pub(crate) fn pane_controls_size(floating: bool) -> Size<Pixels> {
-    let count = if floating {
-        FLOATING_CONTROL_COUNT
-    } else {
-        PANE_CONTROL_COUNT
-    } as f32;
-    let frame = PANE_CONTROLS_PADDING * 2. + PANE_CONTROLS_BORDER * 2.;
+pub(crate) fn pane_controls_size() -> Size<Pixels> {
     size(
-        px(ICON_BUTTON_SIZE * count + PANE_CONTROLS_GAP * (count - 1.) + frame),
-        px(ICON_BUTTON_SIZE + frame),
+        px(PANE_CONTROL_BUTTON_SIZE * PANE_CONTROL_COUNT as f32
+            + PANE_CONTROL_GAP * (PANE_CONTROL_COUNT - 1) as f32),
+        px(PANE_CONTROL_BUTTON_SIZE),
     )
 }
 
 impl Root {
     pub(crate) fn render_pane_controls(&self, id: PaneId, cx: &Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        let floating = self
-            .floating_pane()
-            .filter(|floating| floating.pane().id() == id);
-        let controls: Vec<_> = match floating {
-            Some(floating) => {
-                let (zoom_icon, zoom_label) = if floating.is_maximized() {
-                    (Icon::Restore, "Restore Floating Pane")
-                } else {
-                    (Icon::Maximize, "Maximize Floating Pane")
-                };
-                vec![
-                    icon_button(
-                        theme,
-                        "floating-zoom".into(),
-                        zoom_icon,
-                        IconButtonStyle::Raised,
-                        Some(zoom_label),
-                        cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.toggle_zoom(id, window, cx)
-                        }),
-                    ),
-                    icon_button(
-                        theme,
-                        "floating-hide".into(),
-                        Icon::Minus,
-                        IconButtonStyle::Raised,
-                        (!self.context_menu_open()).then_some("Hide Floating Pane  ⌥⌘A"),
-                        cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.hide_floating_pane(id, window, cx)
-                        }),
-                    ),
-                ]
-            }
-            None => {
-                let (zoom_icon, zoom_label) = if self.is_zoomed_pane(id) {
-                    (Icon::Restore, "Restore Pane  ⇧⌘↩")
-                } else {
-                    (Icon::Maximize, "Zoom Pane  ⇧⌘↩")
-                };
-                let controls: [_; PANE_CONTROL_COUNT] = [
-                    icon_button(
-                        theme,
-                        format!("split-right-{}", id.0),
-                        Icon::Columns,
-                        IconButtonStyle::Raised,
-                        Some("Split Right  ⌘D"),
-                        cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.split(Some(id), Axis::Horizontal, window, cx);
-                        }),
-                    ),
-                    icon_button(
-                        theme,
-                        format!("split-down-{}", id.0),
-                        Icon::Rows,
-                        IconButtonStyle::Raised,
-                        Some("Split Down  ⇧⌘D"),
-                        cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.split(Some(id), Axis::Vertical, window, cx);
-                        }),
-                    ),
-                    icon_button(
-                        theme,
-                        format!("zoom-{}", id.0),
-                        zoom_icon,
-                        IconButtonStyle::Raised,
-                        Some(zoom_label),
-                        cx.listener(move |root, _: &ClickEvent, window, cx| {
-                            root.toggle_zoom(id, window, cx)
-                        }),
-                    ),
-                ];
-                controls.into()
-            }
-        };
-        let layer = if floating.is_some() {
-            Layer::FloatingFind
-        } else {
-            Layer::SplitFind
-        };
-        let group = div()
+        let controls: [_; PANE_CONTROL_COUNT] = [
+            (
+                "split-right",
+                Icon::SplitRight,
+                "Split Right  ⌘D",
+                Axis::Horizontal,
+            ),
+            (
+                "split-down",
+                Icon::SplitDown,
+                "Split Down  ⇧⌘D",
+                Axis::Vertical,
+            ),
+        ];
+        div()
             .debug_selector(|| format!("pane-controls-{}", id.0))
-            .occlude()
-            .when(floating.is_some(), |group| {
-                group.on_drop(Self::floating_pane_drop_listener(id, cx))
-            })
             .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(PANE_CONTROLS_GAP))
-            .p(px(PANE_CONTROLS_PADDING))
-            .rounded(px(8.))
-            .border(px(PANE_CONTROLS_BORDER))
-            .border_color(hsla(theme.border_strong))
-            .shadow(popover_shadow(theme))
-            .bg(hsla(theme.raised))
-            .children(controls);
-        SpinnerOccluder::new(group, layer, Some(RootRegion::PaneControls(id)))
+            .gap(px(PANE_CONTROL_GAP))
+            .children(controls.map(|(name, symbol, tooltip, axis)| {
+                let button = icon_button(
+                    theme,
+                    format!("{name}-{}", id.0),
+                    symbol,
+                    IconButtonStyle::PaneControl,
+                    Some(tooltip),
+                    cx.listener(move |root, _: &ClickEvent, window, cx| {
+                        root.split(Some(id), axis, window, cx);
+                    }),
+                )
+                .occlude();
+                SpinnerOccluder::new(button, Layer::SplitFind, Some(RootRegion::PaneControls(id)))
+            }))
     }
 
     fn tab_overflow_indicators(
@@ -790,6 +716,20 @@ impl Root {
                 bar.rounded_t(FLOATING_INNER_RADIUS)
                     .px(FLOATING_RESIZE_EDGE - PANE_BORDER)
                     .pt(FLOATING_RESIZE_EDGE - PANE_BORDER)
+                    .child(
+                        icon_button(
+                            theme,
+                            "floating-hide".into(),
+                            Icon::Minus,
+                            IconButtonStyle::Chrome,
+                            show_tooltips.then_some("Hide Floating Pane  ⌥⌘A"),
+                            cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                root.hide_floating_pane(id, window, cx)
+                            }),
+                        )
+                        .block_mouse_except_scroll()
+                        .on_drop(Self::floating_pane_drop_listener(id, cx)),
+                    )
             })
     }
 
@@ -1005,14 +945,14 @@ impl Root {
                     .child(
                         div()
                             .absolute()
-                            .top_1()
-                            .left_1()
-                            .right_1()
+                            .top(px(PANE_OVERLAY_INSET))
+                            .left(px(PANE_OVERLAY_INSET))
+                            .right(px(PANE_OVERLAY_INSET))
                             .flex()
                             .flex_col()
                             .items_end()
                             .gap_1()
-                            .child(self.pane_controls(id))
+                            .children(self.pane_controls(id))
                             .children(self.find_overlay(id, cx)),
                     ),
             )

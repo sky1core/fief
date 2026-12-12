@@ -1,9 +1,13 @@
+pub mod agent_skill;
 mod claude;
 #[cfg(target_os = "macos")]
 mod cli_options;
 pub mod codex;
 pub mod conversation;
 pub mod developer_caches;
+#[cfg(target_os = "macos")]
+pub mod fief_trash;
+pub mod fief_trash_hook;
 mod file_deletion;
 pub mod file_uri;
 pub mod foreground;

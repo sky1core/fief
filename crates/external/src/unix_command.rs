@@ -16,6 +16,12 @@ pub fn program_name(argv0: &[u8]) -> Option<String> {
     (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
 }
 
+pub fn shell_quoted(word: &str) -> std::io::Result<String> {
+    shlex::try_quote(word)
+        .map(String::from)
+        .map_err(std::io::Error::other)
+}
+
 pub fn login_shell_argument(name: &OsStr) -> OsString {
     let mut argument = OsString::from("-");
     argument.push(name);

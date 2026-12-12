@@ -116,6 +116,15 @@ pub fn run() {
                         CacheTools::for_account(home_dir(cx).to_owned()),
                         cx,
                     );
+                    #[cfg(target_os = "macos")]
+                    crate::fief_trash::initialize(
+                        main,
+                        fief_external::fief_trash::TrashStores::new(
+                            home_dir(cx).to_owned(),
+                            &state_dir,
+                        ),
+                        cx,
+                    );
                     cx.activate(true);
                 }
                 Err(error) => {
@@ -200,21 +209,25 @@ pub(super) fn bind_keys(cx: &mut App) {
             ToggleFloatingPane,
             Some("Workspace || ContextMenu"),
         ),
-        KeyBinding::new("cmd-w", CloseWindow, Some("Settings || CacheCleanup")),
+        KeyBinding::new(
+            "cmd-w",
+            CloseWindow,
+            Some("Settings || CacheCleanup || FiefTrash"),
+        ),
         KeyBinding::new(
             "cmd-c",
             Copy,
-            Some("(Settings || CacheCleanup) > TextField"),
+            Some("(Settings || CacheCleanup || FiefTrash) > TextField"),
         ),
         KeyBinding::new(
             "cmd-v",
             Paste,
-            Some("(Settings || CacheCleanup) > TextField"),
+            Some("(Settings || CacheCleanup || FiefTrash) > TextField"),
         ),
         KeyBinding::new(
             "cmd-a",
             SelectAll,
-            Some("(Settings || CacheCleanup) > TextField"),
+            Some("(Settings || CacheCleanup || FiefTrash) > TextField"),
         ),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-m", Minimize, None),

@@ -1,4 +1,5 @@
 use crate::developer_caches::CacheSettings;
+use crate::fief_trash::FiefTrashSettings;
 use crate::stored::{self, Loaded};
 use crate::trash::TrashSettings;
 use fief_core::{
@@ -76,6 +77,8 @@ pub struct Settings {
     pub caches: CacheSettings,
     #[serde(default)]
     pub trash: TrashSettings,
+    #[serde(default)]
+    pub fief_trash: FiefTrashSettings,
 }
 
 const DEFAULT_FONT_FAMILY: &str = "Menlo";
@@ -124,6 +127,7 @@ impl Settings {
             other_output_refresh_rate: default_other_output_refresh_rate(),
             caches: CacheSettings::default(),
             trash: TrashSettings::default(),
+            fief_trash: FiefTrashSettings::default(),
         }
     }
 
@@ -238,6 +242,7 @@ mod tests {
                 other_output_refresh_rate: RefreshRate::Hz5,
                 caches: CacheSettings::default(),
                 trash: TrashSettings::default(),
+                fief_trash: FiefTrashSettings::default(),
             },
         );
     }

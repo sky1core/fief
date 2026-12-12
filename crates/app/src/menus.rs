@@ -12,6 +12,9 @@ use fief_model::labels::tilde_path;
 use gpui::{App, Menu, MenuItem, OsAction};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+use crate::actions::OpenFiefTrash;
+
 pub(super) fn set_menus(folders: &[PathBuf], cx: &App) {
     cx.set_menus(application_menus(folders, home_dir(cx)));
 }
@@ -32,6 +35,8 @@ pub(super) fn application_menus(folders: &[PathBuf], home: &Path) -> [Menu; 5] {
         Menu::new("Fief").items([
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Review Caches…", ReviewCaches),
+            #[cfg(target_os = "macos")]
+            MenuItem::action("Fief Trash…", OpenFiefTrash),
             MenuItem::separator(),
             MenuItem::action("Hide Fief", Hide),
             MenuItem::action("Hide Others", HideOthers),

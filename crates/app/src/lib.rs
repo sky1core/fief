@@ -4,6 +4,8 @@ pub mod bootstrap;
 mod cleanup_controls;
 mod client;
 mod developer_caches;
+#[cfg(target_os = "macos")]
+mod fief_trash;
 mod geometry;
 mod icons;
 mod input;

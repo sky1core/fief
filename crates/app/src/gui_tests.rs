@@ -12,7 +12,7 @@ use crate::{
     widgets::{HomeDirectory, home_dir},
     working_spinner::{
         Change, HorizontalGradient, Layer, ShadePaint, SpinnerClock, SpinnerId, SpinnerLayers,
-        SpinnerOccluder, Sprite, Surface,
+        SpinnerOccluder, Sprite, Surface, WorkingSpinner,
     },
     workspace_saver::SAVE_DELAY,
 };
@@ -3031,7 +3031,7 @@ fn pane_focus_keys_include_the_visible_floating_pane_last(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn floating_pane_keeps_tabs_in_its_bar_and_controls_over_the_terminal(cx: &mut TestAppContext) {
+fn floating_pane_keeps_hide_in_the_tab_bar_and_find_at_the_terminal_top(cx: &mut TestAppContext) {
     let mut gui = Gui::with_tabs(cx, &[session("main")]);
     gui.click("status-floating");
     let frame = gui.bounds("floating-pane");
@@ -3040,8 +3040,6 @@ fn floating_pane_keeps_tabs_in_its_bar_and_controls_over_the_terminal(cx: &mut T
     let tab = gui.bounds("tab-2");
     let new_tab = gui.bounds("new-tab-2");
     let move_area = gui.bounds("floating-move-area");
-    let controls = gui.bounds("pane-controls-2");
-    let zoom = gui.bounds("floating-zoom");
     let hide = gui.bounds("floating-hide");
     assert_eq!(
         tab.top(),
@@ -3049,22 +3047,40 @@ fn floating_pane_keeps_tabs_in_its_bar_and_controls_over_the_terminal(cx: &mut T
     );
     assert_eq!(bar.top(), frame.top() + crate::geometry::PANE_BORDER);
     assert_eq!(bar.bottom(), body.top());
-    for item in [tab, new_tab] {
-        assert!(bar.contains(&item.origin));
-        assert!(item.bottom() <= bar.bottom() && item.right() <= bar.right());
+    for item in [tab, new_tab, hide] {
+        assert_eq!(bar.intersect(&item), item);
         assert!((item.center().y - tab.center().y).abs() <= px(1.));
     }
     assert!(tab.right() <= new_tab.left());
     assert!(new_tab.right() <= move_area.left());
     assert!(move_area.size.width >= px(32.));
-    assert_eq!(body.intersect(&controls), controls);
-    assert!((controls.right() - (body.right() - px(4.))).abs() <= px(1.));
-    assert!((controls.top() - (body.top() + px(4.))).abs() <= px(1.));
-    for item in [zoom, hide] {
-        assert_eq!(controls.intersect(&item), item);
-        assert!(!bar.intersects(&item));
+    assert!(move_area.right() <= hide.left());
+    assert_eq!(
+        frame.right() - hide.right(),
+        crate::geometry::FLOATING_RESIZE_EDGE
+    );
+    for removed in [
+        "pane-controls-2",
+        "floating-zoom",
+        "split-right-2",
+        "split-down-2",
+    ] {
+        assert!(gui.window.debug_bounds(removed).is_none(), "{removed}");
     }
-    assert!(zoom.right() <= hide.left());
+
+    gui.window.simulate_keystrokes("cmd-f");
+    gui.refresh();
+    let find = gui.bounds("find-bar-2");
+    assert_eq!(find.top(), body.top() + px(4.));
+    assert_eq!(find.right(), body.right() - px(4.));
+    assert_eq!(body.intersect(&find), find);
+
+    let platform = Rc::new(RecordingPlatform::default());
+    cx.update(|cx| cx.set_global(AppPlatform(platform.clone())));
+    gui.drag(hide.center(), hide.center() - point(px(45.), px(35.)));
+    assert_eq!(gui.bounds("floating-pane"), frame);
+    assert!(platform.0.borrow().is_empty());
+
     gui.click("new-tab-2");
     assert!(bar.contains(&gui.bounds("tab-3").center()));
     gui.click("floating-hide");
@@ -3105,7 +3121,8 @@ fn floating_pane_maximizes_over_the_sidebar(cx: &mut TestAppContext) {
     let status = gui.bounds("status-line");
     gui.click("status-floating");
     let frame = gui.bounds("floating-pane");
-    gui.click("floating-zoom");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     let maximized = gui.bounds("floating-pane");
     assert_eq!(
         maximized,
@@ -3118,7 +3135,8 @@ fn floating_pane_maximizes_over_the_sidebar(cx: &mut TestAppContext) {
     let from = gui.bounds("floating-move-area").center();
     gui.drag(from, from + point(px(40.), px(30.)));
     assert_eq!(gui.bounds("floating-pane"), maximized);
-    gui.click("floating-zoom");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     assert_eq!(gui.bounds("floating-pane"), frame);
 }
 
@@ -3337,28 +3355,90 @@ fn split_pane_controls_float_over_the_terminal_above_the_find_bar(cx: &mut TestA
     assert_eq!(body.intersect(&controls), controls);
     assert!((controls.right() - (body.right() - px(4.))).abs() <= px(1.));
     assert!((controls.top() - (body.top() + px(4.))).abs() <= px(1.));
-    let buttons = ["split-right-1", "split-down-1", "zoom-1"].map(|selector| gui.bounds(selector));
-    for (index, button) in buttons.iter().enumerate() {
-        assert_eq!(controls.intersect(button), *button);
-        assert!(!bar.intersects(button));
-        if index > 0 {
-            assert!(buttons[index - 1].right() <= button.left());
-        }
+    let [right, down] = ["split-right-1", "split-down-1"].map(|selector| gui.bounds(selector));
+    assert!(gui.window.debug_bounds("zoom-1").is_none());
+    assert_eq!(controls, right.union(&down));
+    assert_eq!(down.left() - right.right(), px(2.));
+    assert_eq!(right.top(), body.top() + px(4.));
+    assert_eq!(down.top(), right.top());
+    assert_eq!(down.right(), body.right() - px(4.));
+    for button in [right, down] {
+        assert_eq!(button.size, size(px(19.), px(19.)));
+        assert!(!bar.intersects(&button));
     }
+    gui.window.update(|window, cx| {
+        let scale = window.scale_factor();
+        let painted = window.painted_quads();
+        let background = hsla(appearance::theme(cx).terminal_background).into();
+        let controls = controls.scale(scale);
+        let buttons = [right.scale(scale), down.scale(scale)];
+        let quads: Vec<_> = painted
+            .iter()
+            .filter(|quad| {
+                !quad.bounds.is_empty()
+                    && controls.intersect(&quad.bounds) == quad.bounds
+                    && (!quad.background.is_transparent()
+                        || (!quad.border_color.is_transparent()
+                            && quad.border_widths != Default::default()))
+            })
+            .collect();
+        for quad in &quads {
+            assert!(buttons.contains(&quad.bounds), "{quad:?}");
+            assert_eq!(quad.background, background);
+            assert_eq!(quad.border_widths, Default::default());
+        }
+        let corners = gpui::Corners::all(gpui::ScaledPixels(4. * scale));
+        for bounds in buttons {
+            assert!(
+                quads
+                    .iter()
+                    .any(|quad| quad.bounds == bounds && quad.corner_radii == corners)
+            );
+        }
+    });
 
     gui.window.simulate_keystrokes("cmd-f");
     gui.refresh();
     let find_bar = gui.bounds("find-bar-1");
-    assert!(controls.bottom() <= find_bar.top());
-    assert!((find_bar.right() - controls.right()).abs() <= px(1.));
+    assert_eq!(find_bar.top(), controls.bottom() + px(4.));
+    assert_eq!(find_bar.right(), controls.right());
     assert_eq!(body.intersect(&find_bar), find_bar);
 
     gui.click("split-right-1");
     gui.bounds("pane-body-2");
-    gui.click("zoom-2");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     assert!(gui.window.debug_bounds("pane-body-1").is_none());
-    gui.click("zoom-2");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     gui.bounds("pane-body-1");
+}
+
+#[gpui::test]
+fn split_pane_icons_paint_on_device_pixels() {
+    let (paint, mut cx) = PaintTracking::with_test_context();
+    let mut gui = Gui::with_split(&mut cx, &session("left"), &session("right"));
+    for scale in [1., 2.] {
+        gui.window
+            .update(|window, _| window.set_scale_factor(scale));
+        gui.refresh();
+        for selector in [
+            "split-right-1",
+            "split-down-1",
+            "split-right-2",
+            "split-down-2",
+        ] {
+            let button = gui.bounds(selector).scale(scale);
+            let glyph_size = gpui::ScaledPixels(13. * scale);
+            let expected = Bounds::new(
+                (button.origin + point(px(3.), px(3.)).scale(scale)).map(|p| p.round()),
+                size(glyph_size, glyph_size),
+            );
+            let sprites = paint.visible_sprites(&mut gui, selector);
+            let bounds: Vec<_> = sprites.iter().map(|sprite| sprite.bounds).collect();
+            assert_eq!(bounds, [expected], "{selector} at {scale}x");
+        }
+    }
 }
 
 #[gpui::test]
@@ -3375,16 +3455,11 @@ fn narrow_split_keeps_tab_bar_controls_separate(cx: &mut TestAppContext) {
     assert!(left.right() < right.left());
     assert!((left.size.width - right.size.width).abs() <= px(DIVIDER_THICKNESS + 1.));
 
-    let controls = [
-        "tab-list-1",
-        "new-tab-1",
-        "split-right-1",
-        "split-down-1",
-        "zoom-1",
-    ]
-    .map(|selector| gui.bounds(selector));
+    let controls = ["tab-list-1", "new-tab-1", "split-right-1", "split-down-1"]
+        .map(|selector| gui.bounds(selector));
     for (index, control) in controls.iter().enumerate() {
-        assert!(control.size.width >= px(26.) && control.size.height >= px(26.));
+        let minimum = if index < 2 { px(26.) } else { px(19.) };
+        assert!(control.size.width >= minimum && control.size.height >= minimum);
         for other in &controls[..index] {
             assert!(!control.intersects(other), "{control:?} overlaps {other:?}");
         }
@@ -3443,7 +3518,7 @@ fn divider_minimum_keeps_tab_and_find_controls_visible(cx: &mut TestAppContext) 
     let controls = gui.bounds("pane-controls-1");
     assert_eq!(body.intersect(&controls), controls);
     assert!(controls.bottom() <= find_bar.top());
-    for control in ["split-right-1", "split-down-1", "zoom-1"] {
+    for control in ["split-right-1", "split-down-1"] {
         let bounds = gui.bounds(control);
         assert_eq!(
             controls.intersect(&bounds),
@@ -3483,7 +3558,7 @@ fn divider_minimum_keeps_tab_and_find_controls_visible(cx: &mut TestAppContext) 
             .into_iter()
             .find(|quad| {
                 quad.background == hsla(theme.terminal_background).into()
-                    && quad.bounds.top() > body.top()
+                    && find_bar.intersect(&quad.bounds) == quad.bounds
             })
             .expect("the find field should be painted inside the pane body");
         for bounds in [field.bounds, label.scale(scale)]
@@ -3637,11 +3712,15 @@ fn floating_active_tab_fits_with_the_sidebar_at_minimum_window_width(cx: &mut Te
     gui.bounds("tab-fade-left-2");
     assert!(gui.window.debug_bounds("tab-position-2").is_none());
     assert!(gui.bounds("floating-move-area").size.width >= px(26.));
-    for control in ["tab-list-2", "new-tab-2", "floating-zoom", "floating-hide"] {
-        let bounds = gui.bounds(control);
-        assert!(bounds.size.width >= px(26.) && bounds.size.height >= px(26.));
-    }
+    let bar = gui.bounds("tab-bar-2");
     let hide = gui.bounds("floating-hide");
+    for control in ["tab-3", "tab-list-2", "new-tab-2"] {
+        let bounds = gui.bounds(control);
+        assert_eq!(bar.intersect(&bounds), bounds);
+        assert!(bounds.right() <= hide.left(), "{control}");
+    }
+    assert_eq!(bar.intersect(&hide), hide);
+    assert_eq!(hide.size, size(px(26.), px(26.)));
     let position = point(hide.right() - px(2.), hide.top() + px(2.));
     gui.window
         .simulate_mouse_move(position, None, Modifiers::none());
@@ -6204,33 +6283,83 @@ fn floating_frame_and_menu_apply_overlapping_covers_to_a_native_badge(cx: &mut T
     assert!(layers.sprite_at(tab).shades().is_empty());
 }
 
+struct PaneControlsSpinnerView {
+    root: Entity<Root>,
+    bounds: Bounds<Pixels>,
+    frames: Rc<Cell<usize>>,
+}
+
+impl gpui::Render for PaneControlsSpinnerView {
+    fn render(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        SpinnerClock::clear_view(cx.entity_id(), window, cx);
+        let frames = self.frames.clone();
+        div()
+            .relative()
+            .size_full()
+            .on_children_prepainted(move |_, _, _| frames.set(frames.get() + 1))
+            .child(self.root.clone())
+            .child(
+                div()
+                    .absolute()
+                    .left(self.bounds.left())
+                    .top(self.bounds.top())
+                    .child(WorkingSpinner {
+                        size: self.bounds.size.width,
+                        color: appearance::theme(cx).working,
+                        region: RootRegion::TabBar(PaneId(1)),
+                        floating: false,
+                    }),
+            )
+    }
+}
+
 #[gpui::test]
-fn pane_controls_shadow_shades_native_working_badge(cx: &mut TestAppContext) {
-    let sessions = [
-        "one", "two", "three", "four", "five", "six", "seven", "eight",
-    ]
-    .map(session);
-    let mut gui = Gui::with_tabs(cx, &sessions);
+fn pane_controls_cover_a_native_spinner_with_two_rounded_buttons(cx: &mut TestAppContext) {
+    let mut info = session("main");
+    info.cwd = None;
+    let mut gui = Gui::with_tabs(cx, &[info]);
     let layers = RecordingSpinnerLayers::install(&mut gui);
-    let frames = record_spinner_frames(&mut gui, &layers);
-    gui.feed(HostMessage::SessionChanged(Box::new(working_session(
-        sessions[6].clone(),
-    ))));
-    let controls = gui.bounds("pane-controls-1");
-    let shift = gui.bounds("working-spinner-14").left() - (controls.left() - px(24.));
-    frames.borrow_mut().clear();
-    gui.wheel_over("tab-strip-1", ScrollDelta::Pixels(point(-shift, px(0.))));
-    let tab = gui.bounds("working-spinner-14");
-    let sprite = layers.sprite_at(tab);
-    assert!(sprite.bodies().is_empty());
-    assert!(
-        matches!(sprite.shades(), [shade]
-        if matches!(shade.paint, ShadePaint::Shadow { shape, blur_radius, .. }
-            if shape.bounds == controls && shape.corners.top_left == px(8.) && blur_radius == px(12.))),
-        "tab={tab:?} controls={controls:?} sprite={sprite:?}"
+    let [right, down] = ["split-right-1", "split-down-1"].map(|selector| gui.bounds(selector));
+    let gap = point((right.right() + down.left()) / 2., right.center().y);
+    let bounds = Bounds::from_corners(gap - point(px(7.), px(7.)), gap + point(px(7.), px(7.)));
+    let frames = Rc::new(Cell::new(0));
+    gui.window.update(|window, cx| {
+        let root = window.root::<Root>().unwrap().unwrap();
+        window.replace_root(cx, |_, _| PaneControlsSpinnerView {
+            root,
+            bounds,
+            frames: frames.clone(),
+        });
+    });
+    gui.refresh();
+
+    let sprite = layers.sprite_at(bounds);
+    assert!(sprite.visible);
+    assert!(sprite.shades().is_empty());
+    assert_eq!(sprite.bodies().len(), 2);
+    for button in [right, down] {
+        let body = sprite
+            .bodies()
+            .iter()
+            .find(|body| body.shape.bounds == button)
+            .unwrap();
+        assert_eq!(body.shape.corners, gpui::Corners::all(px(4.)));
+        assert!(!body.shape.bounds.intersect(&body.clip).contains(&gap));
+    }
+    let updates = layers.0.borrow().updates;
+    let frame_count = frames.get();
+    gui.advance_clock(Duration::from_millis(1200));
+    assert_eq!(frames.get(), frame_count);
+    assert_eq!(layers.0.borrow().updates, updates);
+    assert_eq!(
+        gui.window
+            .update(|window, cx| window.simulate_next_frame(cx)),
+        0
     );
-    assert_native_spinner_frames(&frames.borrow(), tab);
-    assert_native_spinner_quiet(&mut gui, &layers, &frames);
 }
 
 #[gpui::test]
@@ -7087,7 +7216,8 @@ fn maximized_floating_pane_pauses_covered_terminals_until_revealed(cx: &mut Test
     });
     gui.attachment(&floating);
 
-    gui.click("floating-zoom");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     let requests = gui.requests();
     for covered in [&first.id, &second.id] {
         assert!(
@@ -7121,7 +7251,8 @@ fn maximized_floating_pane_pauses_covered_terminals_until_revealed(cx: &mut Test
         ClientMessage::Attach { session, .. } | ClientMessage::Resize { session, .. }
             if session == &first.id || session == &second.id
     )));
-    gui.click("floating-zoom");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     let requests = gui.requests();
     for covered in [&first.id, &second.id] {
         assert!(requests.iter().any(|message| matches!(message,
@@ -7998,7 +8129,8 @@ fn maximized_floating_pane_pauses_the_sidebar_until_revealed(cx: &mut TestAppCon
     assert!(gui.window.debug_bounds("working-spinner-14").is_none());
 
     gui.click("status-floating");
-    gui.click("floating-zoom");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     let maximized = gui.bounds("floating-pane");
     assert_eq!(sidebar.intersect(&maximized), sidebar);
     gui.window
@@ -8018,7 +8150,8 @@ fn maximized_floating_pane_pauses_the_sidebar_until_revealed(cx: &mut TestAppCon
         "covered sidebar, updated row, and pending spinner timer"
     );
 
-    gui.click("floating-zoom");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     assert_eq!(gui.bounds("sidebar-sessions"), sidebar);
     assert!(sidebar.contains(&gui.bounds("sidebar-status-sidebar-only").center()));
     let head = gui.bounds("working-spinner-head-16");
@@ -8049,8 +8182,10 @@ fn maximized_floating_pane_preserves_sidebar_scroll_position(cx: &mut TestAppCon
     assert!(scrolled.top() < before.top());
 
     gui.click_at(floating_toggle);
-    gui.click("floating-zoom");
-    gui.click("floating-zoom");
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
+    gui.window.simulate_keystrokes("cmd-shift-enter");
+    gui.refresh();
     assert_eq!(gui.bounds("session-extra-10"), scrolled);
 
     gui.click("status-sidebar");
@@ -10887,4 +11022,225 @@ fn review_caches_notification_response_opens_the_cache_window(cx: &mut TestAppCo
     send.try_send(NotificationResponse::ReviewCaches).unwrap();
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 2);
+}
+
+#[cfg(target_os = "macos")]
+fn fief_trash_fixture(state: &StateDir) -> (PathBuf, fief_external::fief_trash::TrashStores) {
+    use fief_external::fief_trash::{Filesystem, TrashStores};
+
+    let mount = state.0.canonicalize().unwrap();
+    let home = mount.join("account");
+    fs::create_dir(&home).unwrap();
+    let stores = TrashStores::with_filesystem(home.clone(), &home.join("state"), move |path| {
+        assert!(path.starts_with(&mount));
+        fs::symlink_metadata(path)?;
+        Ok(Filesystem {
+            mount: mount.clone(),
+            device: 1,
+            available: 100_000_000_000,
+        })
+    });
+    (home, stores)
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn fief_trash_refresh_caches_failed_size_walks(cx: &mut TestAppContext) {
+    use std::{os::unix::fs::PermissionsExt, time::SystemTime};
+
+    let fixture = StateDir::new();
+    let (home, stores) = fief_trash_fixture(&fixture);
+    let path = home.join("unreadable");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("child"), [b'x'; 16384]).unwrap();
+    let entry = stores.put(&path, &home, SystemTime::now()).unwrap();
+    let item = entry.store().root().join(entry.id()).join("item");
+    let set_mode = |mode| fs::set_permissions(&item, fs::Permissions::from_mode(mode)).unwrap();
+    let mut gui = Gui::with_tabs(cx, &[session("fief-trash-cache-size")]);
+    let main = cx.windows()[0];
+
+    set_mode(0o000);
+    let unreadable = entry.allocated_size().is_err();
+    cx.update(|cx| {
+        crate::fief_trash::initialize(main.downcast::<Root>().unwrap(), stores.clone(), cx)
+    });
+    gui.refresh();
+    let read_label = |cx: &mut TestAppContext| {
+        cx.update(|cx| crate::fief_trash::status(cx).unwrap().label.clone())
+    };
+    let first_label = read_label(cx);
+    set_mode(0o700);
+    assert!(unreadable);
+    assert!(entry.allocated_size().unwrap() > 0);
+    assert!(first_label.ends_with('+'), "{first_label}");
+
+    gui.advance_clock(Duration::from_secs(60));
+    assert_eq!(read_label(cx), first_label);
+
+    let root = entry.store().root();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o000)).unwrap();
+    gui.advance_clock(Duration::from_secs(60));
+    let unavailable = cx.update(|cx| crate::fief_trash::status(cx).is_none());
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(unavailable);
+    gui.advance_clock(Duration::from_secs(60));
+    assert_eq!(read_label(cx), first_label);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn fief_trash_refresh_reuses_listed_entries_and_discards_removed_ids(cx: &mut TestAppContext) {
+    use std::time::SystemTime;
+
+    let fixture = StateDir::new();
+    let (home, stores) = fief_trash_fixture(&fixture);
+    let path = home.join("first");
+    fs::write(&path, "first").unwrap();
+    let entry = stores.put(&path, &home, SystemTime::now()).unwrap();
+    let directory = entry.store().root().join(entry.id());
+    let mut gui = Gui::with_tabs(cx, &[session("fief-trash-cache-entry")]);
+    let main = cx.windows()[0];
+    cx.update(|cx| {
+        crate::fief_trash::initialize(main.downcast::<Root>().unwrap(), stores.clone(), cx)
+    });
+    gui.refresh();
+
+    let read_tooltip = |cx: &mut TestAppContext| {
+        cx.update(|cx| crate::fief_trash::status(cx).unwrap().tooltip.clone())
+    };
+    let original = read_tooltip(cx);
+    let metadata = directory.join("meta.json");
+    let saved = fs::read(&metadata).unwrap();
+    fs::write(&metadata, "invalid JSON").unwrap();
+    gui.advance_clock(Duration::from_secs(60));
+    assert_eq!(read_tooltip(cx), original);
+    fs::write(&metadata, saved).unwrap();
+    fs::rename(directory.join("item"), directory.join("unlisted")).unwrap();
+    gui.advance_clock(Duration::from_secs(60));
+    assert!(cx.update(|cx| crate::fief_trash::status(cx).is_none()));
+    fs::rename(directory.join("unlisted"), directory.join("item")).unwrap();
+    gui.advance_clock(Duration::from_secs(60));
+    assert_eq!(read_tooltip(cx), original);
+
+    let new_path = home.join("second");
+    fs::write(&new_path, "second").unwrap();
+    stores.put(&new_path, &home, SystemTime::now()).unwrap();
+    gui.advance_clock(Duration::from_secs(60));
+    assert!(read_tooltip(cx).contains("2 items"));
+    stores.restore(&entry).unwrap();
+    gui.advance_clock(Duration::from_secs(60));
+    assert!(read_tooltip(cx).contains("1 item"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "first");
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn fief_trash_status_refreshes_and_its_window_restores_and_deletes(cx: &mut TestAppContext) {
+    use std::time::SystemTime;
+
+    let fixture = StateDir::new();
+    let (home, stores) = fief_trash_fixture(&fixture);
+    let active = session("fief-trash");
+    let mut gui = Gui::with_tabs(cx, &[active]);
+    let main = cx.windows()[0];
+    cx.update(|cx| {
+        crate::fief_trash::initialize(main.downcast::<Root>().unwrap(), stores.clone(), cx)
+    });
+    gui.refresh();
+    assert!(gui.window.debug_bounds("status-fief-trash").is_none());
+
+    let restore = home.join("restore.txt");
+    let delete = home.join("delete.txt");
+    let empty = home.join("empty.txt");
+    let now = SystemTime::now();
+    for (index, path) in [&restore, &delete, &empty].into_iter().enumerate() {
+        fs::write(path, format!("item {index}")).unwrap();
+        stores
+            .put(path, &home, now + Duration::from_millis(index as u64))
+            .unwrap();
+    }
+    gui.advance_clock(Duration::from_secs(60));
+    assert!(gui.window.debug_bounds("status-fief-trash").is_some());
+    gui.click("status-fief-trash");
+    let mut trash = cache_window(cx, main);
+    assert!(trash.debug_bounds("fief-trash-window").is_some());
+    let frame = |window: &mut VisualTestContext| {
+        window.run_until_parked();
+        window.update(|window, cx| window.simulate_next_frame(cx));
+        window.run_until_parked();
+    };
+    let click = |window: &mut VisualTestContext, selector| {
+        let position = window.debug_bounds(selector).unwrap().center();
+        window.simulate_mouse_move(position, None, Modifiers::none());
+        window.simulate_click(position, Modifiers::none());
+        frame(window);
+    };
+
+    click(&mut trash, "fief-trash-select-0");
+    click(&mut trash, "fief-trash-restore");
+    assert_eq!(fs::read_to_string(&restore).unwrap(), "item 0");
+    assert_eq!(stores.list().unwrap().entries.len(), 2);
+
+    click(&mut trash, "fief-trash-select-0");
+    click(&mut trash, "fief-trash-delete");
+    assert_eq!(trash.pending_prompt().unwrap().0, "Delete 1 selected item?");
+    trash.simulate_prompt_answer("Cancel");
+    frame(&mut trash);
+    assert_eq!(stores.list().unwrap().entries.len(), 2);
+    click(&mut trash, "fief-trash-delete");
+    trash.simulate_prompt_answer("Delete");
+    frame(&mut trash);
+    let list = stores.list().unwrap();
+    assert_eq!(list.entries.len(), 1);
+    assert_eq!(list.entries[0].original(), empty);
+    assert!(!delete.exists());
+
+    click(&mut trash, "fief-trash-empty");
+    assert_eq!(trash.pending_prompt().unwrap().0, "Empty Fief Trash?");
+    trash.simulate_prompt_answer("Delete");
+    frame(&mut trash);
+    assert!(stores.list().unwrap().entries.is_empty());
+    gui.refresh();
+    assert!(gui.window.debug_bounds("status-fief-trash").is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn fief_trash_menu_opens_the_window_and_its_open_window_holds_cleanup(cx: &mut TestAppContext) {
+    use crate::actions::OpenFiefTrash;
+    use std::time::SystemTime;
+
+    let fixture = StateDir::new();
+    let (home, stores) = fief_trash_fixture(&fixture);
+    let aged = home.join("aged");
+    fs::write(&aged, "eight days old").unwrap();
+    stores
+        .put(
+            &aged,
+            &home,
+            SystemTime::now() - Duration::from_secs(8 * 86400),
+        )
+        .unwrap();
+    let mut gui = Gui::with_tabs(cx, &[session("fief-trash-menu")]);
+    let main = cx.windows()[0];
+    cx.update(|cx| {
+        crate::fief_trash::initialize(main.downcast::<Root>().unwrap(), stores.clone(), cx)
+    });
+    gui.advance_clock(Duration::from_secs(240));
+    assert_eq!(stores.list().unwrap().entries.len(), 1);
+    cx.dispatch_action(main, OpenFiefTrash);
+    cx.run_until_parked();
+    let mut trash = cache_window(cx, main);
+    assert!(trash.debug_bounds("fief-trash-window").is_some());
+    let window = cx
+        .windows()
+        .into_iter()
+        .find(|window| *window != main)
+        .unwrap();
+    gui.advance_clock(Duration::from_secs(60));
+    assert_eq!(stores.list().unwrap().entries.len(), 1);
+    cx.dispatch_action(window, CloseWindow);
+    cx.run_until_parked();
+    gui.advance_clock(Duration::from_secs(60));
+    assert!(stores.list().unwrap().entries.is_empty());
 }

@@ -35,3 +35,4 @@ objc2-user-notifications.workspace = true
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 image = { version = "0.25", default-features = false }
+tempfile = "3"

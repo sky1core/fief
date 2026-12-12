@@ -39,6 +39,8 @@ pub(super) fn automatic_cache_checkbox<T: 'static>(
 pub(super) enum PeriodSetting {
     Cache,
     Trash,
+    #[cfg(target_os = "macos")]
+    FiefTrash,
 }
 
 impl PeriodSetting {
@@ -46,6 +48,8 @@ impl PeriodSetting {
         match self {
             Self::Cache => settings.caches.period,
             Self::Trash => settings.trash.period,
+            #[cfg(target_os = "macos")]
+            Self::FiefTrash => settings.fief_trash.period,
         }
     }
 
@@ -53,6 +57,8 @@ impl PeriodSetting {
         match self {
             Self::Cache => settings.caches.period = period,
             Self::Trash => settings.trash.period = period,
+            #[cfg(target_os = "macos")]
+            Self::FiefTrash => settings.fief_trash.period = period,
         }
     }
 
@@ -60,6 +66,8 @@ impl PeriodSetting {
         match self {
             Self::Cache => ("cache", "Period of inactivity"),
             Self::Trash => ("trash", "Period"),
+            #[cfg(target_os = "macos")]
+            Self::FiefTrash => ("fief-trash", "Period"),
         }
     }
 }

@@ -22,9 +22,15 @@ pub(super) struct DiskSpace {
     low_space_notifications: LowSpaceNotifications,
     pending: HashMap<PathBuf, Query>,
     refresh_timer: Option<Task<()>>,
+    refresh_trash: bool,
 }
 
 impl Root {
+    pub(crate) fn start_disk_trash_refresh(&mut self, cx: &mut Context<Self>) {
+        self.disk_space.refresh_trash = true;
+        self.disk_space.schedule_refresh(cx);
+    }
+
     pub(crate) fn disk_space_label(&self) -> Option<&DiskSpaceLabel> {
         self.disk_space.label.as_ref()
     }
@@ -38,12 +44,31 @@ impl Root {
         }
         let folder = folder.map(ToOwned::to_owned);
         self.disk_space.change_folder(folder);
-        self.disk_space.refresh_timer = None;
+        if !self.disk_space.refresh_trash {
+            self.disk_space.refresh_timer = None;
+        }
         self.disk_space.start_query(cx);
     }
 }
 
 impl DiskSpace {
+    fn schedule_refresh(&mut self, cx: &mut Context<Root>) {
+        let timer = cx.background_executor().timer(REFRESH_INTERVAL);
+        self.refresh_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |root, cx| {
+                if let Some(task) = root.disk_space.refresh_timer.take() {
+                    task.detach();
+                }
+                if root.disk_space.refresh_trash {
+                    root.disk_space.schedule_refresh(cx);
+                    crate::fief_trash::refresh(cx);
+                }
+                root.disk_space.start_query(cx);
+            });
+        }));
+    }
+
     fn change_folder(&mut self, folder: Option<PathBuf>) {
         if let Some(query) = self
             .folder
@@ -69,16 +94,9 @@ impl DiskSpace {
         let Some(folder) = self.begin_query() else {
             return;
         };
-        let timer = cx.background_executor().timer(REFRESH_INTERVAL);
-        self.refresh_timer = Some(cx.spawn(async move |this, cx| {
-            timer.await;
-            let _ = this.update(cx, |root, cx| {
-                if let Some(task) = root.disk_space.refresh_timer.take() {
-                    task.detach();
-                }
-                root.disk_space.start_query(cx);
-            });
-        }));
+        if !self.refresh_trash {
+            self.schedule_refresh(cx);
+        }
         let query_folder = folder.clone();
         let query = cx
             .background_executor()

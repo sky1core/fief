@@ -1582,6 +1582,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-user-notifications",
  "raw-window-handle",
+ "tempfile",
  "uuid",
 ]
 
@@ -1633,6 +1634,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "unicode-segmentation",
  "uuid",

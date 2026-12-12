@@ -593,7 +593,7 @@ impl Render for CacheView {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(super) fn format_bytes(bytes: u64) -> String {
     let mut amount = bytes as f64;
     for unit in ["B", "KB", "MB", "GB", "TB"] {
         if amount < 1000. || unit == "TB" {

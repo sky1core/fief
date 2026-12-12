@@ -3,6 +3,9 @@ use fief_model::workspace::{split::Direction, tabs::TabIndex};
 use gpui::actions;
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
+actions!(fief, [OpenFiefTrash]);
+
 pub(crate) const DIRECTIONS: [(Direction, [&str; 3], &str); 4] = [
     (
         Direction::Left,
